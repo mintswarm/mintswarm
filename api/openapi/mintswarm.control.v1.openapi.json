@@ -159,6 +159,17 @@
         },
         "type": "object"
       },
+      "AnswerHold": {
+        "properties": {
+          "reason": {
+            "type": "string"
+          },
+          "reviewUrl": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
       "AnswerPermissionRequest": {
         "properties": {
           "decision": {
@@ -208,6 +219,49 @@
         },
         "type": "object"
       },
+      "AnswerRequest": {
+        "properties": {
+          "outcome": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "session": {
+            "type": "string"
+          },
+          "subjectSha256": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "AnswerResponse": {
+        "properties": {
+          "actionId": {
+            "type": "string"
+          },
+          "ended": {
+            "type": "boolean"
+          },
+          "hold": {
+            "$ref": "#/components/schemas/AnswerHold"
+          },
+          "interaction": {
+            "type": "string"
+          },
+          "noStageAhead": {
+            "type": "boolean"
+          },
+          "run": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
       "AttentionCount": {
         "properties": {
           "count": {
@@ -251,6 +305,9 @@
           "callPath": {
             "type": "string"
           },
+          "githubUrl": {
+            "type": "string"
+          },
           "interaction": {
             "type": "string"
           },
@@ -284,8 +341,17 @@
             "format": "date-time",
             "type": "string"
           },
+          "outcomes": {
+            "items": {
+              "$ref": "#/components/schemas/AttentionOutcome"
+            },
+            "type": "array"
+          },
           "pullEscalation": {
             "$ref": "#/components/schemas/PullEscalationDetail"
+          },
+          "reference": {
+            "type": "string"
           },
           "resumesAfter": {
             "type": "string"
@@ -301,6 +367,23 @@
           },
           "subjectSha256": {
             "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "AttentionOutcome": {
+        "properties": {
+          "heldReason": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "needsText": {
+            "type": "boolean"
+          },
+          "takesText": {
+            "type": "boolean"
           }
         },
         "type": "object"
@@ -2892,6 +2975,70 @@
           }
         },
         "summary": "ListDrafts",
+        "tags": [
+          "AttentionService"
+        ]
+      }
+    },
+    "/v1/projects/{project}/interactions/{interaction}:answer": {
+      "post": {
+        "operationId": "AttentionService.Answer",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "interaction",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AnswerRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnswerResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "description": "Invalid argument"
+          },
+          "401": {
+            "description": "Unauthenticated"
+          },
+          "403": {
+            "description": "Permission denied"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "503": {
+            "description": "Service unavailable"
+          }
+        },
+        "summary": "Answer",
         "tags": [
           "AttentionService"
         ]

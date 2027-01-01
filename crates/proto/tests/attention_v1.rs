@@ -1,15 +1,16 @@
 //! The `AttentionService` contract of `mintswarm.control.v1` (design #926, §8.1 and §10): its two
 //! reads bound to `GET` and its writes to `POST` with `body: "*"` at their routes, its enums'
-//! unspecified zero values, and a row, an entry, a reply, a draft and a permission answer through
-//! ProtoJSON, checked against the embedded descriptor set; and the exported tonic client and
-//! server.
+//! unspecified zero values, and a row, an entry with its outcomes, a reply, a draft, a permission
+//! answer and an answer by outcome through ProtoJSON, checked against the embedded descriptor set;
+//! and the exported tonic client and server.
 
 #![cfg(test)]
 
 use mintswarm_proto::control::v1::{
-    AnswerPermissionRequest, AttentionCount, AttentionEntry, AttentionGroup, AttentionPull,
-    AttentionRow, AttentionView, ItemDraft, ListAttentionRequest, PullEscalationDetail, PullRef,
-    Reply, ReplyAnswer, ReplyEntry, ReplyInvestigate, RespondRequest, ReviewRequestDetail,
+    AnswerHold, AnswerPermissionRequest, AnswerRequest, AnswerResponse, AttentionCount,
+    AttentionEntry, AttentionGroup, AttentionOutcome, AttentionPull, AttentionRow, AttentionView,
+    ItemDraft, ListAttentionRequest, NoticeDetail, PullEscalationDetail, PullRef, Reply,
+    ReplyAnswer, ReplyEntry, ReplyInvestigate, RespondRequest, ReviewRequestDetail,
     attention_entry, attention_row, attention_service_client, attention_service_server,
     reply_entry,
 };
@@ -26,7 +27,7 @@ const PACKAGE: &str = "mintswarm.control.v1";
 type Binding = (&'static str, &'static str, &'static str);
 
 /// Each call with its route, then its additional bindings.
-const ROUTES: [(&str, &[Binding]); 6] = [
+const ROUTES: [(&str, &[Binding]); 7] = [
     (
         "ListAttention",
         &[("get", "/v1/projects/{project}/attention", "")],
@@ -63,6 +64,14 @@ const ROUTES: [(&str, &[Binding]); 6] = [
         &[(
             "post",
             "/v1/projects/{project}/interactions/{interaction}:answerPermission",
+            "*",
+        )],
+    ),
+    (
+        "Answer",
+        &[(
+            "post",
+            "/v1/projects/{project}/interactions/{interaction}:answer",
             "*",
         )],
     ),
@@ -173,6 +182,16 @@ fn text(text: &str) -> Option<UntrustedText> {
     })
 }
 
+/// An outcome with its text rules and its hold.
+fn outcome(name: &str, takes_text: bool, needs_text: bool, held_reason: &str) -> AttentionOutcome {
+    AttentionOutcome {
+        name: name.to_owned(),
+        takes_text,
+        needs_text,
+        held_reason: held_reason.to_owned(),
+    }
+}
+
 /// `message` written as ProtoJSON and read back.
 fn round_trip<M>(message: &M) -> (serde_json::Value, M)
 where
@@ -205,6 +224,9 @@ fn a_pull_row_round_trips_through_proto_json() {
                 head_sha: "aaa".to_owned(),
             },
         )),
+        reference: "c1".to_owned(),
+        outcomes: vec![outcome("resolve", true, false, "")],
+        github_url: "https://github.com/acme/app/pull/7".to_owned(),
         ..AttentionEntry::default()
     };
     let review = AttentionEntry {
@@ -215,6 +237,11 @@ fn a_pull_row_round_trips_through_proto_json() {
                 team: true,
             },
         )),
+        outcomes: vec![
+            outcome("approve", true, false, ""),
+            outcome("request_changes", true, true, ""),
+        ],
+        github_url: "https://github.com/acme/app/pull/7/files".to_owned(),
         ..AttentionEntry::default()
     };
     let row = AttentionRow {
@@ -245,6 +272,136 @@ fn a_pull_row_round_trips_through_proto_json() {
     assert_eq!(value["entries"][0]["subjectSha256"], "ab".repeat(32));
     assert_eq!(value["entries"][0]["pullEscalation"]["headSha"], "aaa");
     assert_eq!(value["entries"][1]["reviewRequest"]["team"], true);
+    assert_eq!(value["entries"][0]["reference"], "c1");
+    assert_eq!(value["entries"][0]["outcomes"][0]["takesText"], true);
+    assert_eq!(
+        value["entries"][0]["githubUrl"],
+        "https://github.com/acme/app/pull/7"
+    );
+    assert_eq!(value["entries"][1]["outcomes"][1]["needsText"], true);
+    assert_eq!(
+        value["entries"][1]["githubUrl"],
+        "https://github.com/acme/app/pull/7/files"
+    );
+}
+
+#[test]
+fn a_notice_row_entry_carries_outcomes_and_a_github_link() {
+    let entry = AttentionEntry {
+        interaction: "0190f1d2-0000-7000-8000-000000000005".to_owned(),
+        kind: InteractionKind::Notice as i32,
+        detail: Some(attention_entry::Detail::Notice(NoticeDetail {
+            title: text("Runner offline"),
+            recipient_logins: vec!["alice".to_owned()],
+            ..NoticeDetail::default()
+        })),
+        outcomes: vec![outcome("acknowledge", false, false, "")],
+        github_url: "https://github.com/acme/app/issues/9".to_owned(),
+        ..AttentionEntry::default()
+    };
+    let row = AttentionRow {
+        row: entry.interaction.clone(),
+        group: AttentionGroup::Notice as i32,
+        entries: vec![entry],
+        ..AttentionRow::default()
+    };
+    let (value, read) = round_trip(&row);
+    assert_eq!(read, row);
+    assert_eq!(value["entries"][0]["outcomes"][0]["name"], "acknowledge");
+    assert!(
+        value["entries"][0]["outcomes"][0]
+            .get("takesText")
+            .is_none()
+    );
+    assert_eq!(
+        value["entries"][0]["githubUrl"],
+        "https://github.com/acme/app/issues/9"
+    );
+}
+
+#[test]
+fn an_item_entry_carries_its_reference_outcomes_and_github_link() {
+    let entry = AttentionEntry {
+        interaction: "0190f1d2-0000-7000-8000-000000000006".to_owned(),
+        kind: InteractionKind::HumanCall as i32,
+        subject_sha256: "cd".repeat(32),
+        reference: "c2".to_owned(),
+        outcomes: vec![
+            outcome("approve", true, false, "OVERRULE_PENDING"),
+            outcome("change", true, true, ""),
+        ],
+        github_url: "https://github.com/acme/tracker/issues/7".to_owned(),
+        ..AttentionEntry::default()
+    };
+    let (value, read) = round_trip(&entry);
+    assert_eq!(read, entry);
+    assert_eq!(value["reference"], "c2");
+    assert_eq!(value["outcomes"][0]["name"], "approve");
+    assert_eq!(value["outcomes"][0]["takesText"], true);
+    assert_eq!(value["outcomes"][0]["heldReason"], "OVERRULE_PENDING");
+    assert_eq!(value["outcomes"][1]["needsText"], true);
+    assert!(value["outcomes"][1].get("heldReason").is_none());
+    assert_eq!(
+        value["githubUrl"],
+        "https://github.com/acme/tracker/issues/7"
+    );
+}
+
+#[test]
+fn an_answer_request_round_trips_through_proto_json() {
+    let request = AnswerRequest {
+        project: "p".to_owned(),
+        interaction: "0190f1d2-0000-7000-8000-000000000006".to_owned(),
+        outcome: "change".to_owned(),
+        text: Some("Split the migration.".to_owned()),
+        subject_sha256: "cd".repeat(32),
+        session: "0190f1d2-0000-7000-8000-000000000001".to_owned(),
+        request_id: "0190f1d2-0000-7000-8000-000000000002".to_owned(),
+    };
+    let (value, read) = round_trip(&request);
+    assert_eq!(read, request);
+    assert_eq!(value["interaction"], request.interaction);
+    assert_eq!(value["outcome"], "change");
+    assert_eq!(value["text"], "Split the migration.");
+    assert_eq!(value["subjectSha256"], "cd".repeat(32));
+    assert_eq!(value["requestId"], request.request_id);
+}
+
+#[test]
+fn an_answer_response_tells_an_ended_answer_from_a_held_one() {
+    let ended = AnswerResponse {
+        interaction: "0190f1d2-0000-7000-8000-000000000006".to_owned(),
+        ended: true,
+        run: "0190f1d2-0000-7000-8000-000000000009".to_owned(),
+        no_stage_ahead: false,
+        hold: None,
+        action_id: String::new(),
+    };
+    let (value, read) = round_trip(&ended);
+    assert_eq!(read, ended);
+    assert_eq!(value["ended"], true);
+    assert_eq!(value["run"], ended.run);
+    assert!(value.get("hold").is_none());
+
+    let held = AnswerResponse {
+        interaction: ended.interaction.clone(),
+        ended: false,
+        hold: Some(AnswerHold {
+            reason: "OVERRULE_PENDING".to_owned(),
+            review_url: "https://github.com/acme/app/pull/7#pullrequestreview-1".to_owned(),
+        }),
+        action_id: "0190f1d2-0000-7000-8000-00000000000a".to_owned(),
+        ..AnswerResponse::default()
+    };
+    let (value, read) = round_trip(&held);
+    assert_eq!(read, held);
+    assert!(value.get("ended").is_none());
+    assert_eq!(value["hold"]["reason"], "OVERRULE_PENDING");
+    assert_eq!(
+        value["hold"]["reviewUrl"],
+        "https://github.com/acme/app/pull/7#pullrequestreview-1"
+    );
+    assert_eq!(value["actionId"], held.action_id);
 }
 
 /// A reply with both kinds of entry, a message and a run.
@@ -392,6 +549,13 @@ impl attention_service_server::AttentionService for Unused {
         tonic::Response<mintswarm_proto::control::v1::AnswerPermissionResponse>,
         tonic::Status,
     > {
+        Err(tonic::Status::unimplemented("unused"))
+    }
+
+    async fn answer(
+        &self,
+        _: tonic::Request<AnswerRequest>,
+    ) -> Result<tonic::Response<AnswerResponse>, tonic::Status> {
         Err(tonic::Status::unimplemented("unused"))
     }
 }

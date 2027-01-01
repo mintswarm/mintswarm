@@ -26,14 +26,16 @@ import "mintswarm/watch/v1/github.proto";
 // sees the full list.
 //
 // The writes: `Respond` answers an item's question sets and sends a message,
-// `SaveDraft` keeps a person's unsent reply for an item, and
+// `SaveDraft` keeps a person's unsent reply for an item,
 // `AnswerPermission` answers a permission request with the item rule it
-// becomes. Each runs in one locked transaction of the job queue with its
-// action record. The caller is named by `session`, its console session's
-// UUID, recorded as `session:<uuid>`, and its client by the
-// `x-mintswarm-client` metadata: `Respond` and `AnswerPermission` need one of
-// `ui`, `console-mcp`, `cli`, `tracker` and `check_action`, and refuse any
-// other as `REQUEST_INVALID` naming `x-mintswarm-client`. A `request_id`, a
+// becomes, and `Answer` ends one interaction by one of its outcomes. Each
+// runs in one locked transaction of the job queue with its action record.
+// The caller is named by `session`, its console session's UUID, recorded as
+// `session:<uuid>`, and its client by the `x-mintswarm-client` metadata:
+// `Respond`, `AnswerPermission` and `Answer` need one of `ui`,
+// `console-mcp`, `cli`, `tracker` and `check_action`, and refuse any other
+// as `REQUEST_INVALID` naming `x-mintswarm-client`. `Answer` is answered
+// `UNIMPLEMENTED` with `ANSWER_UNIMPLEMENTED` until #1966. A `request_id`, a
 // UUID, that the same `session` sends again for the same call and target
 // within 24 hours of the committed answer gets that answer and changes
 // nothing; it is answered before anything else is checked. A refused write
@@ -125,6 +127,34 @@ service AttentionService {
   rpc AnswerPermission(AnswerPermissionRequest) returns (AnswerPermissionResponse) {
     option (google.api.http) = {
       post: "/v1/projects/{project}/interactions/{interaction}:answerPermission"
+      body: "*"
+    };
+  }
+
+  // Ends one interaction by one of the outcomes its entry offers, with the
+  // text the outcome takes. The target is
+  // `projects/{project}/interactions/{interaction}`. An approving outcome that
+  // a pending overrule holds posts its review and does not end the
+  // interaction: the response is a held approval, with `ended` false and its
+  // `hold`.
+  //
+  // Errors: `UNIMPLEMENTED` with `ANSWER_UNIMPLEMENTED`, before anything is
+  // read, until #1966; its `ErrorInfo` carries no metadata. Planned with
+  // #1966: `REQUEST_INVALID` (`INVALID_ARGUMENT`); `INTERACTION_NOT_FOUND`
+  // (`NOT_FOUND`); `STALE_SUBJECT` (`ABORTED`) for a `subject_sha256` other
+  // than the entry's; `FAILED_PRECONDITION` with `ALREADY_RESOLVED`,
+  // `INTERACTION_WITHDRAWN`, `INTERACTION_HELD`, `NOT_ANSWERABLE` for an
+  // interaction a job still blocks, such as a human call whose `before`
+  // hooks still run, `OUTCOME_NOT_OFFERED` for an outcome the entry does not
+  // offer, or for an interaction of a kind `Answer` does not end (a question
+  // set, an assumption or a permission request) whatever the outcome,
+  // `TEXT_NOT_TAKEN`, `TEXT_REQUIRED`, `UNSENT_RESPONSES` or
+  // `OVERRULE_PENDING`;
+  // `ACTION_REFUSED` (`PERMISSION_DENIED`) with an `ActionRefusal`. Each
+  // planned one carries an `ErrorInfo` naming the interaction.
+  rpc Answer(AnswerRequest) returns (AnswerResponse) {
+    option (google.api.http) = {
+      post: "/v1/projects/{project}/interactions/{interaction}:answer"
       body: "*"
     };
   }
@@ -303,6 +333,29 @@ message AttentionEntry {
     // Why a pull request was escalated.
     PullEscalationDetail pull_escalation = 14;
   }
+  // Its short reference: `s<n>` for a question set, `c<n>` for a human call,
+  // an escalation or a `cancelled` interaction, and empty for the other
+  // kinds. Served empty until #1966.
+  string reference = 15;
+  // The outcomes an `Answer` may give it, in the order they are offered.
+  // Served empty until #1966.
+  repeated AttentionOutcome outcomes = 16;
+  // The GitHub page where the person answers it when the Control API cannot;
+  // empty for none. Served empty until #1966.
+  string github_url = 17;
+}
+
+// One outcome an attention entry offers.
+message AttentionOutcome {
+  // Its name, as `Answer` takes it in `outcome`.
+  string name = 1;
+  // Whether it takes text.
+  bool takes_text = 2;
+  // Whether it needs text: an answer without text is refused.
+  bool needs_text = 3;
+  // Why giving this outcome cannot end the entry yet, such as
+  // `OVERRULE_PENDING`; empty when it can.
+  string held_reason = 4;
 }
 
 // A notice's content and recipients.
@@ -595,4 +648,50 @@ message AnswerPermissionResponse {
   mintswarm.job.v1.PermissionAnswer answer = 2;
   // The other open requests the rule settled and ended, oldest first.
   repeated string ended = 3;
+}
+
+// The request of `Answer`.
+message AnswerRequest {
+  // The project id.
+  string project = 1;
+  // The interaction's id, a UUID.
+  string interaction = 2;
+  // The outcome, one of those the entry offers.
+  string outcome = 3;
+  // The text, when the outcome takes any.
+  optional string text = 4;
+  // The `subject_sha256` of the entry the person was shown.
+  string subject_sha256 = 5;
+  // The caller's console session, a UUID.
+  string session = 6;
+  // The request id, a UUID.
+  string request_id = 7;
+}
+
+// What an accepted answer did.
+message AnswerResponse {
+  // The interaction's id, a UUID.
+  string interaction = 1;
+  // Whether the answer ended the interaction; false for a held approval.
+  bool ended = 2;
+  // The run that receives the text, a UUID; empty for none.
+  string run = 3;
+  // Whether no stage that could act on the text lies ahead in that run.
+  bool no_stage_ahead = 4;
+  // Why the answer could not end the interaction yet; unset when `ended`.
+  AnswerHold hold = 5;
+  // The plane's action id of the GitHub write the answer made, such as the
+  // posted review: the same text that `mintswarm.watch.v1.ActionRef` of the
+  // write's echo holds; empty for none.
+  string action_id = 6;
+}
+
+// A held approval: an approving answer that cannot end its interaction yet,
+// because an overrule that the approval covers is still pending. It is not
+// `INTERACTION_HELD`, which names an interaction held by a `cancelled` job.
+message AnswerHold {
+  // Why it is held, such as `OVERRULE_PENDING`.
+  string reason = 1;
+  // The URL of the review the answer posted; empty for none.
+  string review_url = 2;
 }
