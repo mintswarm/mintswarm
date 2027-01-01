@@ -7,8 +7,11 @@
 //! [`SecretBytes`], with the App id as the JWT's issuer. [`BotIdentity`] resolves the bee's bot
 //! login and noreply e-mail from its role config, without its key or a token. [`EnvoyConfig`] is
 //! the envoy's key-less role config, which the device flow's client id comes from.
-//! [`convert_manifest`] converts a manifest flow's code into the created App's identifiers and
-//! secrets, once and with no credential. [`FieldClient`]
+//! [`convert_manifest`] converts a manifest flow's code into the created App's identifiers,
+//! secrets, permissions and events, once and with no credential; [`public_app`] tells whether a
+//! public App holds a slug, [`authenticated_app`] reads an App's own record under a JWT its
+//! client id issues, and [`set_webhook_secret`] sets only its webhook secret, each once.
+//! [`FieldClient`]
 //! and [`GitHubFieldCatalogue`] read and write a role's issue field or labels with a token their
 //! caller passes in, and [`FieldPass::read_named`] reads any field's raw value by its name.
 //! [`IssueFieldWrites`] creates an organisation's issue fields and adds options to them with the
@@ -250,7 +253,9 @@ mod writes;
 
 pub use admin::{OrgAdmin, RepoAdmin, SettingsWrites};
 pub use app_manifest::{
-    AppOwner, CONVERSION_ENDPOINT, ConversionError, ConvertedApp, ManifestCode, convert_manifest,
+    APP_ENDPOINT, AppCallError, AppOwner, AppPermissions, AuthenticatedApp, CONVERSION_ENDPOINT,
+    ConversionError, ConvertedApp, HOOK_CONFIG_ENDPOINT, ManifestCode, PUBLIC_APP_ENDPOINT,
+    PublicApp, authenticated_app, convert_manifest, public_app, set_webhook_secret,
 };
 pub use assignees::{AssignedEvent, releasable};
 pub use branch_protection::{
