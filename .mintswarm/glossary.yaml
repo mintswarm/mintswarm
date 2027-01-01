@@ -5445,3 +5445,20 @@ terms:
     kind: "project"
     see: ["fork", "tracking tracker", "source tracker", "settings branch", "setup step"]
     refs: ["docs/architecture/project-trackers.md"]
+
+  - term: "ported tool"
+    definition: >-
+      A dogfood script whose behaviour a mintswarm-runner tool subcommand now provides. The
+      Ported tools table of the dogfooding README lists it with its Python script, its Rust
+      command, its gate and whether the session has switched to it.
+    kind: "project"
+    see: ["dogfooding"]
+    refs: [".mintswarm/dogfood/README.md#lockstep-with-rust"]
+
+  - term: "self-test switch"
+    definition: >-
+      The setting MSW_IMPL=rust with MSW_RUST_BIN, under which a dogfood tool's self-test runs
+      against its Rust command instead of its Python script.
+    kind: "project"
+    see: ["ported tool"]
+    refs: [".mintswarm/dogfood/README.md#lockstep-with-rust"]
