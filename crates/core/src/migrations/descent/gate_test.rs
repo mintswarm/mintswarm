@@ -38,7 +38,7 @@ fn gated(reads: FakeMergeReads, build: Option<RevId>) -> CodeFloors<FakeMergeRea
 async fn check(
     floors: &CodeFloors<FakeMergeReads>,
     rows: &[LedgerRow],
-) -> Result<Resolved, DescentRefusal> {
+) -> Result<Resolved, Box<DescentRefusal>> {
     let mut memo = floors.memo.lock().await;
     let resolved = resolve_rows(floors, &mut memo, rows).await?;
     check_ancestry(floors, &mut memo, &resolved.rows).await?;

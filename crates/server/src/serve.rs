@@ -3457,12 +3457,12 @@ fn start_state_sync(
 ///
 /// Once the settings refusals have passed, it starts the descent gate's first check, with
 /// [`migrations::descend`] on floors built [`with_gate`](CodeFloors::with_gate) and the
-/// binary's [`build_commit`](crate::build_commit). The check waits while the database cannot be
-/// reached or its migration ledger read, trying every second, with the `watch_log`
+/// binary's [`build_commit`](fn@crate::build_commit). The check waits while the database
+/// cannot be reached or its migration ledger read, trying every second, with the `watch_log`
 /// `waiting_to_open` line whenever the failure's class changes. Binding does not wait for it,
-/// but every use of the database does: the App keys' and webhook secrets' reads, and the opens
-/// of the watch logs and of every job queue pool, so nothing reads or writes the database
-/// before it passes. [`plane::start`] checks again under the migration lock before it applies
+/// but every use of the database does: the App keys' read and the read of the Apps' own webhook
+/// secrets, and the opens of the watch logs and of every job queue pool, so nothing reads or
+/// writes the database before it passes. [`plane::start`] checks again under the migration lock before it applies
 /// and once more after, answering from the same floors' memo. A refusal of any of them stops
 /// `serve` with that error, as a failed start does.
 ///

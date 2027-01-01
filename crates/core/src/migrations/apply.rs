@@ -178,7 +178,7 @@ pub enum ApplyError {
     /// The descent gate refused this binary: it cannot show that the build commit descends from
     /// a code floor row's commit. Before applying, nothing was applied.
     #[error("this binary is refused by the descent gate: {0}")]
-    Descent(DescentRefusal),
+    Descent(Box<DescentRefusal>),
     /// A pending file's schema could not be created.
     #[error("the schema {schema:?} could not be created, and no file was applied")]
     Schema {

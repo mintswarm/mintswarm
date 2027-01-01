@@ -163,8 +163,8 @@ fn refusal<M: MergeReads>(
     change: i64,
     commit: Option<String>,
     reason: DescentReason,
-) -> DescentRefusal {
-    DescentRefusal {
+) -> Box<DescentRefusal> {
+    Box::new(DescentRefusal {
         schema: row.schema.clone(),
         version: row.version.clone(),
         change,
@@ -173,7 +173,7 @@ fn refusal<M: MergeReads>(
         build: floors.build().cloned(),
         repository: floors.repository().to_owned(),
         reason,
-    }
+    })
 }
 
 /// Gives the code floor rows of `rows` with their commits, re-resolving each empty
@@ -185,7 +185,7 @@ pub(crate) async fn resolve_rows<M: MergeReads>(
     floors: &CodeFloors<M>,
     memo: &mut Memo,
     rows: &[LedgerRow],
-) -> Result<Resolved, DescentRefusal> {
+) -> Result<Resolved, Box<DescentRefusal>> {
     let mut resolved = Resolved::default();
     for row in rows {
         let Some(change) = row.floor_change else {
@@ -257,7 +257,7 @@ pub(crate) async fn check_ancestry<M: MergeReads>(
     floors: &CodeFloors<M>,
     memo: &mut Memo,
     rows: &[FloorRow],
-) -> Result<(), DescentRefusal> {
+) -> Result<(), Box<DescentRefusal>> {
     let Some(build) = floors.build() else {
         return Ok(());
     };
@@ -278,7 +278,7 @@ pub(crate) async fn check_ancestry<M: MergeReads>(
             Ok(Ancestry::DoesNotDescend) => DescentReason::DoesNotDescend,
             Err(error) => DescentReason::Ancestry(error),
         };
-        return Err(DescentRefusal {
+        return Err(Box::new(DescentRefusal {
             schema: row.schema.clone(),
             version: row.version.clone(),
             change: row.change,
@@ -287,7 +287,7 @@ pub(crate) async fn check_ancestry<M: MergeReads>(
             build: Some(build.clone()),
             repository: floors.repository().to_owned(),
             reason,
-        });
+        }));
     }
     Ok(())
 }
@@ -385,13 +385,11 @@ async fn descend_on<M: MergeReads>(
         })?;
         let written = write_back(client, &resolved.writes).await;
         // A lost client sends nothing more; its session, and the lock with it, ends with it.
-        if !client.is_lost() {
-            if apply::release(client).await.is_err() {
-                tracing::warn!(
-                    "after the descent gate's write-back the migration lock could not be \
-                     released; it goes with the session, which ends now"
-                );
-            }
+        if !client.is_lost() && apply::release(client).await.is_err() {
+            tracing::warn!(
+                "after the descent gate's write-back the migration lock could not be released; \
+                 it goes with the session, which ends now"
+            );
         }
         written?;
     }
