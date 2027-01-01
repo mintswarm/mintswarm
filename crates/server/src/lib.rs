@@ -101,6 +101,11 @@ pub const BUILD_COMMIT: Option<&str> = {
     }
 };
 
+/// [`BUILD_COMMIT`] as the commit id the descent gate checks, `None` for a build without one.
+pub fn build_commit() -> Option<mintswarm_domain::ids::RevId> {
+    BUILD_COMMIT.map(|commit| mintswarm_domain::ids::RevId(commit.to_owned()))
+}
+
 /// The version output: the package version, followed by the build commit in brackets when there
 /// is one, as [`build_commit::version_line`] makes it.
 pub const VERSION: &str = env!("MINTSWARM_SERVER_VERSION");

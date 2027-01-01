@@ -2062,6 +2062,140 @@ github:
         );
     }
 
+    /// The version of the code floor row [`insert_code_floor_row`] adds, with no file.
+    const FLOORED_VERSION: &str = "20990101000000";
+
+    /// Adds a code floor row to the migrated ledger of `db`: change 7 at a commit on
+    /// `acme/fork`, with no file of its version. Gives a client and the ledger's row count.
+    async fn insert_code_floor_row(db: &pg::TestDatabase) -> (tokio_postgres::Client, i64) {
+        let (client, connection) = db.config().connect(NoTls).await.expect("a connection");
+        tokio::spawn(connection);
+        client
+            .execute(
+                "INSERT INTO mintswarm_migrations.ledger \
+                 (schema, version, name, kind, sha256, floor_change, floor_commit, floor_source) \
+                 SELECT schema, $1, 'floored', kind, sha256, 7, $2, 'acme/fork' \
+                 FROM mintswarm_migrations.ledger LIMIT 1",
+                &[&FLOORED_VERSION, &"a".repeat(40)],
+            )
+            .await
+            .expect("the ledger takes a code floor row");
+        let rows = ledger_rows(&client).await;
+        (client, rows)
+    }
+
+    /// How many rows the migration ledger holds.
+    async fn ledger_rows(client: &tokio_postgres::Client) -> i64 {
+        client
+            .query_one("SELECT count(*) FROM mintswarm_migrations.ledger", &[])
+            .await
+            .expect("the ledger is read")
+            .get(0)
+    }
+
+    /// Asserts that `stderr` is the descent gate's refusal of [`insert_code_floor_row`]'s row.
+    fn assert_refused_by_the_gate(stderr: &str) {
+        assert!(stderr.contains("descent gate"), "{stderr}");
+        assert!(stderr.contains(FLOORED_VERSION), "{stderr}");
+        assert!(stderr.contains("acme/fork"), "{stderr}");
+    }
+
+    #[tokio::test]
+    async fn migrate_refuses_a_code_floor_row_it_cannot_show_it_descends_from() {
+        let db = pg::database().await.expect("a test database");
+        let dir = tempfile::TempDir::new().expect("a temporary directory");
+        let url = connection_string(db.config()).replace('"', "\\\"");
+        let config = dir.path().join("mintswarm.yaml");
+        // Only the database and the source repository, at a port nothing listens on: without a
+        // build commit the gate refuses before any read, and with one its read fails there.
+        std::fs::write(
+            &config,
+            format!(
+                "listen: 127.0.0.1:0\ndatabase:\n  url: \"{url}\"\ngithub:\n  api: http://127.0.0.1:1\n\
+                 source_repository:\n  repo: acme/fork\n"
+            ),
+        )
+        .expect("the settings are written");
+        let migrate = || {
+            let mut command = Command::new(BIN);
+            command
+                .current_dir(dir.path())
+                .args(["migrate", "--config"])
+                .arg(&config)
+                .env("MINTSWARM_SECRET_STORE_KEY", SECRET_STORE_KEY)
+                .env_remove("MINTSWARM_SECRET_STORE_KEY_FILE")
+                .env_remove("MINTSWARM_SOURCE_TOKEN")
+                .env_remove("MINTSWARM_SOURCE_TOKEN_FILE")
+                .stdin(Stdio::null());
+            for name in OVERRIDES {
+                command.env_remove(name);
+            }
+            let output = command.output().expect("migrate runs");
+            let stderr = String::from_utf8(output.stderr).expect("stderr is UTF-8");
+            (output.status.code(), stderr)
+        };
+        let (code, stderr) = migrate();
+        assert_eq!(code, Some(0), "{stderr}");
+
+        let (client, rows) = insert_code_floor_row(&db).await;
+        let (code, stderr) = migrate();
+        assert_eq!(code, Some(1), "{stderr}");
+        assert_refused_by_the_gate(&stderr);
+        assert_eq!(ledger_rows(&client).await, rows, "nothing was applied");
+    }
+
+    #[tokio::test]
+    async fn serve_as_a_standby_refuses_a_code_floor_row_before_it_leads() {
+        use mintswarm_core::plane::LEADER_LOCK_KEY;
+
+        let db = pg::database().await.expect("a test database");
+        mintswarm_core::plane::migrate(
+            db.config(),
+            &mintswarm_core::testing::merge_reads::unscripted_floors(),
+        )
+        .await
+        .expect("the test database is migrated");
+        let (client, rows) = insert_code_floor_row(&db).await;
+        // Another instance leads, so only the gate's first check can refuse this one.
+        client
+            .execute("SELECT pg_advisory_lock($1)", &[&LEADER_LOCK_KEY])
+            .await
+            .expect("the leader lock is free");
+        let dir = tempfile::TempDir::new().expect("a temporary directory");
+        let text = format!(
+            "listen: 127.0.0.1:0
+database:
+  url: \"{url}\"
+secret_store:
+  key:
+    store: file
+    service: mintswarm-secret-store
+    account: plane
+github_status:
+  endpoint: http://127.0.0.1:{closed}/components.json
+github:
+  api: http://127.0.0.1:1
+source_repository:
+  repo: acme/fork
+",
+            url = connection_string(db.config()).replace('"', "\\\""),
+            closed = free_port(),
+        );
+        let config = dir.path().join("mintswarm.yaml");
+        std::fs::write(&config, text).expect("the settings are written");
+        let mut command = serve_command(&dir);
+        command
+            .env_remove("MINTSWARM_SOURCE_TOKEN")
+            .env_remove("MINTSWARM_SOURCE_TOKEN_FILE")
+            .args(["--api-listen", "127.0.0.1:0", "--config"])
+            .arg(&config);
+        let mut serving = Serving::spawn(&mut command);
+        let (status, stderr) = serving.exit().await;
+        assert_eq!(status.code(), Some(1), "{stderr}");
+        assert_refused_by_the_gate(&stderr);
+        assert_eq!(ledger_rows(&client).await, rows, "nothing was applied");
+    }
+
     #[tokio::test]
     async fn serve_leaves_ready_calls_untaken() {
         use mintswarm_domain::ids::{IssueNumber, ProjectId};
