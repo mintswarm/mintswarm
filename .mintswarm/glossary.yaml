@@ -5338,3 +5338,12 @@ terms:
     see: ["code floor", "migration ledger"]
     not: ["source tracker"]
     refs: ["crates/config/src/plane.rs"]
+
+  - term: "build commit"
+    definition: >-
+      The commit a mintswarm-server binary was built from, given to the build as a full commit
+      id through a build-time variable and reported in the binary's version output; a binary
+      built without it has no build commit.
+    kind: "project"
+    see: ["code floor"]
+    refs: ["docker/server/Dockerfile"]
