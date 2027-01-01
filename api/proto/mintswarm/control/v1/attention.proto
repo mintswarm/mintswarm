@@ -139,15 +139,17 @@ service AttentionService {
   // `hold`.
   //
   // Errors: `UNIMPLEMENTED` with `ANSWER_UNIMPLEMENTED`, before anything is
-  // read, until #1966. Planned with #1966: `REQUEST_INVALID`
-  // (`INVALID_ARGUMENT`); `INTERACTION_NOT_FOUND` (`NOT_FOUND`);
-  // `STALE_SUBJECT` (`ABORTED`) for a `subject_sha256` other than the
-  // entry's; `FAILED_PRECONDITION` with `ALREADY_RESOLVED`,
-  // `INTERACTION_WITHDRAWN`, `INTERACTION_HELD`, `NOT_ANSWERABLE`,
-  // `OUTCOME_NOT_OFFERED`, `TEXT_NOT_TAKEN`, `TEXT_REQUIRED`,
-  // `UNSENT_RESPONSES` or `OVERRULE_PENDING`; `ACTION_REFUSED`
-  // (`PERMISSION_DENIED`) with an `ActionRefusal`. Each carries an
-  // `ErrorInfo` naming the interaction.
+  // read, until #1966; its `ErrorInfo` carries no metadata. Planned with
+  // #1966: `REQUEST_INVALID` (`INVALID_ARGUMENT`); `INTERACTION_NOT_FOUND`
+  // (`NOT_FOUND`); `STALE_SUBJECT` (`ABORTED`) for a `subject_sha256` other
+  // than the entry's; `FAILED_PRECONDITION` with `ALREADY_RESOLVED`,
+  // `INTERACTION_WITHDRAWN`, `INTERACTION_HELD`, `NOT_ANSWERABLE` for an
+  // interaction a job still blocks, such as a human call whose `before`
+  // hooks still run, `OUTCOME_NOT_OFFERED` for an outcome the entry does not
+  // offer, as at a kind `Answer` does not end, `TEXT_NOT_TAKEN`,
+  // `TEXT_REQUIRED`, `UNSENT_RESPONSES` or `OVERRULE_PENDING`;
+  // `ACTION_REFUSED` (`PERMISSION_DENIED`) with an `ActionRefusal`. Each
+  // planned one carries an `ErrorInfo` naming the interaction.
   rpc Answer(AnswerRequest) returns (AnswerResponse) {
     option (google.api.http) = {
       post: "/v1/projects/{project}/interactions/{interaction}:answer"

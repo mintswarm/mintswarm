@@ -312,16 +312,16 @@ The writes' error reasons, beside the reads' and `REQUEST_INVALID`:
 | `NOT_PERMISSION_REQUEST`, `NO_POLICY`, `UNKNOWN_AGENT` | `FAILED_PRECONDITION` | the interaction is no permission request, its work item has no pinned policy, or the policy does not hold the asking agent |
 | `RAW_ALLOW_REFUSED`, `SIMILAR_NOT_OFFERED`, `NARROWING_REFUSED` | `FAILED_PRECONDITION` | the item rules refuse the answer ([permissions](permissions.md)) |
 
-`Answer`'s reasons, all planned with [#1966](https://github.com/mintswarm/mintswarm/issues/1966) but the first, which is served now. Each carries an `ErrorInfo` naming the interaction.
+`Answer`'s reasons, all planned with [#1966](https://github.com/mintswarm/mintswarm/issues/1966) but the first, which is served now. Each planned reason carries an `ErrorInfo` naming the interaction in its metadata; `ANSWER_UNIMPLEMENTED` carries its reason with no metadata, since it is answered before the request is read.
 
 | Reason | Code | When |
 | --- | --- | --- |
 | `ANSWER_UNIMPLEMENTED` | `UNIMPLEMENTED` | every `Answer`, until #1966, before anything is read |
 | `REQUEST_INVALID` | `INVALID_ARGUMENT` | planned: an `interaction`, `session` or `request_id` that is not a UUID, an empty `outcome`, an empty `subject_sha256`, or an `x-mintswarm-client` outside the closed set |
 | `INTERACTION_NOT_FOUND` | `NOT_FOUND` | planned: an interaction that is not of the project, whatever its state |
-| `ALREADY_RESOLVED`, `INTERACTION_WITHDRAWN`, `INTERACTION_HELD`, `NOT_ANSWERABLE` | `FAILED_PRECONDITION` | planned: the interaction takes no answer: answered already, withdrawn, held by a `cancelled` job, or of a kind `Answer` does not end |
+| `ALREADY_RESOLVED`, `INTERACTION_WITHDRAWN`, `INTERACTION_HELD`, `NOT_ANSWERABLE` | `FAILED_PRECONDITION` | planned: the interaction takes no answer: answered already, withdrawn, held by a `cancelled` job, or not answerable yet because a job still blocks it, such as a human call whose `before` hooks still run (design #926, section 8.2) |
 | `STALE_SUBJECT` | `ABORTED` | planned: a `subject_sha256` that is not the entry's served one |
-| `OUTCOME_NOT_OFFERED` | `FAILED_PRECONDITION` | planned: an `outcome` the entry does not offer |
+| `OUTCOME_NOT_OFFERED` | `FAILED_PRECONDITION` | planned: an `outcome` the entry does not offer, which every outcome is at an interaction of a kind `Answer` does not end, such as a question set or a permission request, whose entry offers none |
 | `TEXT_NOT_TAKEN` | `FAILED_PRECONDITION` | planned: a `text` with an outcome that takes none |
 | `TEXT_REQUIRED` | `FAILED_PRECONDITION` | planned: no `text`, or a blank one, with an outcome that needs text |
 | `UNSENT_RESPONSES` | `FAILED_PRECONDITION` | planned: at a human call with `approves`, while the caller's or the owner's draft holds unsent answers |
