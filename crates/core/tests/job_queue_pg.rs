@@ -2,7 +2,8 @@
 //! real database: successors written by `complete`, blocking by failed and cancelled jobs,
 //! cycles, fences, work items deleted with their last job, the attempt log, the one clock and
 //! refused jobs. Postgres refuses the revision facts' migration on a database whose
-//! `run_revisions` holds a row, and the operator's undo file makes it apply there. The
+//! `run_revisions` holds a row. The operator's undo file removes the engine's tables while they
+//! are empty, and the tree then applies again. The
 //! `notice_kind` and `user_action_echoes` migrations apply headerless, below the code floor
 //! cut-over.
 //!
