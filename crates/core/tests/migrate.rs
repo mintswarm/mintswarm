@@ -10,9 +10,9 @@ use std::time::Duration;
 
 use deadpool_postgres::{Manager, Object, Pool, Runtime};
 use mintswarm_core::migrations::{
-    self, ApplyError, ApplyWarning, CodeFloors, Drift, LEDGER_SCHEMA, LEDGER_TABLE,
-    MIGRATION_LOCK_KEY, Outcome, OutsideFailure, UnresolvedFloor, UnresolvedReason, plan,
-    plan_database, recorded, validate,
+    self, ApplyError, ApplyWarning, CODE_FLOOR_CUT_OVER, CodeFloors, Drift, LEDGER_SCHEMA,
+    LEDGER_TABLE, MIGRATION_LOCK_KEY, NarrowingRefusal, Outcome, OutsideFailure, UnresolvedFloor,
+    UnresolvedReason, plan, plan_database, recorded, validate,
 };
 use mintswarm_core::testing::merge_reads::{FAKE_SOURCE, FakeMergeReads, unscripted_floors};
 use mintswarm_core::testing::pg;
@@ -392,51 +392,299 @@ async fn a_failing_file_stops_the_run_and_applies_nothing_of_itself() {
     assert!(!exists(&client, "mintswarm.c").await);
 }
 
+/// Versions above the code floor cut-over that no real migration reaches.
+const ABOVE_1: &str = "29990101000000";
+const ABOVE_2: &str = "29990101000001";
+
+#[test]
+fn the_test_versions_are_above_the_cut_over() {
+    assert!(ABOVE_1 > CODE_FLOOR_CUT_OVER);
+    assert!(ABOVE_2 > CODE_FLOOR_CUT_OVER);
+}
+
+/// The objects of the code floor rule's headerless refusals, as displayed.
+fn headerless(error: ApplyError) -> Vec<(String, String)> {
+    let ApplyError::Narrowing { refusals } = error else {
+        panic!("expected a code floor rule refusal, got {error:?}");
+    };
+    refusals
+        .into_iter()
+        .map(|refusal| match refusal {
+            NarrowingRefusal::Headerless { file, object, .. } => (file, object.to_string()),
+            NarrowingRefusal::Unsplit { .. } => panic!("expected a headerless refusal"),
+        })
+        .collect()
+}
+
+/// Code floors that resolve change 7 to `a…a`, strict.
+fn floors_7() -> CodeFloors<FakeMergeReads> {
+    FakeMergeReads::default()
+        .merged(PrNumber(7), rev('a'))
+        .floors(true)
+}
+
 #[tokio::test]
-async fn narrowing_an_applied_table_is_refused() {
+async fn a_headerless_narrowing_of_an_applied_table_above_the_cut_over_is_refused() {
     let db = pg::database().await.unwrap();
     let a = (up(V1, "create_t"), "CREATE TABLE t (id int);");
     apply(db.config(), &tree(std::slice::from_ref(&a)))
         .await
         .unwrap();
+    let client = connect(db.config()).await;
+    let before = ledger(&client).await;
 
-    let drop = up(V3, "drop_t");
+    let drop = up(ABOVE_1, "drop_t");
     let files = [
         a,
         (up(V2, "additive"), "CREATE TABLE c (id int);"),
         (drop.clone(), "DROP TABLE t;"),
     ];
     let error = apply(db.config(), &tree(&files)).await.unwrap_err();
+    let message = error.to_string();
+    assert!(message.contains("nothing was applied"), "{message}");
     let ApplyError::Narrowing { refusals } = error else {
-        panic!("expected a narrowing refusal, got {error:?}");
+        panic!("expected a code floor rule refusal, got {error:?}");
     };
-    assert!(
-        refusals
-            .iter()
-            .all(|refusal| refusal.to_string().starts_with(&drop))
-            && !refusals.is_empty(),
-        "{refusals:?}"
-    );
+    let [refusal @ NarrowingRefusal::Headerless { .. }] = refusals.as_slice() else {
+        panic!("one headerless refusal: {refusals:?}");
+    };
+    let message = refusal.to_string();
+    assert!(message.starts_with(&drop), "{message}");
+    assert!(message.contains(CODE_FLOOR_CUT_OVER), "{message}");
+    assert!(message.contains("-- migrate: code-floor #N"), "{message}");
 
-    let client = connect(db.config()).await;
-    assert_eq!(versions(&client).await, [V1]);
+    assert_eq!(ledger(&client).await, before);
     assert!(!exists(&client, "mintswarm.c").await);
     assert!(exists(&client, "mintswarm.t").await);
+}
+
+#[tokio::test]
+async fn a_headerless_drop_above_the_cut_over_of_a_table_a_pending_file_renamed_is_refused() {
+    let db = pg::database().await.unwrap();
+    let a = (up(V1, "create_t"), "CREATE TABLE t (id int);");
+    apply(db.config(), &tree(std::slice::from_ref(&a)))
+        .await
+        .unwrap();
+    let client = connect(db.config()).await;
+    let before = ledger(&client).await;
+
+    let rename = format!("{FLOOR_7}ALTER TABLE t RENAME TO u;\n");
+    let drop = up(ABOVE_1, "drop_u");
+    let files = [
+        a,
+        (up(V2, "rename_t"), rename.as_str()),
+        (drop.clone(), "DROP TABLE u;"),
+    ];
+    let floors = floors_7();
+    let error = apply_with(db.config(), &tree(&files), &floors)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        headerless(error),
+        [(drop, "relation mintswarm.u".to_owned())]
+    );
+    assert_eq!(floors.reads().merge_commit_calls(), 0);
+    assert_eq!(ledger(&client).await, before);
+    assert!(exists(&client, "mintswarm.t").await);
+    assert!(!exists(&client, "mintswarm.u").await);
+}
+
+#[tokio::test]
+async fn a_headerless_drop_above_the_cut_over_in_a_schema_a_pending_file_renamed_is_refused() {
+    let db = pg::database().await.unwrap();
+    let a = (
+        up(V1, "other"),
+        "CREATE SCHEMA other; CREATE TABLE other.t (id int);",
+    );
+    apply(db.config(), &tree(std::slice::from_ref(&a)))
+        .await
+        .unwrap();
+    let client = connect(db.config()).await;
+    let before = ledger(&client).await;
+
+    let rename = format!("{FLOOR_7}ALTER SCHEMA other RENAME TO moved;\n");
+    let drop = up(ABOVE_1, "drop_moved_t");
+    let files = [
+        a,
+        (up(V2, "move_other"), rename.as_str()),
+        (drop.clone(), "DROP TABLE moved.t;"),
+    ];
+    let error = apply_with(db.config(), &tree(&files), &floors_7())
+        .await
+        .unwrap_err();
+    assert_eq!(headerless(error), [(drop, "relation moved.t".to_owned())]);
+    assert_eq!(ledger(&client).await, before);
+    assert!(exists(&client, "other.t").await);
+    assert!(!schema_exists(&client, "moved").await);
+}
+
+/// A 70-byte name whose first 63 bytes are `prefix` repeated, then `tail`.
+fn long_name(prefix: char, tail: &str) -> String {
+    let name = format!("{}{tail}", prefix.to_string().repeat(63));
+    assert_eq!(name.len(), 70);
+    name
+}
+
+#[tokio::test]
+async fn a_headerless_drop_above_the_cut_over_of_a_long_named_table_is_refused() {
+    let db = pg::database().await.unwrap();
+    let long = long_name('l', "_tailed");
+    let create = format!("CREATE TABLE {long} (id int);");
+    let a = (up(V1, "create_long"), create.as_str());
+    apply(db.config(), &tree(std::slice::from_ref(&a)))
+        .await
+        .unwrap();
+    let client = connect(db.config()).await;
+    let before = ledger(&client).await;
+    let stored = format!("mintswarm.{}", &long[..63]);
+    assert!(exists(&client, &stored).await);
+
+    let drop_text = format!("DROP TABLE {long};");
+    let drop = up(ABOVE_1, "drop_long");
+    let files = [a, (drop.clone(), drop_text.as_str())];
+    let error = apply(db.config(), &tree(&files)).await.unwrap_err();
+    assert_eq!(
+        headerless(error),
+        [(drop, format!("relation mintswarm.{long}"))]
+    );
+    assert_eq!(ledger(&client).await, before);
+    assert!(exists(&client, &stored).await);
+}
+
+#[tokio::test]
+async fn a_headerless_drop_above_the_cut_over_of_a_long_rename_target_is_refused() {
+    let db = pg::database().await.unwrap();
+    let a = (up(V1, "create_t"), "CREATE TABLE t (id int);");
+    apply(db.config(), &tree(std::slice::from_ref(&a)))
+        .await
+        .unwrap();
+    let client = connect(db.config()).await;
+    let before = ledger(&client).await;
+
+    let target = long_name('r', "_aaaaaa");
+    let other = long_name('r', "_bbbbbb");
+    let rename = format!("{FLOOR_7}ALTER TABLE t RENAME TO {target};\n");
+    let drop_text = format!("DROP TABLE {other};");
+    let drop = up(ABOVE_1, "drop_long");
+    let files = [
+        a,
+        (up(V2, "rename_t"), rename.as_str()),
+        (drop.clone(), drop_text.as_str()),
+    ];
+    let error = apply_with(db.config(), &tree(&files), &floors_7())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        headerless(error),
+        [(drop, format!("relation mintswarm.{other}"))]
+    );
+    assert_eq!(ledger(&client).await, before);
+    assert!(exists(&client, "mintswarm.t").await);
+}
+
+#[tokio::test]
+async fn a_headerless_narrowing_of_an_applied_table_at_the_cut_over_is_applied() {
+    let db = pg::database().await.unwrap();
+    let a = (up(V1, "create_t"), "CREATE TABLE t (id int);");
+    apply(db.config(), &tree(std::slice::from_ref(&a)))
+        .await
+        .unwrap();
+
+    let files = [a, (up(CODE_FLOOR_CUT_OVER, "drop_t"), "DROP TABLE t;")];
+    let outcome = apply(db.config(), &tree(&files)).await.unwrap();
+    assert_eq!(outcome.applied.len(), 1);
+
+    let client = connect(db.config()).await;
+    assert_eq!(versions(&client).await, [V1, CODE_FLOOR_CUT_OVER]);
+    assert!(!exists(&client, "mintswarm.t").await);
 }
 
 #[tokio::test]
 async fn narrowing_a_table_created_in_the_same_run_is_applied() {
     let db = pg::database().await.unwrap();
     let files = [
-        (up(V1, "create_t"), "CREATE TABLE t (id int);"),
-        (up(V2, "drop_t"), "DROP TABLE t;"),
+        (up(ABOVE_1, "create_t"), "CREATE TABLE t (id int);"),
+        (up(ABOVE_2, "drop_t"), "DROP TABLE t;"),
     ];
     let outcome = apply(db.config(), &tree(&files)).await.unwrap();
     assert_eq!(outcome.applied.len(), 2);
 
     let client = connect(db.config()).await;
-    assert_eq!(versions(&client).await, [V1, V2]);
+    assert_eq!(versions(&client).await, [ABOVE_1, ABOVE_2]);
     assert!(!exists(&client, "mintswarm.t").await);
+
+    let db = pg::database().await.unwrap();
+    let files = [(
+        up(ABOVE_1, "create_t2"),
+        "CREATE TABLE t2 (id int); CREATE UNIQUE INDEX t2_id ON t2 (id);",
+    )];
+    let outcome = apply(db.config(), &tree(&files)).await.unwrap();
+    assert_eq!(outcome.applied.len(), 1);
+
+    let client = connect(db.config()).await;
+    assert_eq!(versions(&client).await, [ABOVE_1]);
+    assert!(exists(&client, "mintswarm.t2_id").await);
+}
+
+#[tokio::test]
+async fn an_advisory_on_an_applied_table_is_a_warning() {
+    let db = pg::database().await.unwrap();
+    let a = (up(V1, "create_t"), "CREATE TABLE t (id int);");
+    apply(db.config(), &tree(std::slice::from_ref(&a)))
+        .await
+        .unwrap();
+    let check = "ALTER TABLE t ADD CONSTRAINT c CHECK (id > 0);";
+    let files = [a.clone(), (up(V2, "check_t"), check)];
+    let outcome = apply(db.config(), &tree(&files)).await.unwrap();
+    let advisories: Vec<String> = outcome
+        .warnings
+        .iter()
+        .filter_map(|warning| match warning {
+            ApplyWarning::Advisory(notice) => Some(notice.to_string()),
+            _ => None,
+        })
+        .collect();
+    let [advisory] = advisories.as_slice() else {
+        panic!("one advisory: {:?}", outcome.warnings);
+    };
+    assert!(advisory.starts_with(&up(V2, "check_t")), "{advisory}");
+    assert!(advisory.contains("relation mintswarm.t"), "{advisory}");
+
+    let db = pg::database().await.unwrap();
+    let files = [a, (up(V2, "check_t"), check)];
+    let outcome = apply(db.config(), &tree(&files)).await.unwrap();
+    assert_eq!(outcome.applied.len(), 2);
+    assert!(
+        !outcome
+            .warnings
+            .iter()
+            .any(|warning| matches!(warning, ApplyWarning::Advisory(_))),
+        "{:?}",
+        outcome.warnings
+    );
+}
+
+#[tokio::test]
+async fn a_pending_file_that_cannot_be_split_is_refused_below_the_cut_over() {
+    let db = pg::database().await.unwrap();
+    let unsplit = up(V2, "unsplit");
+    let files = [
+        (up(V1, "create_a"), "CREATE TABLE a (id int);"),
+        (unsplit.clone(), "CREATE TABLE b (id int); SELECT 'open"),
+    ];
+    let error = apply(db.config(), &tree(&files)).await.unwrap_err();
+    let ApplyError::Narrowing { refusals } = error else {
+        panic!("expected a code floor rule refusal, got {error:?}");
+    };
+    let [NarrowingRefusal::Unsplit { file, .. }] = refusals.as_slice() else {
+        panic!("one unsplit refusal: {refusals:?}");
+    };
+    assert_eq!(file, &unsplit);
+
+    let client = connect(db.config()).await;
+    assert!(versions(&client).await.is_empty());
+    assert!(!exists(&client, "mintswarm.a").await);
+    assert!(!exists(&client, "mintswarm.b").await);
 }
 
 #[tokio::test]
@@ -1089,35 +1337,32 @@ async fn a_file_without_the_header_records_no_code_floor() {
 }
 
 #[tokio::test]
-async fn a_headered_narrowing_of_an_applied_table_is_still_refused() {
+async fn a_headered_narrowing_of_an_applied_table_is_applied_and_records_its_code_floor() {
     let db = pg::database().await.unwrap();
     let a = (up(V1, "create_t"), "CREATE TABLE t (id int);");
     apply(db.config(), &tree(std::slice::from_ref(&a)))
         .await
         .unwrap();
-    let client = connect(db.config()).await;
-    let before = ledger(&client).await;
 
-    let drop = up(V2, "drop_t");
     let text = format!("{FLOOR_7}DROP TABLE t;\n");
-    let files = [a, (drop.clone(), text.as_str())];
-    let floors = FakeMergeReads::default()
-        .merged(PrNumber(7), rev('a'))
-        .floors(true);
-    let error = apply_with(db.config(), &tree(&files), &floors)
+    let files = [a, (up(ABOVE_1, "drop_t"), text.as_str())];
+    let floors = floors_7();
+    let outcome = apply_with(db.config(), &tree(&files), &floors)
         .await
-        .unwrap_err();
-    let ApplyError::Narrowing { refusals } = error else {
-        panic!("expected a narrowing refusal, got {error:?}");
-    };
-    assert!(
-        !refusals.is_empty()
-            && refusals
-                .iter()
-                .all(|refusal| refusal.to_string().starts_with(&drop)),
-        "{refusals:?}"
+        .unwrap();
+    assert_eq!(outcome.applied.len(), 1);
+    assert_eq!(floors.reads().merge_commit_calls(), 1);
+
+    let client = connect(db.config()).await;
+    assert!(!exists(&client, "mintswarm.t").await);
+    assert_eq!(
+        code_floors(&client).await,
+        [
+            (V1.to_owned(), (None, None, None)),
+            (
+                ABOVE_1.to_owned(),
+                (Some(7), Some(rev('a').0), Some(FAKE_SOURCE.to_owned()))
+            ),
+        ]
     );
-    assert_eq!(floors.reads().merge_commit_calls(), 0);
-    assert_eq!(ledger(&client).await, before);
-    assert!(exists(&client, "mintswarm.t").await);
 }

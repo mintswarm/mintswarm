@@ -4,8 +4,20 @@
 //! statement by statement outside a transaction, and its ledger row is written after its last
 //! statement succeeded.
 //!
+//! Under the lock, right after the plan, the code floor rule judges the pending files: a file
+//! that cannot be split is refused, and so is a narrowing change in a file without a code-floor
+//! header whose version is above the code floor cut-over, [`CODE_FLOOR_CUT_OVER`], when its
+//! object existed before the pending set. Objects are compared and looked up by their names as
+//! Postgres stores them, cut to 63 bytes, and a column or constraint counts by the relation or
+//! type holding it. An object existed before the pending set when a pending statement brings it
+//! into place without creating it, such as the new name of a rename or move; when a pending
+//! statement may bring objects it does not name and no pending statement creates it; or when the
+//! database's catalog holds it. A narrowing in a file with the header, in a file at or below the
+//! cut-over, or of an object the pending set creates, is admitted. Each refusal is reported and
+//! nothing runs.
+//!
 //! Each pending file's code-floor header is resolved through the hosting integration under the
-//! lock, after the plan and the interim narrowing rule and before the first file runs, and the
+//! lock, after the plan and the code floor rule and before the first file runs, and the
 //! code floor goes into the file's ledger row. With strict mode on, a header that does not
 //! resolve refuses the run there, before any file runs.
 //!
@@ -25,6 +37,7 @@
 //! an index build may rightly run for minutes: under `serve` losing the leader lock ends them, by
 //! dropping the run, and under `mintswarm-server migrate` only the operator does.
 
+use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::fmt;
 use std::time::Duration;
@@ -38,16 +51,68 @@ use crate::queue::LOCK_WAIT_DEFAULT;
 #[cfg(all(test, feature = "pg-tests"))]
 mod unanswered_test;
 
+use super::catalog;
 use super::descent::{self, DescentRefusal};
 use super::floors::{self, CodeFloors, RecordedFloor, UnresolvedFloor};
 use super::ledger::{self, Drift, KIND_MIGRATION, LedgerRow, lines};
-use super::narrowing::{self, Notice, Refusal};
-use super::sql::{self, Token};
+use super::narrowing::{self, Narrowing, Notice, Object};
+use super::sql::{self, LexError, Token};
 use super::tree::{Migration, Report, TreeError, Warning, validate};
 
 /// The session advisory lock key every run holds while it reads the ledger and applies files:
 /// the ASCII bytes `mswmigra`. The leader lock and any other advisory lock must not reuse it.
 pub const MIGRATION_LOCK_KEY: i64 = 0x6d73_776d_6967_7261;
+
+/// The code floor cut-over: the migration version at or below which apply admits a headerless
+/// narrowing change of an object created before the pending set, and above which it refuses
+/// one. It is compared with a file's 14-digit version as a string.
+pub const CODE_FLOOR_CUT_OVER: &str = "20261230183125";
+
+/// Why the code floor rule refuses the pending files at apply.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NarrowingRefusal {
+    /// A narrowing change, in a file without a code-floor header above the code floor cut-over,
+    /// of an object that existed before the pending migrations.
+    Headerless {
+        /// The up file, relative to the tree root.
+        file: String,
+        /// The statement's first line, counted from 1.
+        line: usize,
+        /// The statement's text, comments removed and whitespace collapsed.
+        statement: String,
+        /// The narrowing.
+        narrowing: Narrowing,
+        /// The object it narrows, as the file names it.
+        object: Object,
+    },
+    /// A pending file whose text cannot be split safely, so none of it is read.
+    Unsplit {
+        /// The up file, relative to the tree root.
+        file: String,
+        /// Why.
+        error: LexError,
+    },
+}
+
+impl fmt::Display for NarrowingRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Headerless {
+                file,
+                line,
+                statement,
+                narrowing,
+                object,
+            } => write!(
+                f,
+                "{file}:{line}: {statement}: narrows {object} ({narrowing}), which exists before the pending migrations, in a file above the code floor cut-over {CODE_FLOOR_CUT_OVER} without a code-floor header; the file needs the header '-- migrate: code-floor #N', N the merged change that stopped using it"
+            ),
+            Self::Unsplit { file, error } => write!(f, "{file}: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for NarrowingRefusal {}
 
 /// How long a run waits between tries for the migration lock.
 const LOCK_RETRY: Duration = Duration::from_millis(100);
@@ -79,7 +144,8 @@ pub enum ApplyWarning {
         /// The recorded name.
         name: String,
     },
-    /// The interim narrowing rule's advisory on a pending file.
+    /// An added check or foreign key in a pending file on a table that existed before the
+    /// pending migrations, which old writers may break on but which needs no code-floor header.
     Advisory(Notice),
     /// A pending file's code-floor header did not resolve without strict mode; the file is
     /// recorded with its change and repository and no merge commit.
@@ -153,14 +219,20 @@ pub enum ApplyError {
         /// Every drift, in version order.
         drifts: Vec<Drift>,
     },
-    /// The interim narrowing rule refuses the pending files.
+    /// The code floor rule refuses the pending files.
     #[error(
-        "the pending migrations are refused by the narrowing rule, and nothing was applied:{}",
+        "the pending migrations are refused by the code floor rule, and nothing was applied:{}",
         lines(.refusals)
     )]
     Narrowing {
-        /// Every refusal, in chain order.
-        refusals: Vec<Refusal>,
+        /// Every refusal, in version and statement order.
+        refusals: Vec<NarrowingRefusal>,
+    },
+    /// The database's catalog could not be read for the code floor rule.
+    #[error("could not read the database catalog for the code floor rule; nothing was applied")]
+    Catalog {
+        /// The client's error.
+        source: tokio_postgres::Error,
     },
     /// With strict mode on, pending files' code-floor headers did not resolve to a merge
     /// commit.
@@ -311,8 +383,11 @@ impl fmt::Display for OutsideFailure {
 ///
 /// The tree is checked first. A dedicated connection then takes the migration lock, polling
 /// every 100 ms while another run holds it, creates the ledger if it is missing, and plans the
-/// tree against it: an edited or renamed applied file, or a narrowing the interim rule refuses,
-/// stops the run before anything is written. The pending files' code-floor headers are then
+/// tree against it: an edited or renamed applied file stops the run before anything is written.
+/// The code floor rule then judges the pending files, and a pending file that cannot be split,
+/// or a narrowing change of an object that existed before the pending set in a file without a
+/// code-floor header above [`CODE_FLOOR_CUT_OVER`], stops the run with
+/// [`ApplyError::Narrowing`] before anything is written. The pending files' code-floor headers are then
 /// resolved through `floors`, each change read once; with strict mode on, one that does not
 /// resolve stops the run before any file runs, and otherwise it is a warning and its row keeps
 /// no merge commit. When `floors` carry the descent gate, it runs before the headers are
@@ -614,9 +689,16 @@ pub(super) enum FileFailure<R> {
     Refused(R),
 }
 
-/// Creates the ledger if it is missing, plans the tree against it and runs the interim rule
-/// over the pending files. Gives the pending migrations with their bytes, in version order, and
-/// the ledger's rows as it read them.
+/// Creates the ledger if it is missing, plans the tree against it and runs the code floor rule
+/// over the pending files, before the descent gate, the header resolution or any file. Gives the
+/// pending migrations with their bytes, in version order, and the ledger's rows as it read them.
+///
+/// The pending files are read once with [`narrowing::read_files`]. A file that cannot be split
+/// is refused, whatever its version. A narrowing in a file without a code-floor header whose
+/// version is above [`CODE_FLOOR_CUT_OVER`] is refused when its object, by its stored names,
+/// existed before the pending set: by the pending places' reading, or else by the catalog. An
+/// advisory whose table existed that way is a warning. Only those two cases look anything up, and
+/// each distinct object once.
 async fn prepare<'a>(
     client: &LimitedClient,
     report: &'a Report,
@@ -658,14 +740,92 @@ async fn prepare<'a>(
             )
         })
         .collect();
-    let verdict = narrowing::check(&texts);
-    if !verdict.is_accepted() {
-        return Err(ApplyError::Narrowing {
-            refusals: verdict.refusals,
-        });
-    }
-    warnings.extend(verdict.advisories.into_iter().map(ApplyWarning::Advisory));
+    code_floor_rule(client, &pending, &texts, warnings).await?;
     Ok((pending, rows))
+}
+
+/// The code floor rule over the pending files and their texts, in version order, as
+/// [`prepare`] describes it.
+async fn code_floor_rule(
+    client: &LimitedClient,
+    pending: &[(&Migration, &[u8])],
+    texts: &[(&str, &str)],
+    warnings: &mut Vec<ApplyWarning>,
+) -> Result<(), ApplyError> {
+    let reading = narrowing::read_files(texts);
+    let places = narrowing::pending_places(&reading);
+    let mut refusals: Vec<NarrowingRefusal> = reading
+        .unsplit
+        .iter()
+        .map(|(file, error)| NarrowingRefusal::Unsplit {
+            file: file.clone(),
+            error: error.clone(),
+        })
+        .collect();
+    let mut looked_up: BTreeMap<Object, bool> = BTreeMap::new();
+    let mut advisories = Vec::new();
+    for read in &reading.statements {
+        let above_cut_over = pending
+            .iter()
+            .find(|(migration, _)| migration.up == read.file)
+            .is_some_and(|(migration, _)| {
+                migration.code_floor.is_none() && migration.version.as_str() > CODE_FLOOR_CUT_OVER
+            });
+        if above_cut_over {
+            for (narrowing, object) in &read.reading.narrowings {
+                if existed(client, &places, &mut looked_up, object).await? {
+                    refusals.push(NarrowingRefusal::Headerless {
+                        file: read.file.clone(),
+                        line: read.statement.line,
+                        statement: read.statement.text.clone(),
+                        narrowing: *narrowing,
+                        object: object.clone(),
+                    });
+                }
+            }
+        }
+        for (advisory, object) in &read.reading.advisories {
+            if existed(client, &places, &mut looked_up, object).await? {
+                advisories.push(Notice {
+                    file: read.file.clone(),
+                    line: read.statement.line,
+                    statement: read.statement.text.clone(),
+                    advisory: *advisory,
+                    object: object.clone(),
+                });
+            }
+        }
+    }
+    if !refusals.is_empty() {
+        return Err(ApplyError::Narrowing { refusals });
+    }
+    warnings.extend(advisories.into_iter().map(ApplyWarning::Advisory));
+    Ok(())
+}
+
+/// Whether `object` existed before the pending set, by its stored names: by the pending places'
+/// reading, or else by the catalog, each distinct stored object looked up once.
+async fn existed(
+    client: &LimitedClient,
+    places: &narrowing::Places,
+    looked_up: &mut BTreeMap<Object, bool>,
+    object: &Object,
+) -> Result<bool, ApplyError> {
+    let stored = object.stored();
+    if places.existed_by_reading(&stored) {
+        return Ok(true);
+    }
+    if let Some(existed) = looked_up.get(&stored) {
+        return Ok(*existed);
+    }
+    let existed = catalog::existed(client, &stored)
+        .await
+        .map_err(|error| match error {
+            StatementError::Postgres(source) => ApplyError::Catalog { source },
+            StatementError::Unanswered(source) => ApplyError::Unanswered { file: None, source },
+        })?;
+    looked_up.insert(stored, existed);
+    Ok(existed)
 }
 
 /// What [`prepare`] gives: the pending migrations with their bytes, and the ledger's rows.
