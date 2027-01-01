@@ -3,7 +3,7 @@
 //! change's merge commit.
 //!
 //! [`apply`](super::apply) resolves the headers under the migration lock, after the plan and
-//! the interim narrowing rule and before any file runs, for the pending files only, and it reads
+//! the code floor rule and before any file runs, for the pending files only, and it reads
 //! each change once. A resolved header is recorded in its file's migration ledger row as the
 //! change, its merge commit and the repository. With strict mode on, a header that cannot be
 //! resolved, because the change is not merged, is not found, or its read fails, refuses the

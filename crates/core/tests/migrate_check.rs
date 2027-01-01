@@ -3,7 +3,7 @@
 
 #![cfg(test)]
 
-use mintswarm_core::migrations::narrowing::{CodeFloorNarrowing, Name, Narrowing, Object, Refusal};
+use mintswarm_core::migrations::narrowing::{CodeFloorNarrowing, Name, Narrowing, Object};
 use mintswarm_core::migrations::{
     BranchCheck, CheckError, CheckNotice, CheckWarning, TreeError, check_against_base, embedded,
 };
@@ -224,7 +224,7 @@ fn a_grant_or_revoke_in_any_file_is_refused_naming_the_file_and_the_statement() 
     );
 }
 
-// The interim narrowing rule.
+// Narrowings of base and new objects.
 
 #[test]
 fn a_narrowing_of_a_base_object_is_refused_and_of_a_new_one_accepted() {
@@ -236,25 +236,11 @@ fn a_narrowing_of_a_base_object_is_refused_and_of_a_new_one_accepted() {
         ],
     );
     let refused = check(&base(), &on_base);
-    let [
-        CheckError::Narrowing(Refusal::Narrowing { file, .. }),
-        CheckError::MissingCodeFloor(CodeFloorNarrowing {
-            file: floor_file, ..
-        }),
-    ] = refused.errors.as_slice()
+    let [CheckError::MissingCodeFloor(CodeFloorNarrowing { file, .. })] = refused.errors.as_slice()
     else {
-        panic!(
-            "one narrowing refusal and one missing code floor: {:?}",
-            refused.errors
-        );
+        panic!("one missing code floor: {:?}", refused.errors);
     };
     assert_eq!(file, &up(V2, "unique"));
-    assert_eq!(floor_file, &up(V2, "unique"));
-    assert!(
-        refused.errors[0]
-            .to_string()
-            .ends_with("narrowing waits for floors")
-    );
 
     let base = without(without(base(), &up(V3, "t3")), &down(V3, "t3"));
     let on_new = plus(
@@ -373,10 +359,8 @@ fn a_narrowing_of_an_object_the_change_creates_is_not_a_code_floor_narrowing_in_
     );
     let checked = check(&base, &created_later);
     assert!(missing_floors(&checked).is_empty(), "{:?}", checked.errors);
-    let [CheckError::Narrowing(Refusal::Narrowing { file, .. })] = checked.errors.as_slice() else {
-        panic!("one interim refusal: {:?}", checked.errors);
-    };
-    assert_eq!(file, &up(V2, "unique"));
+    assert!(checked.is_accepted(), "{:?}", checked.errors);
+    assert_eq!(checked.order, [up(V2, "unique"), up(V3, "t2")]);
 }
 
 #[test]
@@ -387,12 +371,6 @@ fn a_code_floor_narrowing_without_a_header_names_the_file_the_object_and_the_hea
     );
     let checked = check(&base(), &branch);
     assert!(!checked.is_accepted());
-    assert!(
-        checked
-            .errors
-            .iter()
-            .any(|error| matches!(error, CheckError::Narrowing(Refusal::Narrowing { .. })))
-    );
     let message = checked
         .errors
         .iter()
@@ -454,7 +432,7 @@ fn a_headered_new_file_that_cannot_be_split_has_no_unneeded_code_floor_error() {
 }
 
 #[test]
-fn a_headered_code_floor_narrowing_is_still_refused_by_the_interim_rule() {
+fn a_headered_code_floor_narrowing_passes_the_check() {
     let branch = plus(
         base(),
         &[(
@@ -463,11 +441,98 @@ fn a_headered_code_floor_narrowing_is_still_refused_by_the_interim_rule() {
         )],
     );
     let checked = check(&base(), &branch);
-    assert!(!checked.is_accepted());
-    let [CheckError::Narrowing(Refusal::Narrowing { file, .. })] = checked.errors.as_slice() else {
-        panic!("one interim refusal: {:?}", checked.errors);
+    assert!(checked.is_accepted(), "{:?}", checked.errors);
+    assert!(checked.errors.is_empty());
+    assert_eq!(checked.order, [up(V2, "unique")]);
+}
+
+#[test]
+fn an_advisory_is_a_notice_on_a_base_table_and_none_on_a_new_one() {
+    let on_base = plus(
+        base(),
+        &[(
+            up(V2, "check"),
+            "ALTER TABLE t1 ADD CONSTRAINT c CHECK (id > 0);",
+        )],
+    );
+    let checked = check(&base(), &on_base);
+    assert!(checked.is_accepted(), "{:?}", checked.errors);
+    let [CheckNotice::Advisory(notice)] = checked.notices.as_slice() else {
+        panic!("one advisory: {:?}", checked.notices);
     };
-    assert_eq!(file, &up(V2, "unique"));
+    assert_eq!(notice.file, up(V2, "check"));
+    let message = notice.to_string();
+    assert!(message.contains("relation mintswarm.t1"), "{message}");
+
+    let on_new = plus(
+        base(),
+        &[(
+            up(V2, "check"),
+            "CREATE TABLE t2 (id int); ALTER TABLE t2 ADD CONSTRAINT c CHECK (id > 0);",
+        )],
+    );
+    let checked = check(&base(), &on_new);
+    assert!(checked.is_accepted(), "{:?}", checked.errors);
+    assert!(checked.notices.is_empty(), "{:?}", checked.notices);
+}
+
+#[test]
+fn a_drop_of_a_base_table_renamed_by_the_change_needs_a_header() {
+    let branch = plus(
+        base(),
+        &[
+            (
+                up(V2, "rename"),
+                &format!("{FLOOR_450}ALTER TABLE t1 RENAME TO u;"),
+            ),
+            (up("20260104000000", "drop"), "DROP TABLE u;"),
+        ],
+    );
+    let checked = check(&base(), &branch);
+    assert_eq!(
+        missing_floors(&checked),
+        [(up("20260104000000", "drop"), relation_of("mintswarm", "u"))],
+        "{:?}",
+        checked.errors
+    );
+}
+
+#[test]
+fn a_drop_in_a_schema_the_change_renames_needs_a_header() {
+    let base = plus(
+        base(),
+        &[(
+            up("20260101000001", "other"),
+            "CREATE SCHEMA other; CREATE TABLE other.t (id int);",
+        )],
+    );
+    let branch = plus(
+        base.clone(),
+        &[
+            (
+                up(V2, "move"),
+                &format!("{FLOOR_450}ALTER SCHEMA other RENAME TO moved;"),
+            ),
+            (up("20260104000000", "drop"), "DROP TABLE moved.t;"),
+        ],
+    );
+    let checked = check(&base, &branch);
+    let missing = missing_floors(&checked);
+    assert_eq!(
+        missing,
+        [(up("20260104000000", "drop"), relation_of("moved", "t"))],
+        "{:?}",
+        checked.errors
+    );
+    assert!(
+        checked.errors[0].to_string().contains("relation moved.t"),
+        "{:?}",
+        checked.errors
+    );
+}
+
+fn relation_of(schema: &str, name: &str) -> Object {
+    Object::Relation(Name::new(schema, name))
 }
 
 // The enum rules.
@@ -656,14 +721,6 @@ fn the_user_action_echoes_migration_is_a_narrowing_of_a_base_table() {
         .collect();
     let checked = check_against_base(&base, embedded()).expect("the base is valid");
     let echoes = "mintswarm/migrations/20261229195848_user_action_echoes.up.sql";
-    assert!(
-        checked.errors.iter().any(|error| matches!(
-            error,
-            CheckError::Narrowing(Refusal::Narrowing { file, .. }) if file == echoes
-        )),
-        "{:?}",
-        messages(&checked.errors)
-    );
     assert!(
         checked.errors.iter().any(|error| matches!(
             error,
