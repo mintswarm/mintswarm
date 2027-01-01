@@ -1,7 +1,7 @@
 //! The control plane's `mintswarm.yaml`: its keys and defaults, the project entries parsed into
 //! records, the Apps by role and the SecretStore settings, the environment overrides and their
-//! `_FILE` forms, and that neither the database URL, the password nor the SecretStore key is ever
-//! shown.
+//! `_FILE` forms, the plane source repository and its token, and that neither the database URL,
+//! the password, the SecretStore key nor the source repository's token is ever shown.
 
 #![cfg(test)]
 
@@ -16,10 +16,10 @@ use mintswarm_config::{
     ApprovalsSettings, DATABASE_PASSWORD_ENV, DATABASE_URL_ENV, DEFAULT_ASSIGNMENT_TIMEOUT,
     DEFAULT_GIT_HOST, DEFAULT_GITHUB_API, DEFAULT_GITHUB_STATUS_ENDPOINT,
     DEFAULT_GITHUB_STATUS_INTERVAL, DEFAULT_GITHUB_WEB, DEFAULT_MEMORY_BRANCH,
-    DEFAULT_PHASE2_GUARD, DEFAULT_PRIORITY_KNEE, DevelopmentRunner, Error, GithubSettings,
-    GithubStatusSettings, Host, LISTEN_ENV, MAX_ASSIGNMENT_TIMEOUT, MAX_GITHUB_STATUS_INTERVAL,
-    MAX_PHASE2_GUARD, MAX_PRIORITY_KNEE, PlaneConfig, PrioritySettings, QueueSettings,
-    SECRET_STORE_KEY_ENV, Secret, app_name, load_plane_config,
+    DEFAULT_PHASE2_GUARD, DEFAULT_PRIORITY_KNEE, DEFAULT_SOURCE_REPOSITORY, DevelopmentRunner,
+    Error, GithubSettings, GithubStatusSettings, Host, LISTEN_ENV, MAX_ASSIGNMENT_TIMEOUT,
+    MAX_GITHUB_STATUS_INTERVAL, MAX_PHASE2_GUARD, MAX_PRIORITY_KNEE, PlaneConfig, PrioritySettings,
+    QueueSettings, SECRET_STORE_KEY_ENV, SOURCE_TOKEN_ENV, Secret, app_name, load_plane_config,
 };
 use mintswarm_domain::auth::SecretRef;
 use mintswarm_domain::hosting::GitHost;
@@ -1801,4 +1801,172 @@ fn unknown_keys_under_apps_and_secret_store_are_refused() {
         "secret_store.extra",
     );
     assert_eq!(error.message(), "unknown key", "{error}");
+}
+
+/// [`MINIMAL`] with `source_repository` set to `block`, written after the key.
+fn with_source_repository(block: &str) -> String {
+    format!("{MINIMAL}source_repository:{block}\n")
+}
+
+/// The source repository's token as loaded, exposed.
+fn source_token(config: &PlaneConfig) -> Option<&str> {
+    config.source_repository.token.as_ref().map(Secret::expose)
+}
+
+#[test]
+fn without_the_source_repository_the_plane_reads_mintswarm() {
+    assert_eq!(DEFAULT_SOURCE_REPOSITORY, "mintswarm/mintswarm");
+    for text in [MINIMAL.to_owned(), with_source_repository(" null")] {
+        let config = load(&text).expect("loads");
+        assert_eq!(config.source_repository.repo, DEFAULT_SOURCE_REPOSITORY);
+        assert_eq!(config.source_repository.token, None);
+    }
+}
+
+#[test]
+fn a_source_repository_without_a_repo_keeps_the_default_with_its_token() {
+    for block in [
+        format!(" {{ token: {PLANTED} }}"),
+        format!(" {{ repo: null, token: {PLANTED} }}"),
+    ] {
+        let config = load(&with_source_repository(&block)).expect("loads");
+        assert_eq!(config.source_repository.repo, DEFAULT_SOURCE_REPOSITORY);
+        assert_eq!(source_token(&config), Some(PLANTED), "{block}");
+    }
+}
+
+#[test]
+fn the_source_repository_takes_another_owner_and_name() {
+    let config = load(&with_source_repository(" { repo: acme/fork }")).expect("loads");
+    assert_eq!(config.source_repository.repo, "acme/fork");
+    assert_eq!(config.source_repository.token, None);
+}
+
+#[test]
+fn a_malformed_source_repository_is_refused_at_its_path() {
+    for repo in ["mintswarm", "a/b/c", "/x", "'a b/c'", "''", "7"] {
+        let text = with_source_repository(&format!(" {{ repo: {repo} }}"));
+        schema_error_at(load(&text), "source_repository.repo");
+    }
+    schema_error_at(load(&with_source_repository(" 7")), "source_repository");
+    schema_error_at(
+        load(&with_source_repository(
+            " { repo: acme/fork, branch: main }",
+        )),
+        "source_repository.branch",
+    );
+}
+
+#[test]
+fn the_source_token_comes_from_the_key_the_variable_or_its_file() {
+    let dir = dir("source_token");
+    let file = dir.join("token");
+    std::fs::write(&file, "from-a-file\n").expect("written");
+    let file = file.display().to_string();
+    let file_env = format!("{SOURCE_TOKEN_ENV}_FILE");
+    let keyed = with_source_repository(" { token: from-the-key }");
+
+    let config = load(&keyed).expect("loads");
+    assert_eq!(source_token(&config), Some("from-the-key"));
+    let config =
+        load_plane_config(MINIMAL, env(&[(SOURCE_TOKEN_ENV, "from-the-env")])).expect("loads");
+    assert_eq!(source_token(&config), Some("from-the-env"));
+    let config = load_plane_config(MINIMAL, env(&[(&file_env, &file)])).expect("loads");
+    assert_eq!(source_token(&config), Some("from-a-file"));
+
+    let config =
+        load_plane_config(&keyed, env(&[(SOURCE_TOKEN_ENV, "from-the-env")])).expect("loads");
+    assert_eq!(
+        source_token(&config),
+        Some("from-the-env"),
+        "the variable wins"
+    );
+    let config = load_plane_config(&keyed, env(&[(&file_env, &file)])).expect("loads");
+    assert_eq!(source_token(&config), Some("from-a-file"), "the file wins");
+}
+
+#[test]
+fn an_unusable_source_token_override_is_refused_at_the_variable() {
+    let dir = dir("source_token_unusable");
+    let file = dir.join("token");
+    std::fs::write(&file, "x").expect("written");
+    let file = file.display().to_string();
+    let empty = dir.join("empty");
+    std::fs::write(&empty, "\n").expect("written");
+    let empty = empty.display().to_string();
+    let missing = dir.join("missing").display().to_string();
+    let file_env = format!("{SOURCE_TOKEN_ENV}_FILE");
+
+    let both = [(SOURCE_TOKEN_ENV, "x"), (file_env.as_str(), file.as_str())];
+    schema_error_at(load_plane_config(MINIMAL, env(&both)), SOURCE_TOKEN_ENV);
+    schema_error_at(
+        load_plane_config(MINIMAL, env(&[(SOURCE_TOKEN_ENV, "")])),
+        SOURCE_TOKEN_ENV,
+    );
+    for value in [empty.as_str(), missing.as_str()] {
+        schema_error_at(
+            load_plane_config(MINIMAL, env(&[(&file_env, value)])),
+            &file_env,
+        );
+    }
+}
+
+#[test]
+fn the_source_token_is_never_shown() {
+    let dir = dir("source_token_hidden");
+    let file = dir.join("token");
+    std::fs::write(&file, format!("{PLANTED}\n")).expect("written");
+    let file = file.display().to_string();
+    let file_env = format!("{SOURCE_TOKEN_ENV}_FILE");
+
+    let result = load(&with_source_repository(&format!(" {{ token: {PLANTED} }}")));
+    assert!(result.is_ok());
+    assert_hidden(&result, "given by the key");
+    let result = load_plane_config(MINIMAL, env(&[(SOURCE_TOKEN_ENV, PLANTED)]));
+    assert!(result.is_ok());
+    assert_hidden(&result, "given by the variable");
+    let result = load_plane_config(MINIMAL, env(&[(&file_env, &file)]));
+    assert!(result.is_ok());
+    assert_hidden(&result, "given by the _FILE form");
+
+    let both = [
+        (SOURCE_TOKEN_ENV, PLANTED),
+        (file_env.as_str(), file.as_str()),
+    ];
+    let result = load_plane_config(MINIMAL, env(&both));
+    assert_hidden(&result, "with both forms set");
+    schema_error_at(result, SOURCE_TOKEN_ENV);
+
+    for block in [
+        format!(" {{ token: [{PLANTED}] }}"),
+        format!(" {{ token: {{ {PLANTED}: 1 }} }}"),
+        " { token: '' }".to_owned(),
+    ] {
+        let result = load(&with_source_repository(&block));
+        assert_hidden(&result, &block);
+        schema_error_at(result, "source_repository.token");
+    }
+
+    // An unquoted integer beyond i64, and a binary literal, are scalars YAML cannot convert:
+    // each is refused with its message replaced.
+    for unconvertible in ["18446744073709551615", "0b1101011101"] {
+        let result = load(&with_source_repository(&format!(
+            "\n  token: {unconvertible}"
+        )));
+        let error = result.as_ref().expect_err("YAML cannot convert the scalar");
+        assert!(matches!(error, Error::Yaml { .. }), "{error:?}");
+        assert_eq!(error.path(), "source_repository.token", "{error}");
+        assert!(
+            !format!("{error} {error:?}").contains(unconvertible),
+            "{error}"
+        );
+    }
+
+    // An unquoted 30-digit integer converts to a number, which is not a token, and is refused
+    // without its digits.
+    let digits = "123456789012345678901234567890";
+    let result = load(&with_source_repository(&format!("\n  token: {digits}")));
+    assert_hidden(&result, "a 30-digit integer");
+    let error = schema_error_at(result, "source_repository.token");
+    assert!(!format!("{error} {error:?}").contains(digits), "{error}");
 }
