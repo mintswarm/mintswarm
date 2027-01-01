@@ -251,7 +251,9 @@ pub fn check_against_base(
     let branch_report = match validate(branch) {
         Ok(report) => Some(report),
         Err(errors) => {
-            check.errors.extend(errors.into_iter().map(CheckError::Tree));
+            check
+                .errors
+                .extend(errors.into_iter().map(CheckError::Tree));
             None
         }
     };
@@ -272,7 +274,10 @@ pub fn check_against_base(
                 .extend(drifts.into_iter().map(CheckError::Drift)),
             Ok(planned) => {
                 let pending = planned.pending;
-                check.order = pending.iter().map(|migration| migration.up.clone()).collect();
+                check.order = pending
+                    .iter()
+                    .map(|migration| migration.up.clone())
+                    .collect();
                 let texts: Vec<(&str, &str)> = pending
                     .iter()
                     .map(|migration| (migration.up.as_str(), text_of(branch, &migration.up)))
@@ -403,7 +408,10 @@ fn warnings(
         let Some(statements) = statements.get(down.file.as_str()) else {
             continue;
         };
-        for statement in statements.iter().filter(|statement| deletes_rows(statement)) {
+        for statement in statements
+            .iter()
+            .filter(|statement| deletes_rows(statement))
+        {
             check.warnings.push(CheckWarning::DownDeletesRows {
                 file: down.file.clone(),
                 line: statement.line,
