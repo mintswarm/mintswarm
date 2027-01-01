@@ -190,12 +190,19 @@ variants, for what is visible, its order and what each block holds; `plan-packag
 alone; and a package of `msw_render_package` with the parsed lines of the rules crate's fixture
 `packages/plan.md`; the design, decomposition and TL;DR templates and the plan template under `human`
 likewise, through `package-post.sh`, `judged-decomposition.sh` and `plan-package.sh`, against the
-fixtures `design.md`, `decomposition.md` and `plan-human.md`. It passes `fact request` and `fact decision` to that binary on a
+fixtures `design.md`, `decomposition.md` and `plan-human.md`; and the runner's tools that
+`preconditions.py` and `package.py` call: `tool verdict-subjects protected` against the protected-path
+patterns and the plan and landing cases on protected paths, `tool verdict-subjects gate-words` in the gate-change
+cases, `tool identities` over fixture App configs, and `tool glossary changes` and `tool screen packages` in
+the package cases, while the stubbed skill scripts get the stub world's logins from a wrapper of that binary;
+and, with MSW_RUST_BIN unset, that each tool runs through `runner-at-base.sh --head origin/<work branch>`. It passes `fact request` and `fact decision` to that binary on a
 temporary MINTSWARM_JOURNAL seeded with real `stage_run_started` and `confidence_scored` lines,
 then reads each line's eventName and attribute keys; `root` and `append --issue`, which read the
-tracker, stay logged only. Without MSW_IMPL=rust, a fake `frontmatter show` answers the band, plan-precondition and decomposition-precondition cases
-from the document's JSON frontmatter, refusing one without an envelope on a complete assessment or
-landing, with an unknown band, or a complete plan without a footprint.
+tracker, stay logged only. Without MSW_IMPL=rust, a fake runner answers the band, plan-precondition and decomposition-precondition cases:
+its `frontmatter show` reads the document's JSON frontmatter, refusing one without an envelope on a complete
+assessment or landing, with an unknown band, or a complete plan without a footprint; its `identities`,
+`verdict-subjects`, `glossary changes` and `screen packages` answer as the runner's tools do on the cases'
+inputs. The stubbed copy's `runner-at-base.sh` logs its arguments and runs that fake.
 
 Prints one `ok` or `FAIL` line per check, and exits 1 when any check fails.
 """
@@ -554,7 +561,13 @@ def show_with(binary: str):
 
 def test_plan(tmp: Path):
     with show_with(show_binary(tmp)):
-        plan_cases(tmp)
+        plan_cases(tmp, subjects=False)
+
+
+def test_plan_subjects(tmp: Path):
+    """The plan cases whose outcome turns on the protected paths `tool verdict-subjects` reads."""
+    with show_with(show_binary(tmp)):
+        plan_cases(tmp, subjects=True)
 
 
 PLAN_KEEPER, PLAN_BEE, PLAN_CUTOVER = "keeper-app[bot]", "bee-app[bot]", "2026-12-01T00:00:00Z"
@@ -569,7 +582,9 @@ def plan_argv(tmp: Path, rec: dict, plan: str, analysis: str, assessment: str, c
     return argv + ["--bee", PLAN_BEE, "--cutover", PLAN_CUTOVER, "--protected", protected, "--gates", gates]
 
 
-def plan_cases(tmp: Path):
+def plan_cases(tmp: Path, subjects: bool):
+    """The cases of `preconditions.py plan`: with `subjects`, those whose outcome turns on a protected path,
+    else the others."""
     protected, gates = live_protected(tmp), live_gates(tmp)
     question = "Which store keeps the keys?"
     long_ = "Which store keeps the keys " + "and which of the rotation schedules applies to each of them " * 4 + "?"
@@ -595,9 +610,13 @@ def plan_cases(tmp: Path):
         triggers=(),
         status="usable",
         judged=None,
+        subject=False,
     ):
         """Runs `plan` on the case, and the plan form of `verdicts` too when `verdicts` is not None or
-        `status` is not usable; `judged` is the assessment digest the record holds, the case's when None."""
+        `status` is not usable; `judged` is the assessment digest the record holds, the case's when None.
+        A `subject` case runs only with `subjects`, any other only without."""
+        if subject != subjects:
+            return
         text = plan_text() if text is None else text
         plan = write(tmp, "plan.md", text)
         analysis = write(tmp, "analysis.md", "# Analysis\n")
@@ -649,6 +668,7 @@ def plan_cases(tmp: Path):
         "a protected footprint file without a verdict refuses",
         "missing-verdict",
         text=guarded,
+        subject=True,
     )
     safe, unsafe = verdict("safe", script), verdict("unsafe", script)
     for confidence, below in ((95, None), (60, "low-confidence")):
@@ -666,6 +686,7 @@ def plan_cases(tmp: Path):
                 confidence=confidence,
                 text=guarded,
                 verdicts=verdicts,
+                subject=True,
             )
     case(
         "an unsafe verdict refuses before a related row, the floor and another trigger",
@@ -674,10 +695,12 @@ def plan_cases(tmp: Path):
         triggers=("undeclared-high",),
         text=plan_text([script], related=related_rows(("#12", "duplicate"))),
         verdicts=[unsafe],
+        subject=True,
     )
-    case("an unusable judgement with a protected path", "missing-verdict", text=guarded, status="unusable")
+    case("an unusable judgement with a protected path", "missing-verdict", text=guarded, status="unusable",
+         subject=True)  # fmt: skip
     case("an unusable judgement's own verdict counts for nothing", "missing-verdict", text=guarded,
-         status="unusable", verdicts=[safe])  # fmt: skip
+         status="unusable", verdicts=[safe], subject=True)  # fmt: skip
     case("an unusable judgement without a protected path", "low-confidence", status="unusable")
     for status in ("usable", "unusable"):
         case(f"another assessment's digest, {status}", "digest-mismatch", text=guarded, verdicts=[safe],
@@ -779,10 +802,11 @@ def plan_cases(tmp: Path):
         "an upper-cased protected footprint file without a verdict refuses",
         "missing-verdict",
         text=plan_text([".CLAUDE/SKILLS/msw-land/land.sh"]),
+        subject=True,
     )
     saved = Path(protected).read_text()
     Path(protected).write_text("")
-    case("no protected glob refuses", "unreadable-input")
+    case("no protected glob refuses", "unreadable-input", subject=True)
     Path(protected).write_text(saved)
     no_footprint = plan_text().replace('"footprint"', '"unused"')
     case("a plan the tool refuses", "unreadable-input", text=no_footprint)
@@ -828,9 +852,8 @@ def gate_change_cases(tmp: Path):
     """The safety verdicts `plan` and the plan form of `verdicts` need on the gate changes of a plan, each
     case run through both."""
     protected, live = live_protected(tmp), live_gates(tmp)
-    matching = P.load("msw_plan_floor", P.PLAN_FLOOR).matching
     check("no protected glob matches the gate file of these cases",
-          not matching(P.protected_globs(protected), GATE_FILE, ci=True))  # fmt: skip
+          not P.protected_hits(P.protected_globs(protected), [GATE_FILE]))  # fmt: skip
 
     def case(name, refusal=None, files=(GATE_FILE,), entries=(), verdicts=(), hits=(), confidence=92,
              status="usable", globs=protected, gates=live, manifests=(), new_files=(), names=(), others=()):  # fmt: skip
@@ -941,7 +964,8 @@ def gate_change_cases(tmp: Path):
 
     for name, shape in (
         ("a manifest only", {"files": (PLAIN_FILE,), "manifests": ("Cargo.toml",)}),
-        ("a new file only", {"files": (PLAIN_FILE,), "new_files": ("Cargo.toml",)}),
+        # A new file is also in files, as the frontmatter reader requires.
+        ("a new file", {"files": (PLAIN_FILE, "Cargo.toml"), "new_files": ("Cargo.toml",)}),
     ):
         case(f"{name}, no verdict", "missing-verdict", names=("Cargo.toml",), **shape)
         case(f"{name}, a safe verdict", verdicts=[verdict("safe", "Cargo.toml")], **shape)
@@ -987,11 +1011,26 @@ def gate_change_cases(tmp: Path):
 def test_landing_verdicts(tmp: Path):
     """The landing form of `preconditions.py verdicts`: each outcome, and a record of another document
     or of another head refused `digest-mismatch` before any verdict is read."""
+    with show_with(show_binary(tmp)):
+        landing_cases(tmp, subjects=False)
+
+
+def test_landing_subjects(tmp: Path):
+    """The landing cases whose outcome turns on the protected paths `tool verdict-subjects` reads."""
+    with show_with(show_binary(tmp)):
+        landing_cases(tmp, subjects=True)
+
+
+def landing_cases(tmp: Path, subjects: bool):
+    """The cases of the landing form of `preconditions.py verdicts`: with `subjects`, those whose outcome
+    turns on a protected path, else the others."""
     protected = write(tmp, "protected", "AGENTS.md\n.claude/skills/**\n")
     waived = write(tmp, "waived", "".join(f"{trigger}\n" for trigger in WAIVED))
 
     def case(name, refusal=None, paths=("AGENTS.md", "README.md"), verdicts=(), triggers=(), status="usable",
-             judged=None, head=HEAD, folders=None, steers=(), answers=None):  # fmt: skip
+             judged=None, head=HEAD, folders=None, steers=(), answers=None, subject=False):  # fmt: skip
+        if subject != subjects:
+            return
         document = write(tmp, "landing.md", judged_document("landing", list(verdicts), 90, triggers))
         layer = {"status": status, "sha256": judged or digest_of(document), "hard_triggers": list(triggers)}
         if verdicts:
@@ -1008,12 +1047,13 @@ def test_landing_verdicts(tmp: Path):
         expect(f"verdicts of a landing, {name}", argv + ["--waived", waived], refusal)
 
     safe, unsafe = verdict("safe", "AGENTS.md"), verdict("unsafe", "AGENTS.md")
-    case("no protected path", paths=("README.md",))
-    case("a safe verdict", verdicts=[safe])
-    case("no verdict", "missing-verdict")
-    case("an unsafe verdict", "unsafe-verdict", verdicts=[unsafe])
-    case("a safe and an unsafe verdict", "unsafe-verdict", verdicts=[safe, unsafe])
-    case("one of two paths covered", "missing-verdict", paths=("AGENTS.md", ".claude/skills/x"), verdicts=[safe])
+    case("no protected path", paths=("README.md",), subject=True)
+    case("a safe verdict", verdicts=[safe], subject=True)
+    case("no verdict", "missing-verdict", subject=True)
+    case("an unsafe verdict", "unsafe-verdict", verdicts=[unsafe], subject=True)
+    case("a safe and an unsafe verdict", "unsafe-verdict", verdicts=[safe, unsafe], subject=True)
+    case("one of two paths covered", "missing-verdict", paths=("AGENTS.md", ".claude/skills/x"), verdicts=[safe],
+         subject=True)  # fmt: skip
     for waiver in WAIVED:
         listed = dict(paths=("README.md",), triggers=(waiver,))
         case(f"a {waiver} trigger without a verdict", "missing-verdict", **listed)
@@ -1028,18 +1068,20 @@ def test_landing_verdicts(tmp: Path):
     case("an unusable judgement", "missing-verdict", status="unusable", verdicts=[safe])
     for name, file in ODD_NAMES.items():
         odd = f".claude/skills/{file}"
-        case(f"a protected path with {name} and no verdict", "missing-verdict", paths=(odd,))
-        case(f"a protected path with {name} and a safe verdict", paths=(odd,), verdicts=[verdict("safe", odd)])
+        case(f"a protected path with {name} and no verdict", "missing-verdict", paths=(odd,), subject=True)
+        case(f"a protected path with {name} and a safe verdict", paths=(odd,), verdicts=[verdict("safe", odd)],
+             subject=True)  # fmt: skip
         case(f"an experimental path with {name}", paths=(f"lab/{file}",), folders="lab\n", triggers=("credentials",))
     lab, inside = "AGENTS.md\nlab/b/**\n", ("lab/a.rs", "lab/b/c.ts")
     write(tmp, "protected", lab)
     trigger = dict(paths=inside, triggers=("credentials",), folders="lab\n")
     covered = verdict("safe", "lab/b/c.ts")
     other = verdict("unsafe", "credentials")
-    case("a protected path of an experimental change without a verdict", "missing-verdict", **trigger)
+    case("a protected path of an experimental change without a verdict", "missing-verdict", subject=True, **trigger)
     case("a protected path of an experimental change, judged unsafe", "unsafe-verdict",
-         verdicts=[verdict("unsafe", "lab/b/c.ts")], **trigger)  # fmt: skip
-    case("only the protected path of an experimental change counts", verdicts=[covered, other], **trigger)
+         verdicts=[verdict("unsafe", "lab/b/c.ts")], subject=True, **trigger)  # fmt: skip
+    case("only the protected path of an experimental change counts", verdicts=[covered, other], subject=True,
+         **trigger)  # fmt: skip
     case("an experimental change without a protected path", verdicts=[other], **dict(trigger, paths=("lab/a.rs",)))
     case("a path outside the folders ends the exemption", "unsafe-verdict", verdicts=[covered, other],
          **dict(trigger, paths=(*inside, "README.md")))  # fmt: skip
@@ -1084,6 +1126,8 @@ def test_landing_verdicts(tmp: Path):
         for name, verdicts in (("safe", [safe]), ("unsafe", [unsafe]), ("missing", [])):
             case(f"a record of {what} with a {name} verdict", "digest-mismatch", verdicts=verdicts, **other)
         case(f"a record of {what} with an unusable judgement", "digest-mismatch", status="unusable", **other)
+    if subjects:
+        return
     (tmp / "landing.json").unlink()
     argv = ["verdicts", "--record", str(tmp / "landing.json"), "--landing", str(tmp / "landing.md"), "--head", HEAD]
     argv += ["--paths", str(tmp / "paths"), "--protected", protected]
@@ -1252,43 +1296,163 @@ def test_protected_parity(tmp: Path):
                     expect(f"protected parity {path} {name}", argv, refusal)
 
 
-FAKE_SHOW = r"""#!/usr/bin/env bash
-# tool frontmatter show PATH: the document's frontmatter, written as one JSON object, refused (exit 2)
-# when it is not one, when a complete assessment or landing has no envelope, when the envelope's band is
-# unknown, or when a complete plan has no footprint.
-exec python3 -I -c '
-import json, sys
-lines = open(sys.argv[1], encoding="utf-8").read().split("\n")
-if lines[0] != "---" or "---" not in lines[1:]:
-    sys.exit(2)
-try:
-    shown = json.loads("\n".join(lines[1 : lines.index("---", 1)]))
-except ValueError:
-    sys.exit(2)
-envelope = shown.get("envelope") if isinstance(shown, dict) else None
-if not isinstance(shown, dict):
-    sys.exit(2)
-complete = shown.get("status") == "complete"
-if complete and shown.get("artefact") in ("assessment", "landing") and envelope is None:
-    sys.exit(2)
-if complete and shown.get("artefact") == "plan" and not isinstance(shown.get("footprint"), dict):
-    sys.exit(2)
-bands = ("blocked", "uncertain", "needs-review", "likely-safe", "safe")
-if envelope is not None and envelope.get("band") not in bands:
-    sys.exit(2)
-print(json.dumps(shown))
-' "$4"
+FAKE_RUNNER = r'''
+"""The plain mode's stand-in for `mintswarm-runner tool ARGS`, run as `fake-runner.py tool ARGS`:
+
+- `frontmatter show PATH`: the document's frontmatter, written as one JSON object, refused (exit 2) when it
+  is not one, when a complete assessment or landing has no envelope, when the envelope's band is unknown,
+  or when a complete plan has no footprint;
+- `identities`: `bee`, `keeper` and `2026-01-01T00:00:00Z`, one a line, or exit 2 when `$MSW_STUB/identities-fail`
+  exists;
+- `verdict-subjects protected --globs FILE --paths FILE`: the paths a glob matches, by a regular expression
+  of the floor's glob, case-insensitively, each once;
+- `verdict-subjects gate-words --gates FILE`: the config, then each shell-split word of every command and
+  its part after `=`, resolved from the root, exit 2 for a run, gate or command the floor refuses;
+- `glossary --worktree DIR changes ...`: the canned listing of no change;
+- `screen packages --record FILE`: the record's packages when it is a plan-mode dependency-screen record
+  of version 1 whose packages are a list, else exit 2.
 """
+
+import json
+import os
+import re
+import shlex
+import sys
+from pathlib import Path
+
+
+def fail(message):
+    sys.stderr.write(message + "\n")
+    sys.exit(2)
+
+
+def flag(args, name):
+    return args[args.index(name) + 1]
+
+
+def frontmatter_show(path):
+    lines = open(path, encoding="utf-8").read().split("\n")
+    if lines[0] != "---" or "---" not in lines[1:]:
+        sys.exit(2)
+    try:
+        shown = json.loads("\n".join(lines[1 : lines.index("---", 1)]))
+    except ValueError:
+        sys.exit(2)
+    if not isinstance(shown, dict):
+        sys.exit(2)
+    envelope = shown.get("envelope")
+    complete = shown.get("status") == "complete"
+    if complete and shown.get("artefact") in ("assessment", "landing") and envelope is None:
+        sys.exit(2)
+    if complete and shown.get("artefact") == "plan" and not isinstance(shown.get("footprint"), dict):
+        sys.exit(2)
+    bands = ("blocked", "uncertain", "needs-review", "likely-safe", "safe")
+    if envelope is not None and envelope.get("band") not in bands:
+        sys.exit(2)
+    print(json.dumps(shown))
+
+
+def glob(pattern):
+    out, i = [], 0
+    while i < len(pattern):
+        for token, regex in (("**/", "(?:.*/)?"), ("**", ".*"), ("*", "[^/]*"), ("?", "[^/]")):
+            if pattern.startswith(token, i):
+                out.append(regex)
+                i += len(token)
+                break
+        else:
+            out.append(re.escape(pattern[i]))
+            i += 1
+    return re.compile("".join(out), re.DOTALL | re.IGNORECASE)
+
+
+def protected(args):
+    globs = [glob(line) for line in Path(flag(args, "--globs")).read_text(encoding="utf-8").splitlines() if line]
+    paths = json.loads(Path(flag(args, "--paths")).read_text(encoding="utf-8"))
+    print(json.dumps([p for p in dict.fromkeys(paths) if any(g.fullmatch(p) for g in globs)]))
+
+
+def resolved(name):
+    steps = []
+    for segment in name.split("/"):
+        if segment == ".." and steps and steps[-1] != "..":
+            steps.pop()
+        elif segment not in ("", "."):
+            steps.append(segment)
+    return "/".join(steps)
+
+
+def gate_words(args):
+    gates = json.loads(Path(flag(args, "--gates")).read_text(encoding="utf-8"))
+    run = gates.get("run") if isinstance(gates, dict) else fail("verdict-subjects: not a mapping")
+    if not isinstance(run or [], list):
+        fail("verdict-subjects: pipeline.gates.run must be a list")
+    words = [".mintswarm/config.yaml"]
+    for gate in run or []:
+        if not isinstance(gate, dict) or not isinstance(gate.get("command"), str):
+            fail("verdict-subjects: a gate without a command string")
+        lex = shlex.shlex(gate["command"], posix=True, punctuation_chars=True)
+        lex.whitespace_split, lex.commenters = True, ""
+        try:
+            split = list(lex)
+        except ValueError:
+            fail("verdict-subjects: a command does not split")
+        for word in split:
+            words += [resolved(word), resolved(word.partition("=")[2])]
+    print(json.dumps(words))
+
+
+def identities():
+    if (Path(os.environ.get("MSW_STUB", "/nonexistent")) / "identities-fail").exists():
+        fail("identities: the bee's config: missing")
+    print("bee\nkeeper\n2026-01-01T00:00:00Z")
+
+
+def screen_packages(args):
+    try:
+        record = json.loads(Path(flag(args, "--record")).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        fail("screen: the screen record is not strict JSON")
+    usable = isinstance(record, dict) and isinstance(record.get("packages"), list)
+    if not usable or (record.get("tool"), record.get("version"), record.get("mode")) != ("dependency-screen", 1, "plan"):
+        fail("screen: the screen record is not one the floor reads")
+    print(json.dumps(record["packages"]))
+
+
+args = sys.argv[2:]
+if args[:2] == ["frontmatter", "show"]:
+    frontmatter_show(args[2])
+elif args == ["identities"]:
+    identities()
+elif args[:2] == ["verdict-subjects", "protected"]:
+    protected(args)
+elif args[:2] == ["verdict-subjects", "gate-words"]:
+    gate_words(args)
+elif args[:1] == ["glossary"] and "changes" in args:
+    print(json.dumps({"status": "none", "adds": [], "changes": [], "removes": []}))
+elif args[:2] == ["screen", "packages"]:
+    screen_packages(args)
+else:
+    fail(f"fake-runner.py: unstubbed tool {args}")
+'''
+
+
+def fake_runner(tmp: Path) -> str:
+    """FAKE_RUNNER as an executable `fake-show` in tmp, taking the runner's own `tool ARGS`."""
+    script = tmp / "fake-runner.py"
+    script.write_text(FAKE_RUNNER)
+    fake = tmp / "fake-show"
+    fake.write_text(f'#!/usr/bin/env bash\nexec python3 -I "{script}" "$@"\n')
+    fake.chmod(0o755)
+    return str(fake)
 
 
 def show_binary(tmp: Path) -> str:
-    """The binary `tool frontmatter show` runs on: the real one under MSW_IMPL=rust, else FAKE_SHOW."""
+    """The binary the in-process and stubbed runs of the skill scripts run their tools on: the real one under
+    MSW_IMPL=rust, else FAKE_RUNNER."""
     if REAL:
         return REAL["MSW_STUB_REAL"]
-    fake = tmp / "fake-show"
-    fake.write_text(FAKE_SHOW)
-    fake.chmod(0o755)
-    return str(fake)
+    return fake_runner(tmp)
 
 
 def assessment_document(envelope, verdicts=None) -> str:
@@ -1374,6 +1538,70 @@ def test_decomposition(tmp: Path):
         decomposition=decomposition_text(related=related_rows(("#12", "duplicate"))),
     )
     case("a decomposition without frontmatter refuses", passing, "unreadable-input", decomposition="# Decomposition\n")
+
+
+def test_identities(tmp: Path):
+    """`preconditions.py identities` prints the three lines of `tool identities`, read from the fixture App
+    configs, and refuses `unreadable-input` when a config does not read."""
+    preconditions = str(HERE / "preconditions.py")
+    env = dict(HERMETIC, MSW_RUST_BIN=show_binary(tmp))
+    done = subprocess.run([sys.executable, "-I", preconditions, "identities"], capture_output=True, text=True, env=env)
+    want = "bee[bot]\nkeeper[bot]\n2026-12-01T00:00:00Z\n" if REAL else "bee\nkeeper\n2026-01-01T00:00:00Z\n"
+    check("identities prints the bee's login, the keeper's login and the cut-over",
+          done.returncode == 0 and done.stdout == want, f"{done.stdout!r} {done.stderr[-300:]}")  # fmt: skip
+    env = dict(env, MSW_APP_CONFIG=str(tmp / "missing.json"), MSW_STUB=str(tmp))
+    (tmp / "identities-fail").write_text("")
+    done = subprocess.run([sys.executable, "-I", preconditions, "identities"], capture_output=True, text=True, env=env)
+    check("identities refuses unreadable-input when a config does not read",
+          done.returncode == 1 and refused(done) == "unreadable-input" and not done.stdout, done.stderr[-300:])  # fmt: skip
+
+
+def test_runner_head(tmp: Path):
+    """Without MSW_RUST_BIN, package.py and preconditions.py run every tool through runner-at-base.sh of their
+    checkout with `--head origin/<work branch>`: MSW_WORK_BRANCH, or what `project-setup.py work-branch` prints."""
+    repo, job, stub = stubbed(tmp)
+    calls = stub / "runner-at-base.jsonl"
+    skills = repo / ".claude" / "skills"
+    preconditions = str(skills / "msw-judged-land" / "preconditions.py")
+    package = str(skills / "msw-plan-package" / "package.py")
+    assessment = write(tmp, "assessment.md", assessment_document(decomposition_envelope(88, "likely-safe", [])))
+    protected = write(tmp, "protected", "AGENTS.md\n")
+    landing = write(tmp, "landing.md", judged_document("landing", [verdict("safe", "AGENTS.md")], 90))
+    layer = {"status": "usable", "sha256": digest_of(landing), "hard_triggers": []}
+    layer["safety_verdicts"] = [verdict("safe", "AGENTS.md")]
+    record = write(tmp, "landing.json", {"subject": {"head": {"commit": HEAD}}, "layers": {"judgement": layer}})
+    landing_argv = ["verdicts", "--record", record, "--landing", landing, "--head", HEAD]
+    landing_argv += ["--paths", path_list(tmp, ["AGENTS.md"]), "--protected", protected]
+    landing_argv += ["--waived", write(tmp, "waived", "credentials\n")]
+    runs = (
+        ("package.py band", [package, "band", assessment], "Likely safe"),
+        ("preconditions.py identities", [preconditions, "identities"], "bee\nkeeper\n"),
+        ("preconditions.py verdicts of a landing", [preconditions, *landing_argv], ""),
+    )
+    setup = repo / ".mintswarm" / "dogfood" / "project-setup.py"
+    for where, env, branch in (
+        ("MSW_WORK_BRANCH", {"MSW_WORK_BRANCH": "feat/7-w"}, "feat/7-w"),
+        ("project-setup.py", {}, "feat/9-z"),
+    ):
+        setup.write_text("import sys\n\nif sys.argv[1:] == ['work-branch']:\n    print('feat/9-z')\n")
+        for name, argv, want in runs:
+            calls.write_text("")
+            done = subprocess.run([sys.executable, "-I", *argv], capture_output=True, text=True,
+                                  env={**HERMETIC, "MSW_STUB": str(stub), **env})  # fmt: skip
+            made = [json.loads(line) for line in calls.read_text().splitlines()]
+            ok = done.returncode == 0 and done.stdout.startswith(want) and made
+            ok = ok and all(call[:2] == ["--head", f"origin/{branch}"] for call in made)
+            check(f"{name} runs each tool at the tip of the work branch from {where}", ok,
+                  f"exit {done.returncode}, calls {made}, {done.stderr[-300:]}")  # fmt: skip
+    setup.write_text("import sys\n\nsys.exit(1)\n")
+    for name, argv, _ in runs[1:]:
+        done = subprocess.run([sys.executable, "-I", *argv], capture_output=True, text=True,
+                              env={**HERMETIC, "MSW_STUB": str(stub)})  # fmt: skip
+        check(f"{name} refuses unreadable-input without a work branch",
+              done.returncode == 1 and refused(done) == "unreadable-input", done.stderr[-300:])  # fmt: skip
+    done = subprocess.run([sys.executable, "-I", package, "band", assessment], capture_output=True, text=True,
+                          env={**HERMETIC, "MSW_STUB": str(stub)})  # fmt: skip
+    check("package.py band without a work branch is unusable", done.stdout == "unusable|unusable|\n", done.stdout)
 
 
 def test_band(tmp: Path):
@@ -2285,9 +2513,8 @@ STUBS += f"STUB_FACTS='{STUB_FACTS}'\n"
 RECORD = ROOT / "crates" / "rules" / "tests" / "fixtures" / "approval-record" / "record.md"
 STUBS += f"STUB_RECORD='{RECORD}'\n"
 FAKE_GITHUB = {
-    "assign-approvers.py": "import sys\n\n\ndef bee_login():\n    return 'bee'\n\n\n"
+    "assign-approvers.py": "import sys\n\n"
     "if __name__ == '__main__':\n    print('owner' if sys.argv[1] == 'assign' else 'released')\n",
-    "ancestor-decisions.py": "BEE_CUTOVER = '2026-01-01T00:00:00Z'\n\n\ndef keeper_login():\n    return 'keeper'\n",
     # `msw-state.py short-title read ANALYSIS` in its documented form: `short title: NAME` from the
     # frontmatter's `short_title: NAME` line and exit 0, or exit 1 when the frontmatter has none.
     "msw-state.py": "import sys\n\n"
@@ -2303,6 +2530,20 @@ FAKE_GITHUB = {
     "print('short title: ' + names[0])\n",
 }
 
+
+# The stubbed copy's runner-at-base.sh: each call's arguments as one JSON array a line in
+# $MSW_STUB/runner-at-base.jsonl, then the tool, the arguments after the helper's own flags, on FAKE.
+STUB_RUNNER_AT_BASE = r"""#!/usr/bin/env bash
+[ -z "${MSW_STUB:-}" ] || python3 -I -c 'import json, sys; print(json.dumps(sys.argv[1:]))' "$@" >>"$MSW_STUB/runner-at-base.jsonl"
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+    --base | --head | --work-dir) shift 2 ;;
+    --checkout | --server) shift ;;
+    *) break ;;
+    esac
+done
+exec "FAKE" tool "$@"
+"""
 
 CHECK_TEMPLATES = ROOT / ".mintswarm" / "pipelines" / "templates" / "checks"
 PACKAGE_TEMPLATES = CHECK_TEMPLATES.parent / "packages"
@@ -2321,11 +2562,13 @@ def stubbed(tmp: Path) -> tuple:
     github.mkdir(parents=True)
     for name, text in FAKE_GITHUB.items():
         (github / name).write_text(text)
-    # The plan floor that preconditions.py matches the protected globs with, and the errors it loads.
-    plan_floor = repo / ".mintswarm/dogfood/plan-approval/floor.py"
-    plan_floor.parent.mkdir(parents=True)
-    shutil.copy(ROOT / ".mintswarm/dogfood/plan-approval/floor.py", plan_floor)
-    shutil.copy(ROOT / ".mintswarm/dogfood/errors.py", repo / ".mintswarm/dogfood/errors.py")
+    # The runner the skill scripts reach without MSW_RUST_BIN: it records its arguments and answers as
+    # FAKE_RUNNER does.
+    helper = repo / ".mintswarm" / "dogfood" / "runner-at-base.sh"
+    helper.write_text(STUB_RUNNER_AT_BASE.replace("FAKE", fake_runner(tmp)))
+    # The work branch that runner-at-base.sh builds at, for the scripts that reach the runner before msw_setup.
+    setup = "import sys\n\nif sys.argv[1:] == ['work-branch']:\n    print('feat/1-x')\n"
+    (repo / ".mintswarm" / "dogfood" / "project-setup.py").write_text(setup)
     for templates in (CHECK_TEMPLATES, PACKAGE_TEMPLATES, PULL_REQUEST_TEMPLATES, MESSAGE_TEMPLATES):
         shutil.copytree(templates, repo / ".mintswarm" / "pipelines" / "templates" / templates.name)
     job = repo / ".mintswarm" / "worktrees" / "mintswarm-1-x" / ".mintswarm" / "job"
@@ -2354,9 +2597,25 @@ def stub_run(script: str, stub: Path, tmp: Path, **env: str) -> tuple:
     (stub / "packages.jsonl").write_text("")
     (stub / "plane.yaml").write_text("{}\n")
     plane = {"MSW_PLANE_SETTINGS": str(stub / "plane.yaml")}
-    done = subprocess.run(["bash", "-c", script], cwd=tmp, capture_output=True, text=True,
-                          env={**HERMETIC, "MSW_STUB": str(stub), **plane, **REAL, **env})  # fmt: skip
+    env = {**HERMETIC, "MSW_STUB": str(stub), **plane, **REAL, **env}
+    if REAL and env.get("MSW_RUST_BIN") == REAL["MSW_STUB_REAL"]:
+        env["MSW_RUST_BIN"] = stub_identities(stub, REAL["MSW_STUB_REAL"])
+    done = subprocess.run(["bash", "-c", script], cwd=tmp, capture_output=True, text=True, env=env)
     return done, log.read_text()
+
+
+def stub_identities(stub: Path, binary: str) -> str:
+    """A wrapper of the real runner `binary` that answers `tool identities` with the stub world's logins, the
+    authors its comments carry, and runs everything else on the real runner. test_identities runs the real
+    `tool identities`."""
+    wrapper = stub / "real-runner"
+    wrapper.write_text(
+        "#!/usr/bin/env bash\n"
+        'if [ "$*" = "tool identities" ]; then printf \'bee\\nkeeper\\n2026-01-01T00:00:00Z\\n\'; exit 0; fi\n'
+        f'exec "{binary}" "$@"\n'
+    )
+    wrapper.chmod(0o755)
+    return str(wrapper)
 
 
 def import_line(stub: Path) -> str:
@@ -2643,7 +2902,7 @@ def test_new_job_trust(tmp: Path):
           f"exit {done.returncode}, log {log!r}, {done.stderr.strip()[:300]}")  # fmt: skip
 
 
-# Around the cut-over of the stubbed ancestor-decisions.py, and that very moment.
+# Around the cut-over the fake runner's `tool identities` prints, and that very moment.
 BEFORE_CUTOVER, AT_CUTOVER, AFTER_CUTOVER = "2025-12-01T00:00:00Z", "2026-01-01T00:00:00Z", "2026-06-01T00:00:00Z"
 WRITE = {"permission": "write", "role_name": "write"}
 READ = {"permission": "read", "role_name": "read"}
@@ -2761,7 +3020,7 @@ def test_new_job_authors(tmp: Path):
         ("a permission without an answer", "permission-mia", ""),
         ("a 502 on the comments", "comments-1.status", "502"),
         ("a read of the comments that fails without output", "comments-1.status", "none"),
-        ("identities it cannot read", str(repo / ".mintswarm/dogfood/github/ancestor-decisions.py"), ""),
+        ("identities the runner cannot read", "identities-fail", ""),
     ):
         kept = (stub / file).read_text() if (stub / file).exists() else None
         write(stub, file, answer)
@@ -2818,7 +3077,8 @@ def test_finish_review_jobs(tmp: Path):
 
 FAKE_FRONTMATTER = r"""#!/usr/bin/env bash
 # fmt-review.py's runner: tool frontmatter show PATH: logs the call, then prints $MSW_STUB/shown.json, or
-# refuses with a reason when there is none.
+# refuses with a reason when there is none; tool identities: the fake runner's three lines, unlogged.
+if [ "$2" = identities ]; then printf 'bee\nkeeper\n2026-01-01T00:00:00Z\n'; exit 0; fi
 printf 'frontmatter %s\n' "$3" >>"${MSW_STUB:?}/log"
 [ "$3" = show ] || exit 2
 [ -f "$MSW_STUB/shown.json" ] || { echo "frontmatter: $4: the tool's own reason" >&2; exit 1; }
@@ -4428,10 +4688,6 @@ def plan_job(tmp: Path) -> tuple:
     """A stubbed copy with the plan-record stand-in, a plan, an analysis and an assessment for #1 x."""
     repo, job, stub = stubbed(tmp)
     (repo / ".claude" / "skills" / "msw-plan-package" / "plan-record.sh").write_text(PLAN_RECORD)
-    # package.py reads the glossary and the screen record with the plan decision's own readers.
-    shutil.copy(
-        ROOT / ".mintswarm/dogfood/plan-approval/decision.py", repo / ".mintswarm/dogfood/plan-approval/decision.py"
-    )
     # The job base holds the live config, whose protected globs the plan scripts read.
     shutil.copy(ROOT / ".mintswarm" / "config.yaml", repo / ".mintswarm" / "config.yaml")
     base = commit(repo, "config", ".mintswarm/config.yaml")
@@ -4696,6 +4952,56 @@ def tldr_section(*bullets: str) -> str:
     return "## TL;DR\n" + "".join(f"- {b}\n" for b in ("Changes: a.", "Approach: b.", *bullets)) + "\n## Approach\n"
 
 
+def test_package_glossary_screen(tmp: Path):
+    """The glossary changes and the Package rows `package.py plan` gathers through `tool glossary changes` and
+    `tool screen packages`."""
+    case = DataCase(tmp)
+    entry = {"term": "Draft", "definition": "Unsent.", "kind": "domain", "aliases": ["note"]}
+    held = {"term": "author", "definition": "Old.", "kind": "project", "see": ["sender"]}
+    scrap = {"term": "scrap", "definition": "Gone.", "kind": "domain"}
+    (case.repo / ".mintswarm" / "glossary.yaml").write_text(json.dumps({"terms": [held, scrap]}))
+    case.base = commit(case.repo, "glossary", ".mintswarm/glossary.yaml")
+    new = {"term": "Author", "definition": "New, see #1.", "kind": "domain", "aliases": ["writer"]}
+    data = case.data(glossary={"terms": [entry, new], "remove": ["scrap", "lost"]})["glossary"]
+    check("package data groups the glossary changes against the glossary at the base", data == {
+        "status": "changes",
+        "adds": [{"term": "Draft", "kind": "domain", "definition": "Unsent."}],
+        "changes": [{"term": "Author", "kind": "domain", "definition": f"New, see #{SPACED}1.", "old_definition": "Old.",
+                     "old_kind": "project", "gains": [{"list": "aliases", "items": ["writer"]}],
+                     "loses": [{"list": "see", "items": ["sender"]}]}],
+        "removes": [{"term": "scrap", "definition": "Gone."}, {"term": "lost", "definition": None}],
+    }, str(data))  # fmt: skip
+    check("package data without glossary changes says none", case.data()["glossary"]["status"] == "none")
+    done = case.run(glossary={"terms": [{"term": "x"}], "remove": []})
+    check("package data refuses a plan with a glossary entry that does not read, as its frontmatter does not",
+          done.returncode == 2 and not done.stdout, done.stderr[-300:])  # fmt: skip
+    (case.repo / ".mintswarm" / "glossary.yaml").write_text("terms: 1\n")
+    case.base = commit(case.repo, "bad glossary", ".mintswarm/glossary.yaml")
+    data = case.data(glossary={"terms": [entry], "remove": []})["glossary"]
+    check("package data with an unusable glossary", data["status"] == "unusable-glossary", str(data))
+
+    footprint = json.loads(plan_text().split("\n")[1])["footprint"]
+    declared = footprint | {"new_dependencies": [{"name": "left-pad", "manifest": "Cargo.toml"}]}
+    screen = case.job / "outputs" / "screen.json"
+    check("package data without a declared package has no package row", case.data()["packages"] == [])
+    data = case.data(footprint=declared)["packages"]
+    check("package data for a declared package without a screen record", [p["status"] for p in data] == ["no-record"], str(data))  # fmt: skip
+    record = {"tool": "dependency-screen", "version": 1, "mode": "plan"}
+    row = {"name": "left-pad", "manifest": "Cargo.toml", "status": "screened", "reason": "", "version": "1.2.3",
+           "disqualifiers": ["advisory"], "problems": {"advisories": [{"id": "A-1"}]}, "author": {"publisher_changed": True}}  # fmt: skip
+    for name, text, status in (
+        ("a screened package", json.dumps(record | {"packages": [row]}), "screened"),
+        ("a package the screen does not list", json.dumps(record | {"packages": []}), "not-listed"),
+        ("an unusable screen record", "{}", "unusable-record"),
+    ):
+        screen.write_text(text)
+        data = case.data(footprint=declared)["packages"]
+        ok = len(data) == 1 and data[0]["status"] == status and data[0]["name"] == "left-pad"
+        if status == "screened":
+            ok = ok and (data[0]["version"], data[0]["advisories"], data[0]["publisher_changed"], data[0]["age_days"]) == ("1.2.3", ["A-1"], "yes", None)  # fmt: skip
+        check(f"package data for {name}", ok, str(data))
+
+
 def test_package_data(tmp: Path):
     """The facts `package.py plan` gathers, each key present whatever the records leave out."""
     case = DataCase(tmp)
@@ -4747,50 +5053,6 @@ def test_package_data(tmp: Path):
         data = case.data(questions=[asked])
         found, other = ("assumptions", "questions") if asked["kind"] == "assumption" else ("questions", "assumptions")
         check(f"package data takes {name}", data[found][0]["taken"] == want and data[other] == [], str(data[found]))
-
-    entry = {"term": "Draft", "definition": "Unsent.", "kind": "domain", "aliases": ["note"]}
-    held = {"term": "author", "definition": "Old.", "kind": "project", "see": ["sender"]}
-    scrap = {"term": "scrap", "definition": "Gone.", "kind": "domain"}
-    (case.repo / ".mintswarm" / "glossary.yaml").write_text(json.dumps({"terms": [held, scrap]}))
-    case.base = commit(case.repo, "glossary", ".mintswarm/glossary.yaml")
-    new = {"term": "Author", "definition": "New, see #1.", "kind": "domain", "aliases": ["writer"]}
-    data = case.data(glossary={"terms": [entry, new], "remove": ["scrap", "lost"]})["glossary"]
-    check("package data groups the glossary changes against the glossary at the base", data == {
-        "status": "changes",
-        "adds": [{"term": "Draft", "kind": "domain", "definition": "Unsent."}],
-        "changes": [{"term": "Author", "kind": "domain", "definition": f"New, see #{SPACED}1.", "old_definition": "Old.",
-                     "old_kind": "project", "gains": [{"list": "aliases", "items": ["writer"]}],
-                     "loses": [{"list": "see", "items": ["sender"]}]}],
-        "removes": [{"term": "scrap", "definition": "Gone."}, {"term": "lost", "definition": None}],
-    }, str(data))  # fmt: skip
-    check("package data without glossary changes says none", case.data()["glossary"]["status"] == "none")
-    data = case.data(glossary={"terms": [{"term": "x"}], "remove": []})["glossary"]
-    check("package data with an entry that does not read", data["status"] == "unusable-plan", str(data))
-    (case.repo / ".mintswarm" / "glossary.yaml").write_text("terms: 1\n")
-    case.base = commit(case.repo, "bad glossary", ".mintswarm/glossary.yaml")
-    data = case.data(glossary={"terms": [entry], "remove": []})["glossary"]
-    check("package data with an unusable glossary", data["status"] == "unusable-glossary", str(data))
-
-    footprint = json.loads(plan_text().split("\n")[1])["footprint"]
-    declared = footprint | {"new_dependencies": [{"name": "left-pad", "manifest": "Cargo.toml"}]}
-    screen = case.job / "outputs" / "screen.json"
-    check("package data without a declared package has no package row", case.data()["packages"] == [])
-    data = case.data(footprint=declared)["packages"]
-    check("package data for a declared package without a screen record", [p["status"] for p in data] == ["no-record"], str(data))  # fmt: skip
-    record = {"tool": "dependency-screen", "version": 1, "mode": "plan"}
-    row = {"name": "left-pad", "manifest": "Cargo.toml", "status": "screened", "reason": "", "version": "1.2.3",
-           "disqualifiers": ["advisory"], "problems": {"advisories": [{"id": "A-1"}]}, "author": {"publisher_changed": True}}  # fmt: skip
-    for name, text, status in (
-        ("a screened package", json.dumps(record | {"packages": [row]}), "screened"),
-        ("a package the screen does not list", json.dumps(record | {"packages": []}), "not-listed"),
-        ("an unusable screen record", "{}", "unusable-record"),
-    ):
-        screen.write_text(text)
-        data = case.data(footprint=declared)["packages"]
-        ok = len(data) == 1 and data[0]["status"] == status and data[0]["name"] == "left-pad"
-        if status == "screened":
-            ok = ok and (data[0]["version"], data[0]["advisories"], data[0]["publisher_changed"], data[0]["age_days"]) == ("1.2.3", ["A-1"], "yes", None)  # fmt: skip
-        check(f"package data for {name}", ok, str(data))
 
     short = {"files": ["a.rs"], "estimated_lines": 1, "production_lines": 1, "gate_changes": None}
     data = case.data(footprint=short, questions=None, related=None)
@@ -8272,6 +8534,15 @@ def test_scan():
         check(f"scan {path.relative_to(ROOT)}", not hits, str(hits[:5]))
 
 
+def app_configs(tmp: Path):
+    """Fixture App configs of the keeper and the bee, slugs `keeper` and `bee`, named by MSW_KEEPER_CONFIG and
+    MSW_APP_CONFIG in HERMETIC and in this process, so `tool identities` never reads the runner's HOME."""
+    for variable, slug in (("MSW_KEEPER_CONFIG", "keeper"), ("MSW_APP_CONFIG", "bee")):
+        config = {"app_id": 1, "slug": slug, "client_id": "Iv1.fixture", "keychain_service": "mintswarm-fixture"}
+        path = write(tmp, f"{slug}-app.json", config | {"bot_user_id": 7})
+        HERMETIC[variable] = os.environ[variable] = path
+
+
 def main() -> int:
     impl = os.environ.get("MSW_IMPL", "")
     if impl == "rust":
@@ -8285,11 +8556,19 @@ def main() -> int:
         return 2
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
+        app_configs(tmp)
         if REAL:
             for test in (
                 test_real_facts,
                 test_band,
                 test_decomposition,
+                test_protected_parity,
+                test_gate_changes,
+                test_plan_subjects,
+                test_landing_subjects,
+                test_identities,
+                test_package_glossary_screen,
+                test_runner_head,
                 test_check_templates,
                 test_check_run_real,
                 test_pull_request_templates,
@@ -8311,12 +8590,15 @@ def main() -> int:
         for test in (
             test_landing_retired,
             test_plan,
-            test_gate_changes,
+            test_plan_subjects,
             test_landing_verdicts,
+            test_landing_subjects,
             test_experimental_plan,
             test_protected_parity,
             test_decomposition,
             test_band,
+            test_identities,
+            test_runner_head,
         ):
             sub = tmp / test.__name__
             sub.mkdir()
