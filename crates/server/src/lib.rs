@@ -42,6 +42,8 @@
 //! admin window for its purpose, once the host operator types `yes`, which the `confirm`
 //! subcommand does. [`secret`] loads a file's bytes, such as an App's private key, into the
 //! SecretStore as a new version of one entry, which the `secret set` subcommand does.
+//! [`migrate_check`] checks the migration tree on disk against the tree at a merge base read
+//! through git, which the `migrate check` subcommand does.
 //! [`facts_import`] loads the fact journal's day files into the plane's facts table, which the
 //! `facts import` subcommand does. [`tool`]
 //! runs the plane's jobs and built-ins for one subject, as the keeper
@@ -64,6 +66,7 @@ pub mod facts_import;
 pub mod label;
 pub mod land;
 pub mod login_tokens;
+pub mod migrate_check;
 pub mod pr;
 pub mod project_fields;
 pub mod reclassify;

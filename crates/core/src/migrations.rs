@@ -1,7 +1,8 @@
 //! The Postgres migration tree under `crates/core/migrations/`: its check, the list the build
 //! embeds, minting a new migration's version, the lexical reading of its SQL, the interim
 //! narrowing rule, the read-only plan of what is pending, applying it to a database through a
-//! ledger under a session advisory lock, and reverting a database to a named version.
+//! ledger under a session advisory lock, reverting a database to a named version, and the
+//! static check of a branch's tree against the tree at its merge base.
 //!
 //! The directory is the only source of the tree. The build script checks it with [`validate`]
 //! and embeds each file's path and bytes, and [`embedded_tree`] runs the same check on them.
@@ -10,9 +11,12 @@
 //! a database's ledger, without writing. A file with the no-transaction header runs outside a
 //! transaction. [`down`] reverts the migrations above a named version, newest first, under the
 //! same lock, after [`down_plan`] has refused a missing target, a code floor or baseline it
-//! would cross, or a drift, before anything runs.
+//! would cross, or a drift, before anything runs. [`check_against_base`] checks a branch's tree
+//! against its merge base's without a database: append-only base files, the full validation,
+//! the pending order, the interim narrowing rule, no grant or revoke, and the enum header.
 
 mod apply;
+mod check;
 mod down;
 mod ledger;
 pub mod narrowing;
@@ -30,6 +34,9 @@ use mintswarm_domain::time::civil_from_days;
 pub(crate) use apply::commit_rolled_back;
 pub use apply::{
     Applied, ApplyError, ApplyWarning, MIGRATION_LOCK_KEY, Outcome, OutsideFailure, apply,
+};
+pub use check::{
+    BaseRefused, BranchCheck, CheckError, CheckNotice, CheckWarning, check_against_base,
 };
 pub use down::{DownError, DownEvent, DownOutcome, DownPlan, DownWarning, down, down_plan};
 pub(crate) use ledger::plan_on;
