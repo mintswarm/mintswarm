@@ -11,7 +11,9 @@
 //! secrets, permissions and events, once and with no credential; [`public_app`] tells whether a
 //! public App holds a slug, [`authenticated_app`] reads an App's own record under a JWT its
 //! client id issues, and [`set_webhook_secret`] sets only its webhook secret, each once.
-//! [`FieldClient`]
+//! [`app_creation`] is the one model of the manifest flow's creation steps: each step's report,
+//! done, waiting or failed, with its reason, what exists on GitHub and here, and the next safe
+//! action, in the same words for every tool that creates or recovers an App. [`FieldClient`]
 //! and [`GitHubFieldCatalogue`] read and write a role's issue field or labels with a token their
 //! caller passes in, and [`FieldPass::read_named`] reads any field's raw value by its name.
 //! [`IssueFieldWrites`] creates an organisation's issue fields and adds options to them with the
@@ -192,6 +194,7 @@
 //! memory chain's REST calls, the device flow and git.
 
 mod admin;
+pub mod app_creation;
 mod app_manifest;
 mod assignees;
 mod branch_protection;
