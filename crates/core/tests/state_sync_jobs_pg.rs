@@ -121,6 +121,15 @@ const KEEPER_TIMINGS: Timings = Timings {
     ..TIMINGS
 };
 
+/// The lock-order and contention tests' timings: [`TIMINGS`] with a 30 s lease renewed every
+/// 1 s, so that the executor never aborts a completion waiting on a held or contended row, and
+/// no lost attempt's retry finds its change already written.
+const HOLD_TIMINGS: Timings = Timings {
+    lease: Duration::from_secs(30),
+    renew: Duration::from_secs(1),
+    ..TIMINGS
+};
+
 /// The bound on every wait.
 const DEADLINE: Duration = Duration::from_secs(20);
 
@@ -815,15 +824,16 @@ impl World {
 
     /// An executor serving `served`, on a queue of its own, with a settle delay of `settle`.
     fn executor(&self, served: &[&Served], settle: Duration) -> PlaneExecutor {
-        self.executor_with(served, settle, Arc::new(Reconciled))
+        self.executor_with(served, settle, Arc::new(Reconciled), TIMINGS)
     }
 
-    /// [`World::executor`] with `reconcile` running the `reconcile` jobs.
+    /// [`World::executor`] with `reconcile` running the `reconcile` jobs, on `timings`.
     fn executor_with(
         &self,
         served: &[&Served],
         settle: Duration,
         reconcile: Arc<dyn PlaneJobHandler>,
+        timings: Timings,
     ) -> PlaneExecutor {
         let queue = PgJobQueue::new(pool_on(&self.db));
         let evaluate = EvaluateHandler::new(
@@ -874,7 +884,7 @@ impl World {
             handlers,
             Vec::new(),
             retries(),
-            TIMINGS,
+            timings,
             |_: &ExecutorReport<'_>| {},
         )
     }
@@ -1389,7 +1399,7 @@ async fn one_sweep_picks_up_every_change_whose_delivery_was_lost() {
     for number in [23, 24, 25] {
         seed(fake, number, true, PLANNING, &[]);
     }
-    let _executor = world.executor_with(&[&world.p], SETTLE, Arc::new(reconcile));
+    let _executor = world.executor_with(&[&world.p], SETTLE, Arc::new(reconcile), TIMINGS);
     let plan = async || {
         plan_sweep(&world.queue, &world.p.project)
             .await
@@ -2486,14 +2496,19 @@ async fn hold(world: &World, row: &str) -> Client {
     holder
 }
 
-/// Waits until a session of the test database waits on a lock.
-async fn until_waiting(world: &World) {
-    until("a session waiting on a lock", async || {
+/// Waits until a session of the test database is blocked by a lock that `holder` holds.
+async fn until_blocked_by(world: &World, holder: &Client) {
+    let pid: i32 = holder
+        .query_one("SELECT pg_backend_pid()", &[])
+        .await
+        .expect("the holder answers")
+        .get(0);
+    until("a session blocked by the holder", async || {
         world
             .count(
                 "SELECT count(*) FROM pg_stat_activity \
-                 WHERE datname = current_database() AND wait_event_type = 'Lock'",
-                &[],
+                 WHERE datname = current_database() AND $1 = ANY(pg_blocking_pids(pid))",
+                &[&pid],
             )
             .await
             > 0
@@ -2594,10 +2609,10 @@ async fn an_evaluations_fact_follows_the_row_locks_and_precedes_the_job_log_head
     let world = world().await;
     seed(&world.p.tracker.inner, 7, true, BLOCKED, &[]);
     let holder = hold(&world, FACTS_HEAD_ROW).await;
-    let _executor = world.executor(&[&world.p], SETTLE);
+    let _executor = world.executor_with(&[&world.p], SETTLE, Arc::new(Reconciled), HOLD_TIMINGS);
     plan_at(&world, 7, &Entry::of(Cause::Sweep), SWEEP_PRIORITY).await;
     until("the evaluation", async || world.lines_of(7).len() == 1).await;
-    until_waiting(&world).await;
+    until_blocked_by(&world, &holder).await;
     assert!(
         held(&world.admin, EVALUATE_ROWS).await,
         "the job's row is locked"
@@ -2678,8 +2693,8 @@ async fn evaluations_recording_transitions_beside_job_log_appends_finish_without
     for number in 1..=ISSUES {
         seed(&world.p.tracker.inner, number, true, BLOCKED, &[]);
     }
-    let _first = world.executor(&[&world.p], SETTLE);
-    let _second = world.executor(&[&world.p], SETTLE);
+    let _first = world.executor_with(&[&world.p], SETTLE, Arc::new(Reconciled), HOLD_TIMINGS);
+    let _second = world.executor_with(&[&world.p], SETTLE, Arc::new(Reconciled), HOLD_TIMINGS);
     for number in 1..=ISSUES {
         plan_at(&world, number, &Entry::of(Cause::Sweep), SWEEP_PRIORITY).await;
     }
@@ -2743,13 +2758,13 @@ async fn a_write_then_an_approvals_retry_stores_its_state_changed_in_the_failure
     );
     fake.fail_next_call(FakeCall::PostComment);
     let holder = hold(&world, FACTS_HEAD_ROW).await;
-    let _executor = world.executor(&[&world.p], SETTLE);
+    let _executor = world.executor_with(&[&world.p], SETTLE, Arc::new(Reconciled), HOLD_TIMINGS);
     plan_at(&world, 7, &Entry::swept(), SWEEP_PRIORITY).await;
     until("the first approvals line", async || {
         world.approvals_lines_of(7).len() == 1
     })
     .await;
-    until_waiting(&world).await;
+    until_blocked_by(&world, &holder).await;
     assert!(
         held(&world.admin, EVALUATE_ROWS).await,
         "the job's row is locked"
@@ -3026,7 +3041,7 @@ async fn a_merges_facts_follow_the_row_locks_and_precede_the_job_log_head() {
     plan_at(&world, 40, &Entry::pull(), TRIGGERED_PRIORITY).await;
     let line = world.built_line_of(40).await;
     assert_eq!(line["outcome"], "merged", "{line}");
-    until_waiting(&world).await;
+    until_blocked_by(&world, &holder).await;
     assert!(
         held(&world.admin, EVALUATE_ROWS).await,
         "the job's row is locked"
@@ -3132,7 +3147,7 @@ async fn a_merge_whose_evaluation_then_fails_stores_its_facts_once() {
     assert_eq!(world.built_line_of(40).await["outcome"], "merged");
     let approvals = world.approvals_lines_of(40);
     assert_eq!(approvals[0]["retry"], true, "{approvals:?}");
-    until_waiting(&world).await;
+    until_blocked_by(&world, &holder).await;
     assert!(
         held(&world.admin, EVALUATE_ROWS).await,
         "the failing attempt holds the job's row"
@@ -3396,7 +3411,7 @@ async fn an_approvals_facts_follow_the_row_locks_and_precede_the_job_log_head() 
     .await;
     let line = &world.approvals_lines_of(7)[0];
     assert_eq!(line["facts"]["decision"], "built", "{line}");
-    until_waiting(&world).await;
+    until_blocked_by(&world, &holder).await;
     assert!(
         held(&world.admin, EVALUATE_ROWS).await,
         "the job's row is locked"
@@ -3533,7 +3548,7 @@ async fn an_approval_whose_state_sync_then_fails_stores_its_facts_in_the_failure
             .is_some_and(|wrote| wrote.contains(&Value::from("record"))),
         "{approvals:?}"
     );
-    until_waiting(&world).await;
+    until_blocked_by(&world, &holder).await;
     assert!(
         held(&world.admin, EVALUATE_ROWS).await,
         "the failing attempt holds the job's row"
