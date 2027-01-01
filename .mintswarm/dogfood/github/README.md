@@ -499,7 +499,7 @@ For each record it copies the one document the record lists, checked against the
       --issue <issue> --base <base commit> --repo mintswarm/mintswarm
     ```
 
-    The one exception is the pick-up `queued`, which takes a `token --role bee` token instead: `serve` plans its evaluation only for a `queued` the keeper did not write (`crates/core/src/state_sync/trigger.rs`), as the maintainer decided on #564 (https://github.com/mintswarm/mintswarm/issues/564#issuecomment-7650736638). `msw_state` in `.claude/skills/msw-new-job/common.sh` picks the role the same way.
+    The one exception is the pick-up `queued`, which takes a `token --role bee` token instead: `serve` plans its evaluation only for a `queued` the keeper did not write (`crates/core/src/item_dag/trigger.rs`), as the maintainer decided on #564 (https://github.com/mintswarm/mintswarm/issues/564#issuecomment-7650736638). `msw_state` in `.claude/skills/msw-new-job/common.sh` picks the role the same way.
 
     `--base` is a full commit id; where an older base needs the work branch's config, as below, pass `--base "$(git rev-parse origin/<work branch>)"` after `git fetch origin <work branch>`. `field short-title set "<name>"` writes a short title the same way. The tool checks the value against `tracker.state.options` at the base, or a short title's shape, sets the issue status the value maps to when it is another and reads it back, and exits 2 on a refused argument, value or missing token before any request and 1 on any failure once requests started. Its contract is in `crates/runner/src/tool/field.rs`. The Python writes stay as the switch-back ([Scripts](#scripts)), and `get`, `short-title read`, `verdict` and `fields resolve` stay with `msw-state.py`.
 
