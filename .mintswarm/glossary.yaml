@@ -5412,3 +5412,12 @@ terms:
     kind: "project"
     see: ["pin", "factory definitions", "location"]
     refs: ["docs/architecture/projects.md#pins"]
+
+  - term: "harness file"
+    definition: >-
+      A file rendered for a harness into a git work tree it runs in, such as a per-job agent, as
+      opposed to one of the tree's committed files. The renderer lists it in the exclude file
+      git reads for that tree, so it is never committed.
+    kind: "project"
+    see: ["harness", "per-job agent", "work root"]
+    refs: ["docs/architecture/runner-layout.md"]
