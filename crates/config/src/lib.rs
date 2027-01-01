@@ -75,7 +75,9 @@ mod yaml;
 use std::fmt;
 
 pub use activity::{ActivityMatch, ActivityRule, load_activity_rules};
-pub use app_manifest::{AppSpec, SIGN_IN_EVENTS, SIGN_IN_SPEC, manifest};
+pub use app_manifest::{
+    AppSpec, MAX_APP_NAME, SIGN_IN_EVENTS, SIGN_IN_SPEC, check_manifest, manifest,
+};
 pub use app_roles::{
     UnresolvedRole, missing_repository_settings, role_installation, unresolved_roles,
 };

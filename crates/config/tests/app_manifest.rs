@@ -1,13 +1,15 @@
 //! The sign-in App's manifest: its identity and redirect, user authorisation, permissions and
-//! events, the webhook given exactly when the installation has a URL for the envoy, and that each
-//! event comes with a permission the spec holds.
+//! events, the webhook given exactly when the installation has a URL for the envoy, that each
+//! event comes with a permission the spec holds, and the manifest check that names each field
+//! GitHub's documented limits refuse.
 
 #![cfg(test)]
 
 use std::ffi::OsString;
 
 use mintswarm_config::{
-    PlaneConfig, SIGN_IN_EVENTS, SIGN_IN_SPEC, app_name, load_plane_config, manifest,
+    PlaneConfig, SIGN_IN_EVENTS, SIGN_IN_SPEC, app_name, check_manifest, load_plane_config,
+    manifest,
 };
 use mintswarm_domain::project::AppRole;
 use serde_json::{Value, json};
@@ -200,4 +202,82 @@ fn a_loopback_origin_without_a_url_leaves_the_hook_out() {
             );
         }
     }
+}
+
+#[test]
+fn the_sign_in_manifest_passes_its_check() {
+    assert_eq!(
+        check_manifest(&sign_in(&hosted()), &SIGN_IN_SPEC),
+        Vec::<String>::new()
+    );
+    let hooked = config(
+        "0.0.0.0:8080",
+        "installation:\n  public_origin: https://plane.acme.test\n  webhook_url:\n    envoy: https://hooks.acme.test/envoy\n",
+    );
+    assert_eq!(
+        check_manifest(&sign_in(&hooked), &SIGN_IN_SPEC),
+        Vec::<String>::new()
+    );
+}
+
+/// A change made to a manifest.
+type Change = dyn Fn(&mut Value);
+
+#[test]
+fn each_refused_field_is_named() {
+    let changed = |change: &Change| {
+        let mut manifest = sign_in(&hosted());
+        change(&mut manifest);
+        check_manifest(&manifest, &SIGN_IN_SPEC)
+    };
+    let cases: [(&Change, &str); 10] = [
+        (
+            &|m| m["name"] = json!("a".repeat(35)),
+            "name: longer than 34 characters",
+        ),
+        (
+            &|m| m["name"] = json!("mintswarm acme"),
+            "name: not made of letters, digits and -",
+        ),
+        (&|m| m["name"] = json!(""), "name: missing"),
+        (
+            &|m| m["url"] = json!("plane.acme.test"),
+            "url: not an absolute http or https URL",
+        ),
+        (
+            &|m| m["redirect_url"] = json!("ftp://127.0.0.1/"),
+            "redirect_url: not an absolute http or https URL",
+        ),
+        (
+            &|m| m["callback_urls"] = json!(["/auth/github/callback"]),
+            "callback_urls: not absolute http or https URLs",
+        ),
+        (
+            &|m| {
+                m["hook_attributes"] =
+                    json!({"url": "http://hooks.acme.test/envoy", "active": true})
+            },
+            "hook_attributes.url: not an https URL",
+        ),
+        (
+            &|m| m["default_permissions"]["contents"] = json!("read"),
+            "default_permissions: not the role's permissions",
+        ),
+        (
+            &|m| m["default_events"] = json!(["push"]),
+            "default_events: not the role's events",
+        ),
+        (
+            &|m| {
+                m.as_object_mut()
+                    .expect("an object")
+                    .remove("callback_urls");
+            },
+            "callback_urls: not absolute http or https URLs",
+        ),
+    ];
+    for (change, field) in cases {
+        assert_eq!(changed(change), [field]);
+    }
+    assert_eq!(check_manifest(&sign_in(&hosted()), &SIGN_IN_SPEC).len(), 0);
 }

@@ -12,6 +12,9 @@
 //! webhook URL for its role; with none, it leaves `hook_attributes` out, which creates the App
 //! with its webhook inactive and its `default_events` kept. A manifest has no field for Device
 //! Flow or for user-token expiry, so `setup apps` walks the operator through both after creation.
+//!
+//! [`check_manifest`] gives the fields GitHub's form would refuse, so a tool reports them before
+//! the page instead of leaving them to GitHub's form, whose refusal never reaches it.
 
 use mintswarm_domain::project::AppRole;
 use serde_json::{Map, Value, json};
@@ -115,4 +118,77 @@ pub fn manifest(
     map.insert("default_permissions".into(), Value::Object(permissions));
     map.insert("default_events".into(), json!(spec.events));
     Value::Object(map)
+}
+
+/// The longest App name GitHub's form takes, from GitHub's documentation.
+pub const MAX_APP_NAME: usize = 34;
+
+/// The fields of `manifest` that GitHub's documented limits refuse, or that differ from `spec`,
+/// each as `FIELD: why`, in the manifest's field order; empty when it passes:
+///
+/// - `name`: 1 to [`MAX_APP_NAME`] characters, each an ASCII letter, digit or `-`;
+/// - `url`, `redirect_url` and each of `callback_urls`: absolute http or https URLs;
+/// - `hook_attributes.url`, when there is a hook: an https URL;
+/// - `default_permissions` and `default_events`: exactly `spec`'s.
+pub fn check_manifest(manifest: &Value, spec: &AppSpec) -> Vec<String> {
+    let mut refused = Vec::new();
+    let text = |key: &str| manifest.get(key).and_then(Value::as_str);
+    match text("name") {
+        None | Some("") => refused.push("name: missing".to_owned()),
+        Some(name) if name.chars().count() > MAX_APP_NAME => {
+            refused.push(format!("name: longer than {MAX_APP_NAME} characters"));
+        }
+        Some(name) if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') => {
+            refused.push("name: not made of letters, digits and -".to_owned());
+        }
+        Some(_) => {}
+    }
+    for key in ["url", "redirect_url"] {
+        if !text(key).is_some_and(|url| absolute_url(url, false)) {
+            refused.push(format!("{key}: not an absolute http or https URL"));
+        }
+    }
+    if spec.user_authorisation {
+        let callbacks = manifest.get("callback_urls").and_then(Value::as_array);
+        let good = callbacks.is_some_and(|urls| {
+            !urls.is_empty()
+                && urls
+                    .iter()
+                    .all(|url| url.as_str().is_some_and(|url| absolute_url(url, false)))
+        });
+        if !good {
+            refused.push("callback_urls: not absolute http or https URLs".to_owned());
+        }
+    }
+    if let Some(hook) = manifest.get("hook_attributes")
+        && !hook
+            .get("url")
+            .and_then(Value::as_str)
+            .is_some_and(|url| absolute_url(url, true))
+    {
+        refused.push("hook_attributes.url: not an https URL".to_owned());
+    }
+    let permissions: Map<String, Value> = spec
+        .default_permissions
+        .iter()
+        .map(|(name, access)| ((*name).to_owned(), json!(access)))
+        .collect();
+    if manifest.get("default_permissions") != Some(&Value::Object(permissions)) {
+        refused.push("default_permissions: not the role's permissions".to_owned());
+    }
+    if manifest.get("default_events") != Some(&json!(spec.events)) {
+        refused.push("default_events: not the role's events".to_owned());
+    }
+    refused
+}
+
+/// Whether `url` is an absolute https URL, or also http unless `https_only`, with a host.
+fn absolute_url(url: &str, https_only: bool) -> bool {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://").filter(|_| !https_only));
+    rest.is_some_and(|rest| {
+        let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        !host.is_empty() && !url.chars().any(|c| c.is_whitespace() || c.is_control())
+    })
 }
