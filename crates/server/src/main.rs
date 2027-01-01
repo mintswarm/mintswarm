@@ -902,8 +902,11 @@ struct SetupArgs {
 enum SetupAction {
     /// Fill in the setup file's settings location when it names none, and write the default
     /// repository-settings/<repo-key>.yaml for each code repository that has none under DIR,
-    /// sending no request: exit 0 when done, 2 when refused before anything is written, 1 when
-    /// a write fails
+    /// after reading each code repository's fork status with the operator's token. For a fork:
+    /// a finding and a refusal when no tracker has the tracking role, the settings on the fork's
+    /// settings branch, and advice for settings or definitions on its work branch. Every request
+    /// is a GET. Exit 0 when done, 2 when refused before anything is written, 1 when a write
+    /// fails
     Settings(SetupSettingsArgs),
     /// Create the memory store branch named by the setup file's `memories` as the bee, when it is
     /// missing, and its two rulesets as the envoy's signed-in user, after the device flow's sign-in
@@ -971,6 +974,12 @@ struct SetupSettingsArgs {
     /// definitions location, instead of the settings branch
     #[arg(long)]
     definitions_on_main: bool,
+    /// The file holding the operator's own token, which reads each code repository
+    #[arg(long, value_name = "FILE")]
+    token_file: PathBuf,
+    /// GitHub's REST API
+    #[arg(long, value_name = "URL", default_value = GITHUB_API)]
+    github_api: String,
 }
 
 /// The default path of the plane's settings, in the current directory.
@@ -2246,20 +2255,33 @@ fn run_reclassify(action: ReclassifyAction) -> ExitCode {
     ExitCode::from(code)
 }
 
-/// Runs `project setup settings` on the files given, with no runtime and no request: exit 0
-/// when done, 2 when refused before anything is written, 1 when a write fails, each failure with
-/// one line on stderr.
+/// Runs `project setup settings` on the files given against the GitHub API given, with the
+/// process's environment: exit 0 when done, 2 when refused before anything is written, 1 when a
+/// write fails, each failure with one line on stderr.
 fn run_project_setup_settings(args: SetupSettingsArgs) -> ExitCode {
+    let Ok(runtime) = runtime() else {
+        eprintln!("mintswarm-server project setup settings: cannot start the runtime");
+        return ExitCode::from(setup::REFUSED);
+    };
     let request = setup::Request {
         setup: args.setup,
         dir: args.dir,
         definitions_on_main: args.definitions_on_main,
+        token_file: args.token_file,
     };
-    let code = setup::run(
+    let source = MintSource {
+        api_base: args.github_api,
+        retry: RetryPolicy::default(),
+        tools: Tools::default(),
+    };
+    let code = runtime.block_on(setup::run(
         &request,
+        &source,
+        |name| std::env::var_os(name),
+        KeyStoreEnv::from_process(),
         &mut std::io::stdout().lock(),
         &mut std::io::stderr(),
-    );
+    ));
     ExitCode::from(code)
 }
 

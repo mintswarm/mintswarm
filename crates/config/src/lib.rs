@@ -7,7 +7,8 @@
 //! probe definitions, the activity rules, which share one schema between the runner's defaults
 //! and `metrics.activity` in the repository config, the GitHub host settings both the plane and
 //! the runner read ([`GithubSettings`]), and the project setup file ([`load_project_setup`]), the
-//! dogfood stand-in for the project record.
+//! dogfood stand-in for the project record, whose repositories and trackers alone
+//! [`read_setup_trackers`] reads for setup's fork onboarding.
 //!
 //! The project's factory definitions and factory settings, split into the documents of design
 //! #892 §5.1 and design #900 §7–§8 ([`DefinitionsDocument`], [`RepositoryDocument`],
@@ -139,7 +140,7 @@ pub use schema::{
     check_landing, check_plan_approval, check_report, check_review, load_repo_config,
     load_repo_config_with_roles,
 };
-pub use setup::load_project_setup;
+pub use setup::{SetupTrackers, load_project_setup, read_setup_trackers};
 pub use shlex::{SplitError, is_shell_punctuation, shell_words, shlex_split};
 pub use stage_definition::{
     StageDefinitionError, StageFileError, StageFrontmatter, Tier, opens_with_frontmatter,

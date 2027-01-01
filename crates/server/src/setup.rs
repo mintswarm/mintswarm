@@ -1,30 +1,51 @@
 //! `mintswarm-server project setup settings`: the setup step that fills in a project's settings
-//! location and writes the default repository settings documents (design #900 §4, §8.2).
+//! location and writes the default repository settings documents (design #900 §4, §8.2), with
+//! fork onboarding (T11, [`setup_fork`]).
 //!
-//! [`run`] loads a project setup file with [`load_project_setup`]. When the file names
+//! [`run`] reads the operator's token from `--token-file` and the project setup file's
+//! repositories and trackers ([`read_setup_trackers`]), then each code repository's fork status
+//! with the token, one `GET` each ([`setup_fork::read_forks`]).
+//!
+//! When no tracker has the tracking role and a code repository is a fork, it reads each fork's
+//! parent and the keeper's installations on both with a read-only keeper client, prints the
+//! finding ([`setup_fork::finding_lines`]) and refuses with `NoTrackingTracker`, writing nothing.
+//!
+//! Otherwise it loads the file with [`load_project_setup`]. When the file names
 //! `locations.settings`, the step reports it and leaves the file alone. Otherwise it adds one
 //! `settings` line under `locations` ([`insert_settings`]), leaving every other line's bytes as
-//! they were: the settings branch [`SETTINGS_BRANCH`] at the root of the definitions repository,
-//! or, when the project chose its main branch for its definitions, the definitions location
-//! itself ([`proposed_location`]), never refused on a work branch. It then writes
-//! [`DEFAULT_DOCUMENT`] as `repository-settings/<repo-key>.yaml` ([`document_path`]) under the
-//! settings location's path in a checkout of that location, for each code repository that has
-//! none, and never overwrites one.
+//! they were, at the location [`proposed_location`] gives:
 //!
-//! The step sends no request and reads no environment: it gives no work-branch advice and
-//! commits nothing, which are the setup PR's and the fork onboarding's work.
+//! - with a fork among the code repositories, the settings branch [`SETTINGS_BRANCH`] at the root
+//!   of the fork [`setup_fork::settings_fork`] chooses, and never a location in its parent; with
+//!   `--definitions-on-main`, the definitions location itself unless the definitions are in that
+//!   fork's parent;
+//! - otherwise the settings branch at the root of the definitions repository, or, when the
+//!   project chose its main branch for its definitions, the definitions location itself.
+//!
+//! No location is refused on a work branch. It then writes [`DEFAULT_DOCUMENT`] as
+//! `repository-settings/<repo-key>.yaml` ([`document_path`]) under the settings location's path
+//! in a checkout of that location, for each code repository that has none, and never overwrites
+//! one. Last, it prints the upstream advice ([`setup_fork::upstream_advice`]) when the settings
+//! or the definitions are on a fork's work branch.
+//!
+//! Every request is a `GET`; the step commits nothing, which is the setup PR's work.
 
+use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use mintswarm_config::{DocumentKind, load_project_setup, parse_yaml};
+use mintswarm_config::{DocumentKind, load_project_setup, parse_yaml, read_setup_trackers};
+use mintswarm_core::mint::MintSource;
 use mintswarm_domain::ids::RepoKey;
-use mintswarm_domain::project::{Location, ProjectDraft};
+use mintswarm_domain::project::{Location, ProjectDraft, ProjectRecordError, TrackerRole};
 use mintswarm_domain::vcs::BranchName;
+use mintswarm_github::{KeyStoreEnv, KeyStoreError};
 use serde_json::{Value, json};
 
+use crate::project_fields::{Refusal, read_token};
+use crate::setup_fork::{self, Fork, ForkError};
 use crate::token::error_line;
 
 /// The exit code of a refusal before anything is written.
@@ -56,6 +77,8 @@ pub struct Request {
     /// Whether the project chose its main branch for its definitions, and so keeps its settings
     /// at the definitions location.
     pub definitions_on_main: bool,
+    /// The file holding the operator's token, which reads each code repository's fork status.
+    pub token_file: PathBuf,
 }
 
 /// Why a settings entry cannot be inserted into a setup file's text.
@@ -82,6 +105,8 @@ pub enum InsertError {
 /// Why the step stopped.
 #[derive(Debug, thiserror::Error)]
 enum SetupError {
+    #[error("{0}")]
+    TokenFile(String),
     #[error("cannot read the setup file {}", path.display())]
     ReadSetup { path: PathBuf, source: io::Error },
     #[error("the setup file {} is not UTF-8", path.display())]
@@ -90,6 +115,13 @@ enum SetupError {
     LoadSetup {
         path: PathBuf,
         source: mintswarm_config::Error,
+    },
+    #[error(transparent)]
+    Fork(#[from] ForkError),
+    #[error("the setup file {} names no tracker with the tracking role, and a code repository is a fork", path.display())]
+    NoTrackingTracker {
+        path: PathBuf,
+        source: ProjectRecordError,
     },
     #[error("cannot edit the setup file {}", path.display())]
     Insert { path: PathBuf, source: InsertError },
@@ -110,7 +142,10 @@ enum SetupError {
 impl SetupError {
     fn exit_code(&self) -> u8 {
         match self {
-            SetupError::ReadSetup { .. }
+            SetupError::TokenFile(_)
+            | SetupError::Fork(_)
+            | SetupError::NoTrackingTracker { .. }
+            | SetupError::ReadSetup { .. }
             | SetupError::NotUtf8 { .. }
             | SetupError::LoadSetup { .. }
             | SetupError::Insert { .. }
@@ -124,11 +159,21 @@ impl SetupError {
     }
 }
 
-/// Runs the step: 0 when done, [`REFUSED`] with one stderr line when a check fails before
-/// anything is written, [`FAILED`] with one stderr line when a write fails after the checks. The
-/// stdout lines already printed stay as the record of what was done.
-pub fn run(request: &Request, stdout: &mut impl Write, stderr: &mut impl Write) -> u8 {
-    match settle(request, stdout) {
+/// Runs the step against GitHub at `source`, with `lookup` reading the environment for the
+/// keeper's role config and `key_env` the key store's environment, both used only when a fork's
+/// setup file has no tracking tracker: 0 when done, [`REFUSED`] with one stderr line when a check
+/// fails before anything is written, the fork finding on stdout before it, [`FAILED`] with one
+/// stderr line when a write fails after the checks. The stdout lines already printed stay as the
+/// record of what was done.
+pub async fn run(
+    request: &Request,
+    source: &MintSource,
+    lookup: impl Fn(&str) -> Option<OsString>,
+    key_env: Result<KeyStoreEnv, KeyStoreError>,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> u8 {
+    match settle(request, source, lookup, key_env, stdout).await {
         Ok(()) => 0,
         Err(error) => {
             // Nothing more can be done when stderr fails too; the exit code still says it.
@@ -138,20 +183,43 @@ pub fn run(request: &Request, stdout: &mut impl Write, stderr: &mut impl Write) 
     }
 }
 
-/// The settings location setup proposes for `draft`: the definitions location when the project
-/// chose its main branch for its definitions, otherwise the settings branch at the root of the
-/// definitions repository. It is never checked against the work branches.
-pub fn proposed_location(draft: &ProjectDraft, definitions_on_main: bool) -> Location {
+/// The settings location setup proposes for `draft`, with `fork` the fork whose settings branch
+/// it keeps, when a code repository is one ([`setup_fork::settings_fork`]).
+///
+/// With a fork: the settings branch at the root of the fork, or, when the project chose its main
+/// branch for its definitions, the definitions location unless the definitions are in the fork's
+/// parent. Without one: the definitions location when the project chose its main branch for its
+/// definitions, otherwise the settings branch at the root of the definitions repository. It is
+/// never checked against the work branches.
+pub fn proposed_location(
+    draft: &ProjectDraft,
+    definitions_on_main: bool,
+    fork: Option<&Fork>,
+) -> Location {
     let definitions = draft.definitions();
-    if definitions_on_main {
-        definitions.clone()
-    } else {
-        Location {
+    let settings_branch = |repository: &str| Location {
+        repository: repository.to_owned(),
+        git_ref: BranchName(SETTINGS_BRANCH.to_owned()),
+        path: String::new(),
+        installation_id: None,
+        ..definitions.clone()
+    };
+    match fork {
+        Some(fork) if !definitions_on_main || definitions_in_parent(definitions, fork) => {
+            settings_branch(&fork.repository)
+        }
+        _ if definitions_on_main => definitions.clone(),
+        _ => Location {
             git_ref: BranchName(SETTINGS_BRANCH.to_owned()),
             path: String::new(),
             ..definitions.clone()
-        }
+        },
     }
+}
+
+/// Whether the definitions are in `fork`'s parent.
+fn definitions_in_parent(definitions: &Location, fork: &Fork) -> bool {
+    definitions.repository.eq_ignore_ascii_case(&fork.parent)
 }
 
 /// The repository settings document of the repository keyed `key`, under its location's path.
@@ -350,8 +418,16 @@ impl fmt::Display for Named<'_> {
 }
 
 /// Every check, then every write.
-fn settle(request: &Request, stdout: &mut impl Write) -> Result<(), SetupError> {
+async fn settle(
+    request: &Request,
+    source: &MintSource,
+    lookup: impl Fn(&str) -> Option<OsString>,
+    key_env: Result<KeyStoreEnv, KeyStoreError>,
+    stdout: &mut impl Write,
+) -> Result<(), SetupError> {
     let setup = &request.setup;
+    let token =
+        read_token(Some(&request.token_file)).map_err(|Refusal(why)| SetupError::TokenFile(why))?;
     let bytes = fs::read(setup).map_err(|source| SetupError::ReadSetup {
         path: setup.clone(),
         source,
@@ -359,15 +435,38 @@ fn settle(request: &Request, stdout: &mut impl Write) -> Result<(), SetupError> 
     let text = String::from_utf8(bytes).map_err(|_| SetupError::NotUtf8 {
         path: setup.clone(),
     })?;
+    let read = read_setup_trackers(&text).map_err(|source| SetupError::LoadSetup {
+        path: setup.clone(),
+        source,
+    })?;
+    let forks = setup_fork::read_forks(source, &token, &read.repositories).await?;
+    let tracking = read
+        .trackers
+        .iter()
+        .any(|tracker| tracker.role == TrackerRole::Tracking);
+    if !tracking && !forks.is_empty() {
+        let keeper = setup_fork::keeper_client(source, lookup, key_env)?;
+        let judgements = setup_fork::judge_forks(source, &token, &keeper, &forks).await?;
+        for (fork, judgement) in forks.iter().zip(&judgements) {
+            for line in setup_fork::finding_lines(fork, judgement) {
+                writeln!(stdout, "{line}").map_err(SetupError::Output)?;
+            }
+        }
+        return Err(SetupError::NoTrackingTracker {
+            path: setup.clone(),
+            source: ProjectRecordError::NoTrackingTracker,
+        });
+    }
     let draft = load_project_setup(&text).map_err(|source| SetupError::LoadSetup {
         path: setup.clone(),
         source,
     })?;
 
+    let fork = setup_fork::settings_fork(&forks, draft.definitions());
     let (location, edit) = match draft.settings() {
         Some(named) => (named.clone(), None),
         None => {
-            let location = proposed_location(&draft, request.definitions_on_main);
+            let location = proposed_location(&draft, request.definitions_on_main, fork);
             let edited =
                 insert_settings(&text, &location).map_err(|source| SetupError::Insert {
                     path: setup.clone(),
@@ -409,6 +508,17 @@ fn settle(request: &Request, stdout: &mut impl Write) -> Result<(), SetupError> 
                 path: setup.clone(),
                 source,
             })?;
+            if let Some(fork) = fork.filter(|fork| {
+                request.definitions_on_main && definitions_in_parent(draft.definitions(), fork)
+            }) {
+                writeln!(
+                    stdout,
+                    "definitions in the parent: {} holds the definitions and is the parent of \
+                     {}, so the settings go to {}'s settings branch",
+                    fork.parent, fork.repository, fork.repository
+                )
+                .map_err(SetupError::Output)?;
+            }
             writeln!(stdout, "settings location added: {}", Named(&location))
         }
     }
@@ -419,6 +529,20 @@ fn settle(request: &Request, stdout: &mut impl Write) -> Result<(), SetupError> 
         let path = request.dir.join(&relative);
         let verb = if write_new(&path)? { "written" } else { "kept" };
         writeln!(stdout, "repository settings {verb}: {relative}").map_err(SetupError::Output)?;
+    }
+
+    for (what, at) in [
+        ("settings", &location),
+        ("definitions", draft.definitions()),
+    ] {
+        let Some(fork) = setup_fork::fork_of(&forks, &at.repository) else {
+            continue;
+        };
+        if draft.in_tree(at) {
+            let advice =
+                setup_fork::upstream_advice(what, &fork.repository, &fork.parent, &at.git_ref.0);
+            writeln!(stdout, "advice {what}: {advice}").map_err(SetupError::Output)?;
+        }
     }
     Ok(())
 }

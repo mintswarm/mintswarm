@@ -12,9 +12,10 @@
 //!   the bee's when the settings name it. A tracker whose serves report lacks its record role,
 //!   or that has no report, is an error, whatever the probe failure behind it, an uncovered
 //!   tracker or a mapping that is missing or does not load among them. Without a keeper in the settings, a warning that the roles were not checked.
-//! - **Fork:** when the settings are on the work branch of a code repository that is a fork, a
-//!   warning naming the parent, since every pull request from the work branch carries the
-//!   settings upstream.
+//! - **Fork:** when the settings, or the definitions, are on the work branch of a code repository
+//!   that is a fork, a warning naming the parent (`fork` and `fork_definitions`), since every
+//!   pull request from the work branch carries them upstream; never an error. Each repository's
+//!   parent is read once, with the operator's token.
 //!
 //! The App keys are read once from the SecretStore, used only to build the probe's token
 //! clients, and dropped with them: no key, and no detail of a key's error, is printed.
@@ -47,6 +48,7 @@ use mintswarm_github::{
 
 use super::{OperatorTokens, line, split};
 use crate::serve::{app_pairs, load_keeper};
+use crate::setup_fork::upstream_advice;
 
 /// Why the CODEOWNERS and the review checks matter, printed with their errors.
 const REASON: &str = "settings steer the factory, so a change to them needs a code owner's review";
@@ -258,53 +260,57 @@ async fn review_check(inputs: &Inputs<'_>, out: &mut impl Write) -> bool {
     )
 }
 
-/// The fork check, a warning at most.
+/// The fork checks of the settings and the definitions, warnings at most.
 async fn fork_check(inputs: &Inputs<'_>, out: &mut impl Write) {
-    const CHECK: &str = "fork";
-    let location = inputs.record.settings();
-    if !inputs.record.in_tree(location) {
-        return;
+    let record = inputs.record;
+    // Each repository's parent as read, by its locator in ASCII lower case, or the warning its
+    // read gave.
+    let mut parents: Vec<(String, Result<Option<String>, String>)> = Vec::new();
+    for (check, what, location) in [
+        ("fork", "settings", record.settings()),
+        ("fork_definitions", "definitions", record.definitions()),
+    ] {
+        if !record.in_tree(location) {
+            continue;
+        }
+        let key = location.repository.to_ascii_lowercase();
+        let index = match parents.iter().position(|(seen, _)| *seen == key) {
+            Some(index) => index,
+            None => {
+                let read = read_parent(inputs, &location.repository).await;
+                parents.push((key, read));
+                parents.len() - 1
+            }
+        };
+        match &parents[index].1 {
+            Ok(None) => {}
+            Ok(Some(parent)) => warning(
+                out,
+                check,
+                &upstream_advice(what, &location.repository, parent, &location.git_ref.0),
+            ),
+            Err(why) => warning(out, check, why),
+        }
     }
-    let (owner, name) = split(&location.repository);
-    let reads = match GitHubReads::new(
+}
+
+/// The parent of `repository` read with the operator's token, or the warning a failed read
+/// gives.
+async fn read_parent(inputs: &Inputs<'_>, repository: &str) -> Result<Option<String>, String> {
+    let (owner, name) = split(repository);
+    let reads = GitHubReads::new(
         inputs.api,
         owner,
         name,
         Kinds::issue_types([]),
         Vec::new(),
         Login(String::new()),
-    ) {
-        Ok(reads) => reads,
-        Err(cause) => {
-            warning(
-                out,
-                CHECK,
-                &format!("the repository cannot be read: {cause}"),
-            );
-            return;
-        }
-    };
-    match reads.read_fork_parent(inputs.token).await {
-        Ok(None) => {}
-        Ok(Some(parent)) => warning(
-            out,
-            CHECK,
-            &format!(
-                "{} is a fork of {parent} and holds the settings on its work branch {}, so \
-                 every pull request from the work branch carries the settings upstream to \
-                 {parent}",
-                location.repository, location.git_ref.0
-            ),
-        ),
-        Err(cause) => warning(
-            out,
-            CHECK,
-            &format!(
-                "whether {} is a fork cannot be read: {cause}",
-                location.repository
-            ),
-        ),
-    }
+    )
+    .map_err(|cause| format!("the repository cannot be read: {cause}"))?;
+    reads
+        .read_fork_parent(inputs.token)
+        .await
+        .map_err(|cause| format!("whether {repository} is a fork cannot be read: {cause}"))
 }
 
 /// The roles check through the probe; whether it is an error. The App keys are read once, here,

@@ -1,10 +1,11 @@
 //! The project setup file: `load_project_setup` and `BranchName::is_valid` against the case table
 //! `conformance/project-setup.json`, which `.mintswarm/dogfood/github/selftest.sh` also runs
-//! through `.mintswarm/dogfood/project-setup.py`.
+//! through `.mintswarm/dogfood/project-setup.py`, and the Rust-only `read_setup_trackers` beside
+//! it.
 
 #![cfg(test)]
 
-use mintswarm_config::{Error, load_project_setup};
+use mintswarm_config::{Error, load_project_setup, read_setup_trackers};
 use mintswarm_domain::hosting::Host;
 use mintswarm_domain::ids::{MappingName, ProjectId, RepoKey, TrackerKey};
 use mintswarm_domain::project::{
@@ -346,4 +347,62 @@ fn a_setup_without_settings_is_a_draft_that_makes_no_record() {
     let error = draft.into_record().expect_err("no settings location");
     assert_eq!(error, ProjectRecordError::SettingsLocationMissing);
     assert!(error.to_string().contains("locations.settings"), "{error}");
+}
+
+/// The table's `base` document with its `trackers` replaced by `trackers`, as YAML.
+fn with_trackers(trackers: Value) -> String {
+    let mut document = table()["base"].clone();
+    document["trackers"] = trackers;
+    json(&document)
+}
+
+#[test]
+fn a_setup_whose_trackers_are_all_sources_reads_its_trackers_but_does_not_load() {
+    let text = with_trackers(serde_json::json!([
+        {"tracker_key": "upstream", "repo": "mintswarm/upstream", "role": "source",
+         "target": "mintswarm--mintswarm"}
+    ]));
+    let read = read_setup_trackers(&text).expect("reads");
+    assert_eq!(read.trackers.len(), 1);
+    assert_eq!(read.trackers[0].role, TrackerRole::Source);
+    assert_eq!(read.repositories.len(), 1);
+    assert_eq!(
+        read.repositories[0].repo_key,
+        repo_key("mintswarm--mintswarm")
+    );
+    let error = load_project_setup(&text).unwrap_err();
+    assert_eq!(error.path(), "trackers");
+    assert!(
+        error
+            .to_string()
+            .contains("has no tracker with the tracking role"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_setup_with_no_trackers_reads_none_but_does_not_load() {
+    let text = with_trackers(serde_json::json!([]));
+    let read = read_setup_trackers(&text).expect("reads");
+    assert!(read.trackers.is_empty());
+    let error = load_project_setup(&text).unwrap_err();
+    assert_eq!(error.path(), "trackers");
+    assert!(error.to_string().contains("must not be empty"), "{error}");
+}
+
+#[test]
+fn a_bad_repository_and_a_duplicate_tracker_are_refused_alike_by_both_reads() {
+    let mut bad_repo = table()["base"].clone();
+    bad_repo["repositories"][0]["repo"] = Value::String("no-slash".to_owned());
+    let duplicate = with_trackers(serde_json::json!([
+        {"tracker_key": "mintswarm--mintswarm", "repo": "mintswarm/mintswarm"},
+        {"tracker_key": "mintswarm--mintswarm", "repo": "mintswarm/other"}
+    ]));
+    for text in [json(&bad_repo), duplicate] {
+        let loaded = load_project_setup(&text).unwrap_err();
+        let read = read_setup_trackers(&text).unwrap_err();
+        assert!(matches!(read, Error::Schema { .. }), "{read:?}");
+        assert_eq!(read.path(), loaded.path());
+        assert_eq!(read.to_string(), loaded.to_string());
+    }
 }

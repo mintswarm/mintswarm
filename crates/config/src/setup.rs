@@ -38,6 +38,48 @@ const ROOT_KEYS: &[&str] = &[
 /// The mapping a tracker entry names when it gives none.
 const DEFAULT_MAPPING: &str = "default";
 
+/// The code repositories and the trackers of a project setup file, read before the file is
+/// loaded as a whole by setup's fork onboarding, which judges a file with no tracking tracker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetupTrackers {
+    /// The code repositories, in the file's order.
+    pub repositories: Vec<CodeRepository>,
+    /// The trackers, in the file's order, possibly none and possibly none with the tracking role.
+    pub trackers: Vec<Tracker>,
+}
+
+/// Read a project setup file's `repositories` and `trackers` only, with the checks and the
+/// refusals of [`load_project_setup`] for the root mapping and its keys, `project`,
+/// `repositories` and each entry of `trackers`, but for two: an empty `trackers` list is
+/// accepted, and the trackers are not checked as a whole, so a file with no tracking tracker
+/// reads. The other keys are not read.
+pub fn read_setup_trackers(text: &str) -> Result<SetupTrackers, Error> {
+    let value = parse_yaml(text)?;
+    let root = Path::root();
+    let map = value
+        .as_object()
+        .ok_or_else(|| Error::schema(&root, "the project setup must be a mapping"))?;
+    only_keys(map, &root, ROOT_KEYS)?;
+    let project_path = root.key("project");
+    let project = string(field(map, &root, "project")?, &project_path)?;
+    if project.is_empty() {
+        return Err(Error::schema(&project_path, "must not be empty"));
+    }
+    let repositories = repositories(
+        field(map, &root, "repositories")?,
+        &root.key("repositories"),
+    )?;
+    let trackers = trackers(
+        field(map, &root, "trackers")?,
+        &root.key("trackers"),
+        Emptiness::Accepted,
+    )?;
+    Ok(SetupTrackers {
+        repositories,
+        trackers,
+    })
+}
+
 /// Parse and validate a project setup file, and build the project draft it describes.
 ///
 /// The document is a mapping with six keys, each required, checked in this order:
@@ -96,7 +138,11 @@ pub fn load_project_setup(text: &str) -> Result<ProjectDraft, Error> {
         field(map, &root, "repositories")?,
         &root.key("repositories"),
     )?;
-    let trackers = trackers(field(map, &root, "trackers")?, &root.key("trackers"))?;
+    let trackers = trackers(
+        field(map, &root, "trackers")?,
+        &root.key("trackers"),
+        Emptiness::Refused,
+    )?;
     let (definitions, settings) =
         locations(field(map, &root, "locations")?, &root.key("locations"))?;
     let memories = memories(
@@ -160,7 +206,7 @@ pub fn load_project_setup(text: &str) -> Result<ProjectDraft, Error> {
 
 fn repositories(value: &Value, path: &Path) -> Result<Vec<CodeRepository>, Error> {
     let mut repositories: Vec<CodeRepository> = Vec::new();
-    for (i, entry) in list(value, path)?.iter().enumerate() {
+    for (i, entry) in list(value, path, Emptiness::Refused)?.iter().enumerate() {
         let entry_path = path.index(i);
         let map = mapping(entry, &entry_path)?;
         only_keys(
@@ -198,9 +244,9 @@ fn repositories(value: &Value, path: &Path) -> Result<Vec<CodeRepository>, Error
     Ok(repositories)
 }
 
-fn trackers(value: &Value, path: &Path) -> Result<Vec<Tracker>, Error> {
+fn trackers(value: &Value, path: &Path, empty: Emptiness) -> Result<Vec<Tracker>, Error> {
     let mut trackers: Vec<Tracker> = Vec::new();
-    for (i, entry) in list(value, path)?.iter().enumerate() {
+    for (i, entry) in list(value, path, empty)?.iter().enumerate() {
         let entry_path = path.index(i);
         let map = mapping(entry, &entry_path)?;
         only_keys(
@@ -268,12 +314,19 @@ const LOCATION_KEYS: &[&str] = &["repo", "ref", "path"];
 /// The keys of `memories`, each required.
 const MEMORY_KEYS: &[&str] = &["backend", "repo", "branch"];
 
-/// A non-empty list.
-fn list<'a>(value: &'a Value, path: &Path) -> Result<&'a Vec<Value>, Error> {
+/// Whether a list may be empty.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Emptiness {
+    Accepted,
+    Refused,
+}
+
+/// A list, refused when it is empty and `empty` says so.
+fn list<'a>(value: &'a Value, path: &Path, empty: Emptiness) -> Result<&'a Vec<Value>, Error> {
     let items = value
         .as_array()
         .ok_or_else(|| Error::schema(path, "must be a list"))?;
-    if items.is_empty() {
+    if items.is_empty() && empty == Emptiness::Refused {
         return Err(Error::schema(path, "must not be empty"));
     }
     Ok(items)
