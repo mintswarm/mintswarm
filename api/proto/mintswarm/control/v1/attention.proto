@@ -681,7 +681,8 @@ message AnswerResponse {
   // Why the answer could not end the interaction yet; unset when `ended`.
   AnswerHold hold = 5;
   // The plane's action id of the GitHub write the answer made, such as the
-  // posted review; empty for none.
+  // posted review: the same text that `mintswarm.watch.v1.ActionRef` of the
+  // write's echo holds; empty for none.
   string action_id = 6;
 }
 
