@@ -1,6 +1,7 @@
 //! Work roots for an item: the repositories its kind and components reach, read from the
 //! repository files of a three-repository project config, a tree for each and no other, the
-//! refusals, a root that appears only when every tree is full, and its removal.
+//! refusals, a root that appears only when every tree is full, its `definitions/` written before
+//! any tree is cloned, and its removal.
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -15,8 +16,8 @@ use mintswarm_domain::tracker::IssueType;
 use mintswarm_domain::vcs::Vcs;
 
 use super::super::{
-    CloneMode, GitError, GitStore, ItemReposError, ItemRootError, RepoSource, Snapshots, WorkName,
-    WorkRoot, item_repos, snapshots_path,
+    CloneMode, DefinitionsSource, GitError, GitStore, ItemReposError, ItemRootError, RepoSource,
+    Snapshots, WorkName, WorkRoot, item_repos, snapshots_path,
 };
 use super::{Fixture, MemoryReader, SETUP_LOCATION, block_on};
 
@@ -96,10 +97,10 @@ fn config() -> ProjectConfig {
 }
 
 /// Three fixture stores keyed `a`, `b` and `c`, each with its own commit and snapshots, and the
-/// project config that names them.
+/// project config that names them; the roots' definitions are `dir` of the fixture's `side` in
+/// store `a`.
 struct World {
-    /// Keeps the fixture's temporary directory alive.
-    _fx: Fixture,
+    fx: Fixture,
     runner: PathBuf,
     config: ProjectConfig,
     repos: Vec<(RepoKey, GitStore, Snapshots, RevId)>,
@@ -121,7 +122,7 @@ impl World {
             })
             .collect();
         World {
-            _fx: fx,
+            fx,
             runner,
             config: config(),
             repos,
@@ -145,6 +146,15 @@ impl World {
             .collect()
     }
 
+    /// The definitions of every root: `dir` of the fixture's `side`, read through store `a`.
+    fn definitions(&self) -> DefinitionsSource<'_> {
+        DefinitionsSource {
+            store: &self.repos[0].1,
+            rev: self.fx.side.clone(),
+            path: "dir".to_owned(),
+        }
+    }
+
     fn create(
         &self,
         name: &str,
@@ -159,6 +169,7 @@ impl World {
             &names(components),
             &self.config,
             sources,
+            &self.definitions(),
             CloneMode::CopyOnly,
         )
     }
@@ -225,6 +236,7 @@ fn a_design_or_plan_item_gets_a_tree_for_each_repository_its_components_touch() 
         assert_eq!(listing(&root.path().join("repos")), ["a", "b"]);
         world.holds_its_commit(&root, "a");
         world.holds_its_commit(&root, "b");
+        assert_eq!(listing(&root.definitions()), ["deep.txt", "nested.txt"]);
     }
 }
 
@@ -352,6 +364,7 @@ fn the_root_appears_only_when_every_tree_is_full() {
     let final_path = WorkRoot::path_in(&world.runner, &name);
     let fail_in = |repo: Option<&'static str>| {
         let seen = Cell::new(false);
+        let definitions_first = Cell::new(true);
         let clones = Cell::new(0_usize);
         let result = WorkRoot::create_for_item_with(
             &world.runner,
@@ -360,10 +373,16 @@ fn the_root_appears_only_when_every_tree_is_full() {
             &names(&["runner", "ui"]),
             &world.config,
             &world.sources(),
+            &world.definitions(),
             CloneMode::Auto,
             |_: &Path, dest: &Path| {
                 clones.set(clones.get() + 1);
                 seen.set(seen.get() || std::fs::symlink_metadata(&final_path).is_ok());
+                let text = dest.to_string_lossy();
+                let staged = Path::new(&text[..text.find("/repos/").unwrap()]);
+                definitions_first.set(
+                    definitions_first.get() && staged.join("definitions/deep.txt").is_file(),
+                );
                 let in_failing = repo.is_some_and(|repo| {
                     dest.to_string_lossy().contains(&format!("/repos/{repo}/"))
                 });
@@ -376,6 +395,10 @@ fn the_root_appears_only_when_every_tree_is_full() {
             },
         );
         assert!(clones.get() > 0);
+        assert!(
+            definitions_first.get(),
+            "a tree was cloned before definitions/ was written"
+        );
         (result, seen.get())
     };
 
@@ -388,7 +411,10 @@ fn the_root_appears_only_when_every_tree_is_full() {
         !seen,
         "the root appeared under its final name before its trees were full"
     );
-    assert!(world.worktrees().is_empty());
+    assert!(
+        world.worktrees().is_empty(),
+        "a failed build leaves neither definitions/ nor a temporary"
+    );
 
     let (result, seen) = fail_in(None);
     let root = result.unwrap();
@@ -400,6 +426,38 @@ fn the_root_appears_only_when_every_tree_is_full() {
     assert_eq!(world.worktrees(), ["work"]);
     world.holds_its_commit(&root, "a");
     world.holds_its_commit(&root, "b");
+    assert_eq!(listing(&root.definitions()), ["deep.txt", "nested.txt"]);
+}
+
+#[test]
+fn a_missing_definitions_commit_refuses_the_root_before_any_tree_is_cloned() {
+    let world = World::new();
+    let definitions = DefinitionsSource {
+        rev: RevId("0123456789abcdef0123456789abcdef01234567".to_owned()),
+        ..world.definitions()
+    };
+    let clones = Cell::new(0_usize);
+    let error = WorkRoot::create_for_item_with(
+        &world.runner,
+        &WorkName::new("work").unwrap(),
+        IssueType::Design,
+        &names(&["runner", "ui"]),
+        &world.config,
+        &world.sources(),
+        &definitions,
+        CloneMode::Auto,
+        |_: &Path, _: &Path| {
+            clones.set(clones.get() + 1);
+            Err(std::io::ErrorKind::Unsupported.into())
+        },
+    )
+    .unwrap_err();
+    assert!(
+        matches!(error, ItemRootError::Git(GitError::NotFound(_))),
+        "{error:?}"
+    );
+    assert_eq!(clones.get(), 0, "a tree was cloned");
+    assert!(world.worktrees().is_empty());
 }
 
 #[test]
