@@ -122,8 +122,15 @@ impl Step {
             ],
             Self::Permissions => &[Differ, Stopped],
             Self::BotUser => &[NotFound, Stopped],
-            Self::AppKey => &[Refused, OtherApp, NoKey, Stopped],
-            Self::WebhookSecret => &[Refused, Stopped],
+            Self::AppKey => &[
+                Refused,
+                Unreachable,
+                MalformedAnswer,
+                OtherApp,
+                NoKey,
+                Stopped,
+            ],
+            Self::WebhookSecret => &[Refused, Unreachable, Stopped],
         }
     }
 
@@ -142,7 +149,8 @@ impl fmt::Display for Step {
     }
 }
 
-/// How a step failed. Which outcomes a step has is [`Step::outcomes`].
+/// How a step failed. Which outcomes a step has is [`Step::outcomes`]. A report's `detail`, our
+/// own words for the cause, follows the reason of a `stopped` one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Outcome {
     /// The manifest holds fields GitHub's form would refuse.
@@ -503,7 +511,10 @@ impl Report {
                 lines
             }
             State::Failed(outcome) => {
-                let failure = self.failure(outcome);
+                let mut failure = self.failure(outcome);
+                if outcome == Outcome::Stopped {
+                    failure.reason.push_str(&self.facts.detail());
+                }
                 vec![
                     format!("{step}: failed: {}", failure.reason),
                     format!("on GitHub: {}", failure.github),
@@ -523,7 +534,7 @@ impl Report {
                 format!("the manifest of {app} passes the checks GitHub's form makes")
             }
             Step::KeyStore if f.id.is_some() => format!("{app}'s credentials are stored"),
-            Step::KeyStore => "the key store can be written".to_owned(),
+            Step::KeyStore => format!("the key store can be written{}", f.detail()),
             Step::Settings if f.id.is_some() => format!("{app} is written to the settings"),
             Step::Settings => format!("the settings can take {app}'s block"),
             Step::Name => format!("GitHub gave {app} its name"),
@@ -591,9 +602,16 @@ impl Report {
             Step::Page => ("serving the page".to_owned(), None),
             Step::Form => {
                 let open = match (&f.page_url, &f.page_file) {
-                    (Some(url), Some(file)) => format!(
-                        "open {url} in a browser on this host, or {file} on another machine"
-                    ),
+                    (Some(url), Some(file)) => match loopback_port(url) {
+                        Some(port) => format!(
+                            "open {url} in a browser on this host, or {file} on another machine \
+                             with `ssh -L {port}:127.0.0.1:{port} <this host>` for GitHub's \
+                             redirect"
+                        ),
+                        None => format!(
+                            "open {url} in a browser on this host, or {file} on another machine"
+                        ),
+                    },
                     (Some(url), None) => format!("open {url} in a browser"),
                     (None, Some(file)) => format!("open {file} in a browser"),
                     (None, None) => "open the page in a browser".to_owned(),
@@ -872,14 +890,31 @@ impl Report {
                 here: nothing_stored.to_owned(),
                 next: new_key,
             },
+            (Step::AppKey, Outcome::Unreachable | Outcome::MalformedAnswer) => Failure {
+                reason: format!(
+                    "GitHub's answer to GET /app {}",
+                    if outcome == Outcome::Unreachable {
+                        "could not be read"
+                    } else {
+                        "is not an App"
+                    }
+                ),
+                github: unchanged,
+                here: nothing_stored.to_owned(),
+                next: format!("run {} again", f.rerun_recovery()),
+            },
             (Step::AppKey, Outcome::NoKey) => Failure {
-                reason: format!("there is neither a --key nor a stored key for {}", f.name),
+                reason: format!(
+                    "there is no usable key for {}: neither a --key nor a stored key{}",
+                    f.name,
+                    f.detail()
+                ),
                 github: unchanged,
                 here: nothing_stored.to_owned(),
                 next: new_key,
             },
             (Step::AppKey, _) => Failure {
-                reason: "stopped while the key was checked".to_owned(),
+                reason: "the recovery stopped before anything was stored".to_owned(),
                 github: unchanged,
                 here: nothing_stored.to_owned(),
                 next: format!("run {} again", f.rerun_recovery()),
@@ -890,6 +925,14 @@ impl Report {
                     f.status.unwrap_or_default()
                 ),
                 github: format!("{app} exists, and its webhook secret is unchanged"),
+                here: nothing_stored.to_owned(),
+                next: format!("run {} again", f.rerun_recovery()),
+            },
+            (Step::WebhookSecret, Outcome::Unreachable) => Failure {
+                reason: "GitHub's answer to PATCH /app/hook/config could not be read, so whether \
+                         GitHub holds the new webhook secret is unknown"
+                    .to_owned(),
+                github: format!("{app} exists"),
                 here: nothing_stored.to_owned(),
                 next: format!("run {} again", f.rerun_recovery()),
             },
@@ -968,4 +1011,13 @@ pub fn differences(
         }
     }
     fields
+}
+
+/// The port of a loopback page address such as `http://127.0.0.1:8765/`.
+fn loopback_port(url: &str) -> Option<&str> {
+    let rest = url
+        .strip_prefix("http://127.0.0.1:")
+        .or_else(|| url.strip_prefix("http://localhost:"))?;
+    let port = rest.trim_end_matches('/');
+    (!port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())).then_some(port)
 }

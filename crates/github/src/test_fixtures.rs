@@ -173,9 +173,11 @@ pub mod app_manifests {
     pub const APPS_SLUG_404: &str =
         include_str!("../tests/fixtures/app-manifests/documented-apps-slug-404.json");
     /// `GET /app`'s 200 under the App's JWT: the App `mintswarm-acme` of the conversion.
-    pub const APP_200: &str = include_str!("../tests/fixtures/app-manifests/documented-app-200.json");
+    pub const APP_200: &str =
+        include_str!("../tests/fixtures/app-manifests/documented-app-200.json");
     /// `GET /app`'s 401: the JWT was not signed by one of the App's keys.
-    pub const APP_401: &str = include_str!("../tests/fixtures/app-manifests/documented-app-401.json");
+    pub const APP_401: &str =
+        include_str!("../tests/fixtures/app-manifests/documented-app-401.json");
     /// `PATCH /app/hook/config`'s 200, with the secret masked as GitHub masks it.
     pub const HOOK_CONFIG_200: &str =
         include_str!("../tests/fixtures/app-manifests/documented-hook-config-200.json");
