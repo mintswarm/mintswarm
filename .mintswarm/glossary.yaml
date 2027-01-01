@@ -5299,19 +5299,9 @@ terms:
       such as a drop, a rename, a type change, a new not-null column without a default or a new
       unique constraint or index.
     kind: "project"
-    see: ["interim narrowing rule", "code floor"]
+    see: ["code floor rule", "code floor"]
     refs: ["crates/core/src/migrations/narrowing.rs"]
     symbols: ["Narrowing"]
-
-  - term: "interim narrowing rule"
-    definition: >-
-      The rule that holds until code floors exist: over an ordered list of migration files, a
-      narrowing change is allowed only on an object an earlier statement of the list creates, so
-      a narrowing of an object merged earlier waits for code floors.
-    kind: "project"
-    see: ["narrowing change", "code floor"]
-    refs: ["crates/core/src/migrations/narrowing.rs"]
-    symbols: ["narrowing::check", "Verdict", "Refusal"]
 
   - term: "merge base"
     definition: >-
@@ -5376,7 +5366,7 @@ terms:
       object to it, itself or the relation or type holding it, or that no statement of the
       change's new up files creates. Its file needs a code-floor header.
     kind: "project"
-    see: ["narrowing change", "code-floor header", "merge base", "interim narrowing rule"]
+    see: ["narrowing change", "code-floor header", "merge base", "code floor rule"]
     refs: ["crates/core/src/migrations/narrowing.rs"]
 
   - term: "descent gate"
@@ -5389,3 +5379,25 @@ terms:
     kind: "project"
     see: ["code floor", "build commit", "plane source repository", "migration ledger"]
     refs: ["crates/server/README.md"]
+
+  - term: "code floor rule"
+    definition: >-
+      The rule that a narrowing change of an object that existed before needs a code-floor
+      header on its file: migrate check requires it in every new up file for an object that
+      existed at the merge base, and apply refuses a headerless one of an object its database
+      held before the pending set, in a file above the code floor cut-over.
+    kind: "project"
+    see: ["code floor narrowing", "code-floor header", "code floor cut-over"]
+    refs: ["crates/core/src/migrations/apply.rs", "crates/core/src/migrations/check.rs"]
+    symbols: ["NarrowingRefusal"]
+    replaces: ["interim narrowing rule"]
+
+  - term: "code floor cut-over"
+    definition: >-
+      The migration version, fixed in mintswarm-server's code, at or below which apply admits a
+      headerless narrowing change of an object created before the pending set, and above which
+      it refuses one.
+    kind: "project"
+    see: ["code floor rule", "code-floor header"]
+    refs: ["crates/core/src/migrations/apply.rs"]
+    symbols: ["CODE_FLOOR_CUT_OVER"]
