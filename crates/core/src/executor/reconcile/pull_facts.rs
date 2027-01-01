@@ -34,7 +34,11 @@ pub struct PullFactWriter {
 /// otherwise, an absent author included.
 pub fn authored_by(author: Option<&Login>, factory: &[Login]) -> PrAuthor {
     match author {
-        Some(author) if factory.iter().any(|bot| bot.0.eq_ignore_ascii_case(&author.0)) => {
+        Some(author)
+            if factory
+                .iter()
+                .any(|bot| bot.0.eq_ignore_ascii_case(&author.0)) =>
+        {
             PrAuthor::Factory
         }
         _ => PrAuthor::Human,
