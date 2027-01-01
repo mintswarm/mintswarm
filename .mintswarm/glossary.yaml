@@ -5367,3 +5367,14 @@ terms:
     kind: "project"
     see: ["code-floor header", "code floor"]
     refs: ["crates/core/src/migrations/apply.rs"]
+
+  - term: "code floor narrowing"
+    definition: >-
+      A narrowing change, in a new up migration file of a change, on an object that existed at
+      the merge base: one that a statement of the base's migration files brings into being, by
+      creating it, explicitly or implicitly, conditionally or not, or by renaming or moving an
+      object to it, itself or the relation or type holding it, or that no statement of the
+      change's new up files creates. Its file needs a code-floor header.
+    kind: "project"
+    see: ["narrowing change", "code-floor header", "merge base", "interim narrowing rule"]
+    refs: ["crates/core/src/migrations/narrowing.rs"]
