@@ -5462,3 +5462,13 @@ terms:
     kind: "project"
     see: ["ported tool"]
     refs: [".mintswarm/dogfood/README.md#lockstep-with-rust"]
+
+  - term: "review line"
+    definition: >-
+      The line of a plan, design or decomposition approval package that sums up the artefact
+      review before it: the rounds, the last verdict, the finding counts by severity with the
+      fixed, disputed and left counts, and the links to the review artefacts that hold accepted
+      findings.
+    kind: "project"
+    see: ["approval package", "artefact review", "review round"]
+    refs: [".mintswarm/dogfood/plan-approval/README.md", ".mintswarm/dogfood/design-approval/README.md"]
