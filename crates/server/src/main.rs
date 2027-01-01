@@ -1051,6 +1051,16 @@ enum MigrateAction {
         #[arg(long)]
         to: String,
     },
+    /// Check the migration tree on disk against the tree at the merge base of a revision and
+    /// HEAD, and print the new up files in the order they would be applied
+    Check {
+        /// The revision whose merge base with HEAD is the base, such as origin/master
+        #[arg(long)]
+        base: String,
+        /// The migration tree to check
+        #[arg(long, default_value = "crates/core/migrations")]
+        tree: PathBuf,
+    },
 }
 
 /// The `webhooks` options.
@@ -2689,13 +2699,14 @@ const RUNTIME_STOP: Duration = Duration::from_secs(1);
 
 /// Runs `migrate`: bare, it applies the embedded migrations to the database of the settings
 /// and prints how many it applied; `down` reverts them to a version; `new` mints a migration
-/// and prints its path.
+/// and prints its path; `check` checks the tree against a merge base.
 fn run_migrate(args: MigrateArgs) -> ExitCode {
     let (name, tree) = match args.action {
         None => return exit_code("migrate", apply_migrations(&args.config)),
         Some(MigrateAction::Down { to }) => {
             return exit_code("migrate down", revert_migrations(&args.config, &to));
         }
+        Some(MigrateAction::Check { base, tree }) => return check_migrations(&tree, &base),
         Some(MigrateAction::New { name, tree }) => (name, tree),
     };
     let minted = match SystemTime::now().duration_since(UNIX_EPOCH) {
@@ -2711,6 +2722,46 @@ fn run_migrate(args: MigrateArgs) -> ExitCode {
             eprintln!("mintswarm-server migrate new: {error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// Runs `migrate check`: prints the new up files in the order they would be applied on stdout,
+/// then each error, warning and notice and a summary line on stderr. Exits 0 when the branch is
+/// accepted, 1 when it is refused, and 2 when it cannot be checked.
+fn check_migrations(tree: &std::path::Path, base: &str) -> ExitCode {
+    const PREFIX: &str = "mintswarm-server migrate check";
+    let report = match mintswarm_server::migrate_check::run(tree, base) {
+        Ok(report) => report,
+        Err(error) => {
+            eprintln!("{PREFIX}: {error}");
+            return ExitCode::from(2);
+        }
+    };
+    let check = &report.check;
+    for file in &check.order {
+        println!("{file}");
+    }
+    for error in &check.errors {
+        eprintln!("error: {error}");
+    }
+    for warning in &check.warnings {
+        eprintln!("warning: {warning}");
+    }
+    for notice in &check.notices {
+        eprintln!("notice: {notice}");
+    }
+    eprintln!(
+        "{PREFIX}: {} new migration(s) against merge base {}; {} error(s), {} warning(s), {} notice(s)",
+        check.order.len(),
+        report.merge_base,
+        check.errors.len(),
+        check.warnings.len(),
+        check.notices.len()
+    );
+    if check.is_accepted() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
     }
 }
 
