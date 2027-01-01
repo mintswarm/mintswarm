@@ -11,6 +11,7 @@
 //! change and the repository with no merge commit, and the run gives a warning.
 
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 use std::fmt;
 
 use mintswarm_domain::hosting::{MergeCommit, MergeReads, RepoReadError};
@@ -125,53 +126,40 @@ pub(crate) async fn resolve<M: MergeReads>(
             recorded.push(None);
             continue;
         };
-        if !reads.contains_key(&change) {
-            let read = floors
-                .reads
-                .merge_commit(PrNumber(change.unsigned_abs()))
-                .await;
-            reads.insert(change, read);
-        }
-        let commit = match reads.get(&change) {
-            Some(Ok(MergeCommit::Merged(commit))) => Some(commit.0.clone()),
-            Some(Ok(MergeCommit::NotMerged)) => {
-                unresolved.push(unresolved_floor(
-                    floors,
-                    migration,
-                    change,
-                    UnresolvedReason::NotMerged,
-                ));
-                None
-            }
-            Some(Err(error)) => {
-                let reason = UnresolvedReason::Read(error.clone());
-                unresolved.push(unresolved_floor(floors, migration, change, reason));
-                None
-            }
-            None => None,
+        let read = match reads.entry(change) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry.insert(
+                floors
+                    .reads
+                    .merge_commit(PrNumber(change.unsigned_abs()))
+                    .await,
+            ),
         };
+        let reason = match read {
+            Ok(MergeCommit::Merged(commit)) => {
+                recorded.push(Some(RecordedFloor {
+                    change,
+                    commit: Some(commit.0.clone()),
+                    repository: floors.repository.clone(),
+                }));
+                continue;
+            }
+            Ok(MergeCommit::NotMerged) => UnresolvedReason::NotMerged,
+            Err(error) => UnresolvedReason::Read(error.clone()),
+        };
+        unresolved.push(UnresolvedFloor {
+            file: migration.up.clone(),
+            change,
+            repository: floors.repository.clone(),
+            reason,
+        });
         recorded.push(Some(RecordedFloor {
             change,
-            commit,
+            commit: None,
             repository: floors.repository.clone(),
         }));
     }
     (recorded, unresolved)
-}
-
-/// The unresolved floor of `migration`'s header naming `change`.
-fn unresolved_floor<M>(
-    floors: &CodeFloors<M>,
-    migration: &Migration,
-    change: i64,
-    reason: UnresolvedReason,
-) -> UnresolvedFloor {
-    UnresolvedFloor {
-        file: migration.up.clone(),
-        change,
-        repository: floors.repository.clone(),
-        reason,
-    }
 }
 
 #[cfg(test)]

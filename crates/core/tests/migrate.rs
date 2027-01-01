@@ -962,11 +962,11 @@ async fn an_up_to_date_database_makes_no_merge_read() {
 /// run must refuse with the code floors error naming V3 before any file runs, and leave the
 /// migration ledger as it was.
 async fn assert_strict_refusal(floors: &CodeFloors<FakeMergeReads>, reason: UnresolvedReason) {
-    let db = pg::database().await.unwrap();
+    let db = pg::database().await.expect("a test database");
     let first = (up(V1, "first"), "CREATE TABLE first (id int);");
     apply(db.config(), &tree(std::slice::from_ref(&first)))
         .await
-        .unwrap();
+        .expect("the first file is applied");
     let client = connect(db.config()).await;
     let before = ledger(&client).await;
 
@@ -979,7 +979,7 @@ async fn assert_strict_refusal(floors: &CodeFloors<FakeMergeReads>, reason: Unre
     ];
     let error = apply_with(db.config(), &tree(&files), floors)
         .await
-        .unwrap_err();
+        .expect_err("strict mode refuses the run");
     assert!(error.to_string().contains("nothing was applied"), "{error}");
     let ApplyError::CodeFloors {
         repository,
