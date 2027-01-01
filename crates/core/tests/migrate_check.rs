@@ -335,7 +335,7 @@ fn a_value_split_across_two_literals_is_not_the_declared_one() {
 fn a_down_deleting_rows_under_a_header_is_warned() {
     let branch = enum_branch(
         "-- migrate: irreversible-enum mintswarm.mood.happy\nALTER TYPE mood ADD VALUE 'happy';",
-        "DELETE FROM t1 WHERE id = 1;\nTRUNCATE t3;\nWITH gone AS (DELETE FROM t1 RETURNING id) SELECT 1;\nSELECT 1;",
+        "DELETE FROM t1 WHERE id = 1;\nTRUNCATE t3;\nWITH gone AS (DELETE FROM t1 RETURNING id) SELECT 1;\nMERGE INTO t1 USING t3 ON t1.id = t3.id WHEN MATCHED THEN DELETE;\nSELECT 1;",
     );
     let checked = check(&base(), &branch);
     assert!(checked.is_accepted(), "{:?}", checked.errors);
@@ -351,11 +351,37 @@ fn a_down_deleting_rows_under_a_header_is_warned() {
         [
             (down(V2, "mood"), 1),
             (down(V2, "mood"), 2),
-            (down(V2, "mood"), 3)
+            (down(V2, "mood"), 3),
+            (down(V2, "mood"), 4)
         ]
     );
     let plain = enum_branch("ALTER TYPE mood ADD VALUE 'happy';", "DELETE FROM t1;");
     assert!(check(&base(), &plain).warnings.is_empty());
+}
+
+#[test]
+fn a_new_down_deleting_rows_for_a_base_header_migration_is_warned() {
+    let base = plus(
+        base(),
+        &[(
+            up(V2, "mood"),
+            "-- migrate: irreversible-enum mintswarm.mood.happy\nALTER TYPE mood ADD VALUE 'happy';",
+        )],
+    );
+    let branch = plus(base.clone(), &[(down(V2, "mood"), "DELETE FROM t1;")]);
+    let checked = check(&base, &branch);
+    assert!(checked.is_accepted(), "{:?}", checked.errors);
+    assert!(checked.order.is_empty());
+    assert_eq!(
+        checked.warnings,
+        [CheckWarning::DownDeletesRows {
+            file: down(V2, "mood"),
+            line: 1,
+            statement: "DELETE FROM t1".to_owned()
+        }]
+    );
+    let shipped = check(&branch, &branch);
+    assert!(shipped.warnings.is_empty(), "{:?}", shipped.warnings);
 }
 
 // The order.

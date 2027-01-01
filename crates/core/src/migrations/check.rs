@@ -297,7 +297,13 @@ pub fn check_against_base(
                 for migration in &pending {
                     enum_rules(migration, &statements, &mut check);
                 }
-                warnings(&pending, &base_files, &statements, &mut check);
+                warnings(
+                    &pending,
+                    &report.migrations,
+                    &base_files,
+                    &statements,
+                    &mut check,
+                );
                 return Ok(check);
             }
         }
@@ -387,24 +393,32 @@ fn enum_rules(
     }
 }
 
-/// The warnings on the pending migrations: each without a down, and each statement of a new
-/// down of a header's up file that deletes or truncates rows.
+/// The warnings: each pending migration without a down, and each statement that deletes or
+/// truncates rows in a down new on the branch whose up has the irreversible-enum header, the
+/// down of a base migration included.
 fn warnings(
     pending: &[&Migration],
+    migrations: &[Migration],
     base_files: &BTreeSet<&str>,
     statements: &BTreeMap<&str, Vec<Statement>>,
     check: &mut BranchCheck,
 ) {
-    for migration in pending {
-        let Some(down) = &migration.down else {
-            check.warnings.push(CheckWarning::MissingDown {
-                file: migration.up.clone(),
-            });
+    for migration in pending.iter().filter(|migration| migration.down.is_none()) {
+        check.warnings.push(CheckWarning::MissingDown {
+            file: migration.up.clone(),
+        });
+    }
+    for migration in migrations
+        .iter()
+        .filter(|migration| migration.irreversible_enum.is_some())
+    {
+        let Some(down) = migration
+            .down
+            .as_ref()
+            .filter(|down| !base_files.contains(down.file.as_str()))
+        else {
             continue;
         };
-        if migration.irreversible_enum.is_none() || base_files.contains(down.file.as_str()) {
-            continue;
-        }
         let Some(statements) = statements.get(down.file.as_str()) else {
             continue;
         };
@@ -422,12 +436,12 @@ fn warnings(
 }
 
 /// Whether a statement deletes or truncates rows: it starts with `delete` or `truncate`, or is a
-/// `with` holding a `delete` word.
+/// `with` or a `merge` holding a `delete` word, such as `MERGE … WHEN MATCHED THEN DELETE`.
 fn deletes_rows(statement: &Statement) -> bool {
     let tokens = &statement.tokens;
     match word_at(tokens, 0) {
         Some("delete" | "truncate") => true,
-        Some("with") => tokens
+        Some("with" | "merge") => tokens
             .iter()
             .any(|token| matches!(token, Token::Word(word) if word == "delete")),
         _ => false,
