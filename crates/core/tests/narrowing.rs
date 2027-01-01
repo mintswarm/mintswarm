@@ -257,6 +257,7 @@ fn each_narrowing_form_is_reported_with_its_object() {
             vec![
                 (Drop, relation("a")),
                 (Drop, Object::Relation(Name::new("other", "b"))),
+                (Drop, Object::Dependants("DROP TABLE CASCADE".to_owned())),
             ],
         ),
         ("DROP VIEW v", vec![(Drop, relation("v"))]),
@@ -984,7 +985,11 @@ fn drops_that_reach_unnamed_objects_are_narrowings() {
         ),
         (
             "DROP EXTENSION IF EXISTS a, b CASCADE",
-            vec![(Drop, extension("a")), (Drop, extension("b"))],
+            vec![
+                (Drop, extension("a")),
+                (Drop, extension("b")),
+                (Drop, dependants("DROP EXTENSION CASCADE")),
+            ],
         ),
         (
             "ALTER EXTENSION pgcrypto SET SCHEMA other",
@@ -1653,4 +1658,45 @@ fn covers_follows_the_holder_rule() {
     assert!(!covers(&set, &relation("u")));
     assert!(!covers(&set, &column("u", "c")));
     assert!(!covers(&set, &Object::Type(name("t"))));
+}
+
+#[test]
+fn a_classed_cascade_drop_narrows_what_it_reaches() {
+    use Narrowing::*;
+    let dependants = |drop: &str| Object::Dependants(drop.to_owned());
+    assert_eq!(
+        narrowings("DROP SCHEMA s CASCADE"),
+        [
+            (Drop, Object::Schema("s".to_owned())),
+            (Drop, dependants("DROP SCHEMA CASCADE")),
+        ]
+    );
+    assert_eq!(
+        narrowings("DROP TYPE d CASCADE"),
+        [
+            (Drop, Object::Type(name("d"))),
+            (Drop, dependants("DROP TYPE CASCADE")),
+        ]
+    );
+    assert_eq!(
+        narrowings("DROP SCHEMA s"),
+        [(Drop, Object::Schema("s".to_owned()))]
+    );
+    // A schema the change creates and drops with CASCADE is still a code floor narrowing: the
+    // cascade may reach a base table the change moved into it.
+    let found = floor_objects(
+        "CREATE TABLE t (id int);",
+        &[(
+            SECOND,
+            "CREATE SCHEMA s; ALTER TABLE t SET SCHEMA s; DROP SCHEMA s CASCADE;",
+        )],
+    );
+    assert!(
+        found.contains(&(Drop, dependants("DROP SCHEMA CASCADE"))),
+        "{found:?}"
+    );
+    assert!(
+        !found.contains(&(Drop, Object::Schema("s".to_owned()))),
+        "{found:?}"
+    );
 }

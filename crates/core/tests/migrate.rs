@@ -583,6 +583,36 @@ async fn a_headerless_drop_above_the_cut_over_of_a_long_rename_target_is_refused
 }
 
 #[tokio::test]
+async fn a_headerless_cascade_drop_above_the_cut_over_of_a_schema_a_pending_file_moved_a_table_into_is_refused()
+ {
+    let db = pg::database().await.unwrap();
+    let a = (up(V1, "create_t"), "CREATE TABLE t (id int);");
+    apply(db.config(), &tree(std::slice::from_ref(&a)))
+        .await
+        .unwrap();
+    let client = connect(db.config()).await;
+    let before = ledger(&client).await;
+
+    let moved = format!("{FLOOR_7}CREATE SCHEMA s; ALTER TABLE t SET SCHEMA s;\n");
+    let drop = up(ABOVE_2, "drop_s");
+    let files = [
+        a,
+        (up(ABOVE_1, "move_t"), moved.as_str()),
+        (drop.clone(), "DROP SCHEMA s CASCADE;"),
+    ];
+    let error = apply_with(db.config(), &tree(&files), &floors_7())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        headerless(error),
+        [(drop, "the objects DROP SCHEMA CASCADE reaches".to_owned())]
+    );
+    assert_eq!(ledger(&client).await, before);
+    assert!(exists(&client, "mintswarm.t").await);
+    assert!(!schema_exists(&client, "s").await);
+}
+
+#[tokio::test]
 async fn a_headerless_narrowing_of_an_applied_table_at_the_cut_over_is_applied() {
     let db = pg::database().await.unwrap();
     let a = (up(V1, "create_t"), "CREATE TABLE t (id int);");

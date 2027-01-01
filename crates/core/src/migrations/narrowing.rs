@@ -78,9 +78,9 @@ pub enum Object {
     Schema(String),
     /// An extension, whose drop or move reaches its functions and types.
     Extension(String),
-    /// The objects a `DROP OWNED`, a `CASCADE` drop of a class not read here, or a write to a
-    /// system catalog reaches without naming them, by the statement's leading words. Nothing
-    /// creates it, so its narrowing is always refused.
+    /// The objects a `DROP OWNED`, a `CASCADE` drop, or a write to a system catalog reaches
+    /// without naming them, by the statement's leading words. Nothing creates it, so its
+    /// narrowing is always refused.
     Dependants(String),
 }
 
@@ -315,11 +315,13 @@ fn target(cursor: &mut Cursor<'_>, class: Class) -> Option<Object> {
     }
 }
 
-/// `DROP <class> [IF EXISTS] a, b …`. `DROP OWNED`, and a drop of another class with `CASCADE`,
-/// narrow their [`Object::Dependants`]; other drops give nothing.
+/// `DROP <class> [IF EXISTS] a, b …`. `DROP OWNED`, and any drop with `CASCADE`, narrow their
+/// [`Object::Dependants`] too, since a cascade reaches objects it does not name, such as a table
+/// moved into a dropped schema; other drops of another class give nothing.
 fn read_drop(cursor: &mut Cursor<'_>, reading: &mut Reading) {
+    let cascade = cursor.rest().contains(&Token::Word("cascade".to_owned()));
+    let first = word_at(cursor.rest(), 0).map(str::to_uppercase);
     let Some(class) = class(cursor) else {
-        let cascade = cursor.rest().contains(&Token::Word("cascade".to_owned()));
         if let Some(first) = cursor.ident().filter(|first| first == "owned" || cascade) {
             let dependants = Object::Dependants(format!("DROP {}", first.to_uppercase()));
             reading.narrows(Narrowing::Drop, dependants);
@@ -332,6 +334,11 @@ fn read_drop(cursor: &mut Cursor<'_>, reading: &mut Reading) {
         if !cursor.eat_symbol(',') {
             break;
         }
+    }
+    if cascade {
+        let first = first.unwrap_or_default();
+        let dependants = Object::Dependants(format!("DROP {first} CASCADE"));
+        reading.narrows(Narrowing::Drop, dependants);
     }
 }
 
