@@ -12,8 +12,10 @@
 #   binding list of the decomposition's and the analysis's binding lines, the keeper's
 #   `decomposition approved` record, the release, the children and `implementing` (Session
 #   procedure, step 11). The children are filed by `mintswarm-server tool file-tickets`, the plane's
-#   file_tickets built-in, as the keeper; each `fact` line it prints is recorded with `tool fact
-#   append`, whatever its exit. Its exit 3 (partial) runs it again, three rounds in all; any other
+#   file_tickets built-in, as the keeper, with --config the plane settings (msw_plane_settings),
+#   whose database stores the link_changed fact of each link it adds; nothing here records them.
+#   Its exit 3 (partial) runs it again, three rounds in all. Its exit 4 (a fact not recorded) counts
+#   as filed: implementing and the facts below follow, and the run ends fact-not-recorded. Any other
 #   non-zero exit, or a third partial, leaves the issue escalated. Last, the package's
 #   decision_requested, the record's decision_taken by a delegated actor and the root of the
 #   decomposed issue, ending at the record's created_at.
@@ -28,6 +30,7 @@
 # Before the floor, msw_decomposition_verdicts returns an unsafe decomposition to the decompose stage
 #   (unsafe-verdict), at most three times, and asks for one rerun of assess-decomposition for a missing
 #   verdict (missing-verdict); past either limit the check below refuses and it goes to a person.
+# A plane settings file that does not exist exits 2 naming its path, before anything is published.
 # Refuses factory-branch first; no-job-dir; unsafe-verdict while a return of the decomposition is open;
 #   document-invalid; digest-mismatch for the assessment of another decomposition; on a failed check
 #   passes its refusal code through, having published nothing; fact-not-recorded at the end when a
@@ -47,6 +50,9 @@ base="$(msw_job_base "$job")"
 decomposition="$job/inputs/artefacts/decomposition.md"
 [ -f "$decomposition" ] || msw_fail "no inputs/artefacts/decomposition.md in the job"
 [ -f "$job/inputs/artefacts/analysis.result.json" ] || msw_fail "no inputs/artefacts/analysis.result.json in the job"
+settings="$(msw_plane_settings)"
+[ -f "$settings" ] ||
+    msw_fail "no plane settings at $settings, whose database stores the filing's link facts: provide them (MSW_PLANE_SETTINGS, else ~/.config/mintswarm/mintswarm.yaml) and run it again"
 msw_refuse_open_return "$issue" "$slug" decomposition
 bound="$job/outputs/assessment.decomposition.sha256"
 tmp="$(mktemp -d)"
@@ -104,18 +110,16 @@ artefact="$(msw_binding_number "$DECOMPOSITION_BINDING")" || msw_fail "the publi
 round=1
 while :; do
     filed=0
-    output="$(msw_tool --server --head "origin/$MSW_WORK_BRANCH" tool file-tickets "$issue" --repo "$MSW_REPO" \
-        --setup "$MSW_DOGFOOD/project-setup.yaml" --project-setup "$MSW_DOGFOOD/project-setup.yaml" --base "$work" --record-url "$record" --artefact "$artefact")" ||
+    msw_tool --server --head "origin/$MSW_WORK_BRANCH" tool file-tickets "$issue" --repo "$MSW_REPO" \
+        --setup "$MSW_DOGFOOD/project-setup.yaml" --config "$settings" --base "$work" --record-url "$record" --artefact "$artefact" ||
         filed=$?
-    printf '%s\n' "$output"
-    while read -r kind target fact; do
-        [ "$kind" = fact ] || continue
-        msw_fact append --issue "$target" --json "$fact"
-    done <<<"$output"
     if [ "$filed" != 3 ] || [ "$round" -ge 3 ]; then break; fi
     round=$((round + 1))
 done
-if [ "$filed" != 0 ]; then
+if [ "$filed" = 4 ]; then
+    printf 'fact not recorded: tool file-tickets stored not every link_changed fact (exit 4); the filing stands\n' >&2
+    MSW_FACT_FAILED=1
+elif [ "$filed" != 0 ]; then
     msw_state "$issue" escalated
     msw_fail "filing stopped with exit $filed after $round round(s); #$issue is escalated until a person looks (step 11, item 6)"
 fi

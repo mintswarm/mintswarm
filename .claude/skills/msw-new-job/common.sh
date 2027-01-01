@@ -594,16 +594,23 @@ msw_facts_done() {
         msw_refuse fact-not-recorded "the tracker writes are done, but a fact was not recorded; see the lines above"
 }
 
+# msw_plane_settings: prints the path of the plane's settings file the session reads,
+# MSW_PLANE_SETTINGS, else $HOME/.config/mintswarm/mintswarm.yaml, whether it exists or not.
+msw_plane_settings() {
+    printf '%s\n' "${MSW_PLANE_SETTINGS:-$HOME/.config/mintswarm/mintswarm.yaml}"
+}
+
 # msw_facts_import: loads the fact journal into the plane's facts table with `mintswarm-server facts
 # import --config <settings>`, through msw_server, so the plane's keeper merge finds the landing's
 # request, its run and the landing judge's confidence_scored there. The settings are
-# MSW_PLANE_SETTINGS, else $HOME/.config/mintswarm/mintswarm.yaml; no --journal is passed, so the
+# msw_plane_settings's; no --journal is passed, so the
 # import resolves the journal as the runner does. A settings file that does not exist prints
 # `fact not recorded: facts import: no plane settings at <path>` and sets MSW_FACT_FAILED=1 without
 # calling the import; an import that exits non-zero prints `fact not recorded: facts import ...
 # (exit N)` and sets it too. Returns 0, as msw_fact does; msw_facts_done ends the script.
 msw_facts_import() {
-    local settings="${MSW_PLANE_SETTINGS:-$HOME/.config/mintswarm/mintswarm.yaml}" status=0
+    local settings status=0
+    settings="$(msw_plane_settings)"
     if [ ! -f "$settings" ]; then
         printf 'fact not recorded: facts import: no plane settings at %s\n' "$settings" >&2
         MSW_FACT_FAILED=1
