@@ -94,4 +94,4 @@ The `sync-check` gate also expects one `data fence <path> <info string>` line fo
 
 Repositories need no harness files. The runner's harness adapter builds each session from the stage template: the appended system prompt for Claude, the opening section of the prompt for Codex. `.claude/agents/` exists only while Claude Code is our runner.
 
-Stages return their documents as text in the final reply. While dogfooding, `.mintswarm/dogfood/save-output.py` saves them; in the target system the harness adapter hands them to the job (`put_artefact`).
+Stages return their documents as text in the final reply. While dogfooding, `mintswarm-runner tool save-output` saves them; in the target system the harness adapter hands them to the job (`put_artefact`).

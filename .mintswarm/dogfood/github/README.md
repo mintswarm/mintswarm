@@ -64,7 +64,7 @@ From those, `common.sh` derives the bot login, `<slug>[bot]` (`msw_bot_login [CO
 | `selftest.sh` | Offline test of all of the above against stubs of `security`, `secret-tool`, `pass`, `systemd-creds`, `uname`, `curl` and `gh` in a temporary sandbox; the file backend is tested for real inside the sandbox. Reaches no real key store and not GitHub. | throwaway keys and dummy tokens only |
 | `linux-check.sh` | Runs `selftest.sh` and the real Linux backends in a throwaway Debian container (see [Linux check](#linux-check)). `linux/` holds its image and in-container script. | throwaway keys generated in the container only |
 
-The scripts need bash (3.2 is enough), `jq`, `openssl`, `curl`, `git`, `gh` and, for `request-review.py`, `assign-approvers.py`, `msw-state.py` and the re-classification stand-in it loads and `ancestor-decisions.py`, `python3` (with `gh-errors.py` beside `assign-approvers.py` and `msw-state.py`, and `../errors.py` beside the directory for it and for `manifest-listener.py`), with `yq` for `msw-state.py`, its re-classification stand-in and `ancestor-decisions.py`. `selftest.sh` also needs `shellcheck`, which it runs at severity `warning`: info and style notes differ between shellcheck versions (0.10 on Debian, 0.11 on Homebrew), so they do not fail it. Each key store needs its own tool:
+The scripts need bash (3.2 is enough), `jq`, `openssl`, `curl`, `git`, `gh` and, for `request-review.py`, `assign-approvers.py`, `msw-state.py` and the re-classification stand-in it loads, `python3` (with `gh-errors.py` beside `assign-approvers.py` and `msw-state.py`, and `../errors.py` beside the directory for it and for `manifest-listener.py`), with `yq` for `msw-state.py` and its re-classification stand-in. `ancestor-decisions.py`, which the session no longer runs (`tool ancestor-decisions`, step 17), needs `python3` and `yq` only for its self-test. `selftest.sh` also needs `shellcheck`, which it runs at severity `warning`: info and style notes differ between shellcheck versions (0.10 on Debian, 0.11 on Homebrew), so they do not fail it. Each key store needs its own tool:
 
 | Key store | Needs |
 | --- | --- |
@@ -619,10 +619,10 @@ For each record it copies the one document the record lists, checked against the
     ```
 
     A non-zero exit of either stops the dispatch until the cause is fixed.
-    - **Dispatch:** each dispatch names the stage's tracker command as a prefix to put `search` or `view` after, the binary the seed ran, built at `origin/<work branch>`, with the corpus as its work directory and the job's worktree as its `--worktree`:
+    - **Dispatch:** each dispatch names the stage's tracker command as a prefix to put `search` or `view` after, the binary step 24 resolves, the one the seed ran, built at `origin/<work branch>`, with the corpus as its work directory and the job's worktree as its `--worktree`; the same dispatch names that binary's `msw-vcs` prefix, as step 24 says:
 
     ```
-    <job worktree>/build/runner-at-base/<origin/work branch sha>/mintswarm-runner --work-dir <main checkout>/build/corpus tool tracker --worktree <job worktree>
+    <main checkout>/build/runner-at-base/<origin/work branch sha>/mintswarm-runner --work-dir <main checkout>/build/corpus tool tracker --worktree <job worktree>
     ```
 
     Each call it serves is logged under that worktree's `.mintswarm/job/records/`, for the stage and round `attempt.json` names.
@@ -711,6 +711,22 @@ For each record it copies the one document the record lists, checked against the
       6. Remove `inputs/review-route.md` once the stage's result is saved.
     - **The count:** the next round's number is the `Round:` of the review job's `inputs/review-round.md` plus one, or 1 when the file is absent. A maintainer decision deletes that file, so the next revision is reviewed from round 1: an `approve` of the artefact (step 14, and design approval step 5), so that a design routed back after its approval starts its rounds afresh, a `changes` (step 11, item 5, and design approval step 5), an answer recorded in a Q&A record (step 7), of the cap's answers only a `steer` (a `continue` or an `accept` keeps the count), and a steer ("Decisions while a job is in flight" in `.mintswarm/dogfood/plan-approval/README.md`). The one other event that deletes it is a plan or a decomposition returned for an unsafe verdict, where the script that keeps the return does so. Route backs, floor hits and related-check hits do not reset the count.
     - **The end:** `finish.sh` archives the review jobs of a merged job to `build/job-archive/<issue>/<kind>-review/` and removes their worktrees and branches (`msw-land`). For a job that ends without a PR, step 20's **Archive** does the same.
+
+24. **History reads:** right before it dispatches any stage under `.mintswarm/pipelines/agents/`, each of `analyse`, `assess`, `assess-decomposition`, `decompose`, `decomposition-review`, `design`, `design-review`, `gate-summary`, `gates`, `implement`, `landing`, `merge-triage`, `plan`, `plan-review`, `review` and `triage`, the code stages among them, the session resolves the work-branch runner the stage reads history through, and the dispatch names it as the stage's `msw-vcs` (`.mintswarm/stages.md`, "Boundaries"; `.mintswarm/dogfood/msw-vcs.md`).
+    - **Resolve:** after `git fetch origin <work branch>`, with the job's worktree as the working directory, run `msw-vcs` through the work-branch checkout's runner-at-base.sh with `--head origin/<work branch>`. It builds the binary, or reuses it, at `build/runner-at-base/<origin/work branch sha>/mintswarm-runner` of the main checkout, the one step 20 and the skills share, and checks that it reads the job's `.mintswarm/job/inputs/vcs.json`. A non-zero exit stops the dispatch until the cause is fixed.
+
+    ```
+    cd <job worktree> && \
+      bash <main checkout>/.mintswarm/dogfood/runner-at-base.sh --head origin/<work branch> msw-vcs --worktree <job worktree> log base
+    ```
+
+    - **Dispatch:** the dispatch names the stage's `msw-vcs` command prefix, to put `log`, `diff` or `show` after: that binary's `tool msw-vcs` with the job's worktree as its `--worktree`. The Python shim `.mintswarm/dogfood/msw-vcs` is not named, and stays uncalled until #1150 deletes it.
+
+    ```
+    <main checkout>/build/runner-at-base/<origin/work branch sha>/mintswarm-runner tool msw-vcs --worktree <job worktree>
+    ```
+
+    - **Sandbox:** a stage whose sandbox refuses to run that binary is reported, as step 20's sandbox fallback says, rather than dispatched with the shim.
 
 A full URL is the `https://github.com/…` URL GitHub returned for the artifact or comment (its `html_url`), never `#N` or a relative link. `<base commit>` is the job's base commit, the one plan approval reads the config at; without `--base`, `assign-approvers.py assign` reads the local `origin/<work branch>`, which the session does not fetch. `mintswarm-server release` removes every assignment the keeper's or a bee's bot made on the item, whatever its reason, and leaves those a person made.
 

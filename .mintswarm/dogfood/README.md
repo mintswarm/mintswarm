@@ -21,54 +21,58 @@ The scripts here run mintswarm's pipeline by hand while the Rust runner is being
 
 ## Lockstep with Rust
 
-While a tool exists both as a Python script here and as a Rust command, the two change together:
+Every ported tool is switched: the session and the skills call its Rust command, never its Python script, and no tool is switched back. The Switched column of the table below records it, one row per tool.
 
-- A change to the tool's behaviour or wording changes the Python script and the Rust command in the same PR.
-- Rust's wording is the reference. Where the two differ, the Python script takes the Rust text.
-- Once the tool's gate lands, its self-test runs against either implementation. Unset, it runs the Python script; with `MSW_IMPL=rust` and `MSW_RUST_BIN=<path of mintswarm-runner>`, it runs `<path> tool <name>`. Any other `MSW_IMPL`, or a `MSW_RUST_BIN` that is not an executable file, exits 2.
+- A tool is switched once its gate passes: its self-test's `-rust` gate, or `rust-test` for a tool that has none. The skills switch in the same PR that adds the tests of the Rust commands they call, so no skill calls a command whose gate has not passed.
+- The Python scripts of switched tools are uncalled and no longer change with Rust: Rust's behaviour and wording are the reference. They stay only until #1150 deletes them, with the Python-only self-tests that still test them.
+- The self-test switch and the `-rust` gates stay as tests of the Rust commands.
+- A tool's self-test runs against either implementation. Unset, it runs the Python script; with `MSW_IMPL=rust` and `MSW_RUST_BIN=<path of mintswarm-runner>`, it runs `<path> tool <name>`. Any other `MSW_IMPL`, or a `MSW_RUST_BIN` that is not an executable file, exits 2.
 - The gate is the self-test's gate name followed by `-rust` in `pipeline.gates.run`, so one gate can serve two tools. It builds `mintswarm-runner` into `build/target` and runs the self-test with the switch on. Only tools whose gate is named in the table below have one.
 - Under the switch, a case or wording that only the Python has is skipped, and the self-test prints the Rust test that mirrors it: `skip <check>: under Rust, <test> in <path> covers it`, or `skip <check>: under Rust, <test> and <test> in <path> cover it` when two tests in one file mirror it. The self-test fails unless each named `#[test]` fn exists in that file.
-- Once that gate passes, the session moves from the Python script to `mintswarm-runner tool <name>` (#410).
-- A tool whose gate is `rust-test` has no Python lockstep: its own Rust tests are the reference, and its Python script, while it is kept, no longer changes with it.
+- A tool whose gate is `rust-test` is tested by its own Rust tests alone.
 
 Ported tools:
 
-| Tool | Python | Rust | Gate |
-| --- | --- | --- | --- |
-| `save-output` | `save-output.py` | `mintswarm-runner tool save-output` | `save-output-selftest-rust` |
-| `msw-vcs` | `msw-vcs` | `mintswarm-runner tool msw-vcs` | `msw-vcs-selftest-rust` |
-| `plan-floor` | `plan-approval/floor.py` | `mintswarm-runner tool plan-floor` | `plan-approval-selftest-rust` |
-| `plan-decision` | `plan-approval/decision.py` | `mintswarm-runner tool plan-decision` | `plan-approval-selftest-rust` |
-| `decomposition-floor` | `decomposition-approval/floor.py` | `mintswarm-runner tool decomposition-floor` | `rust-test` |
-| `run-gates` | `run-gates.py` | `mintswarm-runner tool run-gates` | `rust-test` |
-| `commit` | `commit.py` | `mintswarm-runner tool commit` | `rust-test` |
-| `report-gates` | `report-gates.py` | `mintswarm-runner tool report-gates` | `rust-test` |
-| `ctrf-to-junit` | `reporters/ctrf-to-junit.py` | `mintswarm-runner tool report-gates` (the built-in `junit`) | `rust-test` |
-| `keep-round` | `landing/keep-round.py` | `mintswarm-runner tool keep-round` | `rust-test` |
-| `landing-facts` | `landing/collect-facts.py fetch`, `assemble` | `mintswarm-runner tool landing-facts fetch`, `mintswarm-runner tool landing-facts assemble` | `rust-test` |
-| `landing-floor` | `landing/floor.py` | `mintswarm-runner tool landing-floor` | `rust-test` |
-| `landing-decision` | `landing/decision.py` | `mintswarm-runner tool landing-decision` | `rust-test` |
-| `landing-judgement` | `landing/judgement.py` | the judgement layer of `mintswarm-runner tool landing-decision` | `rust-test` |
-| `artefact`, `pr` | `bot-gh.sh api` (artefacts and PRs) | `mintswarm-runner tool artefact publish` and `state`, `mintswarm-runner tool artefact-name`, `mintswarm-runner tool pr open` | `rust-test` |
-| `approval-record` | the approval record's hand-written layout, now the plane's record (`docs/architecture/approvals.md`) | `mintswarm-runner tool approval-record` | `rust-test` |
-| `push` | `github/push.sh` | `mintswarm-runner tool push` | `rust-test` |
-| `field` | `github/msw-state.py set`, `github/msw-state.py short-title set` | `mintswarm-runner tool field` | `rust-test` |
-| `issue file` | `bot-gh.sh api` (issue filing) | `mintswarm-runner tool issue file` | `rust-test` |
-| `decision` | none (no script) | `mintswarm-runner tool decision` | `rust-test` |
-| `ship` | the session's ship wrapper | `mintswarm-runner tool ship` | `rust-test` |
-| `ancestor-decisions` | `github/ancestor-decisions.py fetch`, `github/ancestor-decisions.py assemble` | `mintswarm-runner tool ancestor-decisions fetch`, `mintswarm-runner tool ancestor-decisions assemble` | `rust-test` |
-| `render-agents` | `render-agents.py` | `mintswarm-runner tool render-agents` | `rust-test` |
-| `size` | `plan-approval/size.py` | `mintswarm-runner tool size` | `rust-test` |
-| `new-packages` | `dependencies/new-packages.py` | `mintswarm-runner tool new-packages` | `dependencies-selftest-rust` |
-| `prefetch` | `dependencies/prefetch.py` | `mintswarm-runner tool prefetch` | `rust-test` |
-| `screen` | `dependencies/screen.py plan`, `dependencies/screen.py review` | `mintswarm-runner tool screen plan`, `mintswarm-runner tool screen review` | `rust-test` |
-| `advisories` | `dependencies/advisories.py` | `mintswarm-runner tool screen` (the built-in OSV source) | `rust-test` |
-| `address` | the session's address wrapper | `mintswarm-runner tool address` | `rust-test` |
-| `readiness` | `readiness/check.py` | `mintswarm-runner tool readiness` | `rust-test` |
-| `guideline-pack` | `packs/pack.py check`, `packs/pack.py render` | `mintswarm-runner tool guideline-pack check`, `mintswarm-runner tool guideline-pack render` | `rust-test` |
-| `fact` | none | `mintswarm-runner tool fact append`, `mintswarm-runner tool fact end`, `mintswarm-runner tool fact sweep`, `mintswarm-runner tool fact request`, `mintswarm-runner tool fact decision`, `mintswarm-runner tool fact root` | `rust-test` |
-| `metrics` | none | `mintswarm-runner tool metrics report` | `rust-test` |
-| `job-inputs` | none | `mintswarm-runner tool job-inputs` | `rust-test` |
+| Tool | Python | Rust | Gate | Switched |
+| --- | --- | --- | --- | --- |
+| `save-output` | `save-output.py` | `mintswarm-runner tool save-output` | `save-output-selftest-rust` | yes |
+| `msw-vcs` | `msw-vcs` | `mintswarm-runner tool msw-vcs` | `msw-vcs-selftest-rust` | yes |
+| `plan-floor` | `plan-approval/floor.py` | `mintswarm-runner tool plan-floor` | `plan-approval-selftest-rust` | yes |
+| `plan-decision` | `plan-approval/decision.py` | `mintswarm-runner tool plan-decision` | `plan-approval-selftest-rust` | yes |
+| `decomposition-floor` | `decomposition-approval/floor.py` | `mintswarm-runner tool decomposition-floor` | `rust-test` | yes |
+| `run-gates` | `run-gates.py` | `mintswarm-runner tool run-gates` | `rust-test` | yes |
+| `commit` | `commit.py` | `mintswarm-runner tool commit` | `rust-test` | yes |
+| `report-gates` | `report-gates.py` | `mintswarm-runner tool report-gates` | `rust-test` | yes |
+| `ctrf-to-junit` | `reporters/ctrf-to-junit.py` | `mintswarm-runner tool report-gates` (the built-in `junit`) | `rust-test` | yes |
+| `keep-round` | `landing/keep-round.py` | `mintswarm-runner tool keep-round` | `rust-test` | yes |
+| `landing-facts` | `landing/collect-facts.py fetch`, `assemble` | `mintswarm-runner tool landing-facts fetch`, `mintswarm-runner tool landing-facts assemble` | `rust-test` | yes |
+| `landing-floor` | `landing/floor.py` | `mintswarm-runner tool landing-floor` | `rust-test` | yes |
+| `landing-decision` | `landing/decision.py` | `mintswarm-runner tool landing-decision` | `rust-test` | yes |
+| `landing-judgement` | `landing/judgement.py` | the judgement layer of `mintswarm-runner tool landing-decision` | `rust-test` | yes |
+| `artefact`, `pr` | `bot-gh.sh api` (artefacts and PRs) | `mintswarm-runner tool artefact publish` and `state`, `mintswarm-runner tool artefact-name`, `mintswarm-runner tool pr open` | `rust-test` | yes |
+| `approval-record` | the approval record's hand-written layout, now the plane's record (`docs/architecture/approvals.md`) | `mintswarm-runner tool approval-record` | `rust-test` | yes |
+| `push` | `github/push.sh` | `mintswarm-runner tool push` | `rust-test` | yes |
+| `field` | `github/msw-state.py set`, `github/msw-state.py short-title set` | `mintswarm-runner tool field` | `rust-test` | yes |
+| `issue file` | `bot-gh.sh api` (issue filing) | `mintswarm-runner tool issue file` | `rust-test` | yes |
+| `decision` | none (no script) | `mintswarm-runner tool decision` | `rust-test` | yes |
+| `ship` | the session's ship wrapper | `mintswarm-runner tool ship` | `rust-test` | yes |
+| `ancestor-decisions` | `github/ancestor-decisions.py fetch`, `github/ancestor-decisions.py assemble` | `mintswarm-runner tool ancestor-decisions fetch`, `mintswarm-runner tool ancestor-decisions assemble` | `rust-test` | yes |
+| `render-agents` | `render-agents.py` | `mintswarm-runner tool render-agents` | `rust-test` | yes |
+| `size` | `plan-approval/size.py` | `mintswarm-runner tool size` | `rust-test` | yes |
+| `new-packages` | `dependencies/new-packages.py` | `mintswarm-runner tool new-packages` | `dependencies-selftest-rust` | yes |
+| `prefetch` | `dependencies/prefetch.py` | `mintswarm-runner tool prefetch` | `rust-test` | yes |
+| `screen` | `dependencies/screen.py plan`, `dependencies/screen.py review` | `mintswarm-runner tool screen plan`, `mintswarm-runner tool screen review` | `rust-test` | yes |
+| `advisories` | `dependencies/advisories.py` | `mintswarm-runner tool screen` (the built-in OSV source) | `rust-test` | yes |
+| `address` | the session's address wrapper | `mintswarm-runner tool address` | `rust-test` | yes |
+| `readiness` | `readiness/check.py` | `mintswarm-runner tool readiness` | `rust-test` | yes |
+| `guideline-pack` | `packs/pack.py check`, `packs/pack.py render` | `mintswarm-runner tool guideline-pack check`, `mintswarm-runner tool guideline-pack render` | `rust-test` | yes |
+| `fact` | none | `mintswarm-runner tool fact append`, `mintswarm-runner tool fact end`, `mintswarm-runner tool fact sweep`, `mintswarm-runner tool fact request`, `mintswarm-runner tool fact decision`, `mintswarm-runner tool fact root` | `rust-test` | yes |
+| `metrics` | none | `mintswarm-runner tool metrics report` | `rust-test` | yes |
+| `job-inputs` | none | `mintswarm-runner tool job-inputs` | `rust-test` | yes |
+| `identities` | `preconditions.py identities`, loading `bee_login` of `github/assign-approvers.py` and `keeper_login` and `BEE_CUTOVER` of `github/ancestor-decisions.py` | `mintswarm-runner tool identities` | `rust-test` | yes |
+| `verdict-subjects` | `preconditions.py`, loading `matching` and `gate_words` of `plan-approval/floor.py` | `mintswarm-runner tool verdict-subjects protected`, `mintswarm-runner tool verdict-subjects gate-words` | `rust-test` | yes |
+| `glossary changes` | `package.py`, loading the glossary readers of `plan-approval/decision.py` (`glossary_data`) | `mintswarm-runner tool glossary changes` | `rust-test` | yes |
+| `screen packages` | `package.py`, loading `parse_screen` of `plan-approval/floor.py` (`screen_data`) | `mintswarm-runner tool screen packages` | `rust-test` | yes |
 
 `tool metrics report` reads only the journal. The session's metrics reports go through `mintswarm-server facts import` and then `mintswarm facts report`, the plane's report over the facts table (`github/README.md`, "Session procedure", step 19).
 
@@ -80,9 +84,9 @@ The table maps every entry under `github/` to the subcommand that replaces it, w
 
 | Script | Replacement | Switched |
 | --- | --- | --- |
-| `ancestor-decisions.py assemble` | `mintswarm-runner tool ancestor-decisions assemble` (#948, landed in #1082) | no |
-| `ancestor-decisions.py fetch` | a runner tool by #949, under #839 | no |
-| `ancestor-decisions-selftest.py` | retires with `ancestor-decisions.py`, once #949 lands and the session has switched both modes | no |
+| `ancestor-decisions.py assemble` | `mintswarm-runner tool ancestor-decisions assemble` (#948, landed in #1082) | yes |
+| `ancestor-decisions.py fetch` | `mintswarm-runner tool ancestor-decisions fetch` (#949) | yes |
+| `ancestor-decisions-selftest.py` | retires with `ancestor-decisions.py` under #1150 | no |
 | `artefact-lookups.py` | not a plane stand-in: a repository check that artefacts are located by number, run by `selftest.sh` (github-selftest) | — |
 | `assign-approvers.py assign … pr`, `owners` | #358, which also routes `mintswarm-server assign pr\|merge` through its choice; the review request's choice is `mintswarm-server request-review` (#1095) | no |
 | `assign-approvers.py release … pr` | `mintswarm-server release` (#1094) | yes |
@@ -231,7 +235,7 @@ bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh --server --head
 ```
 
 - Every `mintswarm-runner` command runs as `mintswarm-runner [--work-dir DIR] <subcommand>`. The work directory, the current directory unless `--work-dir` names another, is the runner directory: the runner reads its config and runner-wide data from there, `runner.yaml` and the tracker corpus among them. The helper passes its own `--work-dir DIR` before `tool`, and none without it. The session's work directory is `build/corpus` of the main checkout, which holds the tracker corpus (step 20 of the [GitHub README](github/README.md)).
-- A worker tool works on one job's checkout, which it is given as `--worktree DIR`, the first argument after the tool's name; it never takes the current directory as its checkout, and its relative paths resolve against DIR, as `git -C` does. Run from the job worktree, a call passes `--worktree .`. The worker tools are msw-vcs, plan-floor, decomposition-floor, plan-decision, pr-labels, cla, gate-select, gate-launch, glossary, gate-paths, run-gates, commit, report-gates, keep-round, job-inputs, new-packages, landing-facts, landing-floor, landing-decision, pr, push, field, issue, ship, address, ancestor-decisions, render-agents, job-agent, intake-trust, readiness and guideline-pack. The path-only tools, save-output, artefact, artefact-name, approval-record, size, frontmatter, check, prefetch, screen, metrics and wall-clock, refuse it. corpus seed, fact end, fact root, fact append with `--repo` and related write require it, and corpus sync, fact request, fact decision, plain fact append and related check refuse it. `tool tracker` takes it optionally, to log the call in that job's served-results log.
+- A worker tool works on one job's checkout, which it is given as `--worktree DIR`, the first argument after the tool's name; it never takes the current directory as its checkout, and its relative paths resolve against DIR, as `git -C` does. Run from the job worktree, a call passes `--worktree .`. The worker tools are msw-vcs, plan-floor, decomposition-floor, plan-decision, pr-labels, cla, gate-select, gate-launch, glossary, gate-paths, run-gates, commit, report-gates, keep-round, job-inputs, new-packages, landing-facts, landing-floor, landing-decision, pr, push, field, issue, ship, address, ancestor-decisions, render-agents, job-agent, intake-trust, readiness and guideline-pack. The path-only tools, save-output, artefact, artefact-name, approval-record, size, frontmatter, check, prefetch, screen, metrics, wall-clock, identities and verdict-subjects, refuse it. corpus seed, fact end, fact root, fact append with `--repo` and related write require it, and corpus sync, fact request, fact decision, plain fact append and related check refuse it. `tool tracker` takes it optionally, to log the call in that job's served-results log.
 - It runs from the job worktree as its working directory, using the work-branch checkout's copy of `runner-at-base.sh`, never the job worktree's own copy.
 - The session's skills (`.claude/skills/`, through `msw_tool` in `msw-new-job/common.sh`) pass `--head origin/<work branch>` on every call they make from a job worktree, so the merge base is the work branch's tip and the binary is built at the work branch, never at the job's own branch or its older fork point. The skills and the binary then always come from the same reviewed commit: a job cut before a tool or a flag landed, such as `--worktree`, still gets a binary that has it, without a rebase. The ancestor decisions (step 17 of the [GitHub README](github/README.md)) and landing steps 2, 3 and 5 run the work-branch checkout's copy that way too, and the gates stage runs the job worktree's own copy the same way, as does `hooks/pre-commit`. Without `--head`, a call builds at the job's merge base, as `gate-select.sh` does, pairing with that merge base's own scripts.
 - `--base` defaults to `origin/<work branch>`, read by `project-setup.py`, and `--head` to `HEAD`. The helper never fetches, so callers fetch `origin/<work branch>` first; a stale ref gives an older merge base, and a missing one a refusal, never a build from `HEAD`.
