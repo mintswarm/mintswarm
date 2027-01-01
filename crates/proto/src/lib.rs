@@ -176,11 +176,12 @@ mod mintswarm {
         /// `IntakeService`, with `TicketDraft`, `Ticket` and their requests
         /// and responses (`intake.proto`); and `AttentionService`, its
         /// `AttentionRow`, `AttentionEntry`, `AttentionRun`,
-        /// `WaitingForRunner` and the entry details, `AttentionView` and
-        /// `AttentionGroup`, and its writes' `Reply`, `RespondResponse`,
-        /// `RespondRefusalDetail`, `ItemDraft`, `ListDraftsResponse`,
-        /// `AnswerPermissionResponse`, `SetOutcome` and `AnswerSource`, with
-        /// their requests (`attention.proto`); each with the generated tonic
+        /// `WaitingForRunner`, the entry details and its `AttentionOutcome`,
+        /// `AttentionView` and `AttentionGroup`, and its writes' `Reply`,
+        /// `RespondResponse`, `RespondRefusalDetail`, `ItemDraft`,
+        /// `ListDraftsResponse`, `AnswerPermissionResponse`,
+        /// `AnswerResponse`, `AnswerHold`, `SetOutcome` and `AnswerSource`,
+        /// with their requests (`attention.proto`); each with the generated tonic
         /// client and server. Its titles, the text of a ticket draft and a
         /// review log's findings are `watch::v1::UntrustedText`, its job
         /// enums those of `job::v1`, a review log's verdicts, severities
