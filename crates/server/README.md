@@ -380,6 +380,20 @@ It applies the migrations built into the binary to the database of the settings,
 
 An up migration may carry the header `-- migrate: code-floor #N`, naming the merged change `N` that is its code floor; `N` is a positive number without leading zeros, and any other value is a tree error naming the file and line. Before any migration runs, each pending migration's header is resolved to the change's merge commit on the plane source repository, `source_repository.repo` read at `github.api`, once per change, and the migration ledger row records the change, the merge commit and the repository in `floor_change`, `floor_commit` and `floor_source`. A migration without the header leaves the three empty. When the change is not merged, is not found, or its read fails, the migration is still applied, its row records the change and the repository with an empty `floor_commit`, and a warning line names the file. With `--strict-code-floors`, the run instead refuses before any migration runs and the migration ledger gains no row; a GitHub outage or rate limit then stops an apply that has a headered migration pending. `serve` takes the same flag.
 
+### The code floor rule
+
+Under the migration lock, right after the plan and before the descent gate and any migration, the code floor rule judges the pending migrations. It refuses two cases, each on an error line naming the file, and then nothing runs:
+
+- a pending file the lexer cannot split;
+- in a file without a `code-floor` header whose version is above the code floor cut-over, the constant `CODE_FLOOR_CUT_OVER` in `crates/core/src/migrations/apply.rs`, a narrowing change of an object that existed before the pending migrations, naming the statement, the object, the cut-over and the header the file needs. An object existed before them in any of three ways:
+  - the database's catalog holds it;
+  - an earlier pending statement renamed, moved or otherwise brought it into place without creating it;
+  - a pending statement may bring objects it does not name, such as a schema rename, and no pending statement creates it.
+
+  In each, a column or constraint counts by its table or type, and names are compared as Postgres stores them, cut to 63 bytes.
+
+A narrowing in a file with the header, of an object the pending migrations create, or in a file at or below the cut-over, is applied. An added check or foreign key on a table that existed before the pending migrations is a warning line.
+
 ### The descent gate
 
 The descent gate refuses a binary whose build commit it cannot show descends, on the plane source repository, from the `floor_commit` of every code floor row of the migration ledger, the rows with `floor_change` set, so that an old standby or a rolled-back binary never serves or migrates a schema a later change narrowed. `migrate` and the store check of `setup apps` run it under the migration lock, over the ledger as they read it there and before any migration runs; `migrate` does not check again after applying. `serve` runs its first check when it starts, before anything of it reads or writes the database, runs it again under the migration lock before it applies as leader, and once more after applying, over every code floor row, the ones it has just applied included. `migrate down`, `migrate check` and `migrate new` do not run it.
@@ -412,15 +426,14 @@ It checks the migration tree on disk, under `--tree`, as the branch, against the
 
 - a file present at the merge base that is deleted, renamed or edited on the branch, up and down files alike; a new down for a base migration is allowed;
 - anything the tree validation refuses, such as a new file whose version is not a 14-digit timestamp;
-- a narrowing change, by the interim narrowing rule run over the new up files in the planner's order with the merge base's migrations applied, on an object no earlier new statement creates, saying narrowing waits for floors;
 - a `GRANT`, `REVOKE` or other grant statement in any up or down file, base files included, naming the file and the statement, and a file the lexer cannot split;
 - an `irreversible-enum` header whose schema, type and value match no `ALTER TYPE … ADD VALUE` of its file. The schema and type are compared as Postgres folds an unquoted name, so write them in lower case for an unquoted type, and the value must be a lone plain `'…'` literal;
 - a code floor narrowing, a narrowing in a new up file of an object that existed at the merge base, in a file without a `code-floor` header, naming the file, the object and the header the file needs, `-- migrate: code-floor #N` with N the merged change that stopped using the object;
 - a `code-floor` header on a new up file that holds no code floor narrowing.
 
-The check validates only the `code-floor` header's presence and form, and resolves nothing: it runs offline through git. The interim narrowing rule still refuses a code floor narrowing whose file has the header. An object existing at the merge base includes one the base's migration files created conditionally, renamed or moved into place, or got implicitly, such as a primary key index or an identity sequence; a narrowing of an object the branch's new up files create, in any order, is a code floor narrowing only when the base brings the object, or the table or type holding it, into being too.
+The check validates only the `code-floor` header's presence and form, and resolves nothing: it runs offline through git. It requires the header on every new up file that holds a code floor narrowing, whatever its version, and a code floor narrowing whose file has the header passes. An object existing at the merge base includes one the base's migration files created conditionally, renamed or moved into place, or got implicitly, such as a primary key index or an identity sequence; a narrowing of an object the branch's new up files create, in any order, is a code floor narrowing only when the base brings the object, or the table or type holding it, into being too.
 
-It warns on a new migration without a down, and on a statement of a new down that deletes or truncates rows when its up carries the header. Its notices are the interim rule's advisories, and each enum value a new up file adds that no header declares, or whose value is not a lone plain literal. The order, the narrowing rule, the code floor rules and the enum rules need the planner, so they run only when no base file changed and the tree validation passes.
+It warns on a new migration without a down, and on a statement of a new down that deletes or truncates rows when its up carries the header. Its notices are each check or foreign key a new up file adds to a table that existed at the merge base, and each enum value a new up file adds that no header declares, or whose value is not a lone plain literal. The order, the code floor rules and the enum rules need the planner, so they run only when no base file changed and the tree validation passes.
 
 On stdout it prints the new up files, one per line, relative to the tree, in the order they would be applied. On stderr it prints each finding as an `error: `, `warning: ` or `notice: ` line, in that order, then `mintswarm-server migrate check: <n> new migration(s) against merge base <sha>; <e> error(s), <w> warning(s), <x> notice(s)`. It exits 0 when there is no error, warnings and notices included, 1 when the branch is refused, and 2 when it cannot check: a bad argument, a tree that is missing or outside a git work tree, a revision that names no commit, a merge base tree this binary's validation refuses, or no merge base. A shallow clone may lack the merge base, so fetch enough history first.
 

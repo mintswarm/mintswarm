@@ -4,9 +4,8 @@
 -- and removes the migrations' ledger rows, so that the plane applies the three migrations again
 -- when it starts. Nothing else in the database changes.
 --
--- An operator runs it with the plane stopped, before starting a version whose
--- 20261216152253_run_revision_facts or 20261218094106_run_tables the narrowing rule refuses
--- because the tables are there already; docs/architecture/job-queue.md gives the commands.
+-- An operator may run it, with the plane stopped, to remove the engine's tables while they are
+-- empty; docs/architecture/job-queue.md gives the commands.
 --
 -- It is one transaction. It stops and changes nothing when there is nothing to undo, or when one
 -- of the nine tables holds a row. A later migration over these tables adds its version to the
