@@ -1,42 +1,58 @@
 //! `mintswarm-server setup apps`: creates the installation's sign-in App through GitHub's
 //! manifest flow, stores its secrets in the SecretStore, writes only their references into the
-//! plane's settings, and walks the operator through the settings a manifest cannot hold.
+//! plane's settings, and walks the operator through the settings a manifest cannot hold. With
+//! `--recover` it finishes an App that exists on GitHub without stored credentials or settings
+//! instead ([`recover`]).
 //!
-//! [`run`] goes in this order:
+//! Every line [`run`] writes about a creation step is that step's report from
+//! [`mintswarm_github::app_creation`], the one model the dogfood script prints too through
+//! `setup app-report` ([`report`]): done and waiting reports on stdout, failed ones on stderr,
+//! each line after the command's `mintswarm-server setup apps: `. [`run`] goes in this order:
 //!
-//! 1. **Checks before anything is made**, each a refusal with [`REFUSED`]: it loads the settings;
-//!    with `apps.sign-in` and its `client_id` already set it skips to the walk-through (a rerun
-//!    finishes a stopped run), and with `apps.sign-in` but no `client_id` it refuses. It checks
-//!    the App's name, [`app_name`] of the base name, opens the SecretStore, applies the embedded
-//!    migrations as `migrate` does, writes a probe version of each of the three entries in one
-//!    transaction that it rolls back, and binds the page listener.
-//! 2. **The manifest**, from [`SIGN_IN_SPEC`], redirecting to the page listener's `/callback`,
-//!    with `public_origin` and the HTTP edge's callback path as its callback URL. Without the
-//!    envoy's webhook URL it has no `hook_attributes`, and the command prints
+//! 1. **The settings**, loaded; with `apps.sign-in` and its `client_id` already set it skips to
+//!    the walk-through (a rerun finishes a stopped run), and with `apps.sign-in` but no
+//!    `client_id` it refuses. These refusals, and a bad `--owner`, are plain lines.
+//! 2. **The checks before the page**, each a refusal with [`REFUSED`]: the `manifest` step runs
+//!    [`check_manifest`] on the manifest [`SIGN_IN_SPEC`] gives; the `key-store` step opens the
+//!    SecretStore, applies the embedded migrations as `migrate` does, and writes a probe version
+//!    of each of the three entries in one transaction that it rolls back; the `settings` step
+//!    inserts a placeholder `apps.sign-in` block into the settings text, writing nothing; and the
+//!    `name` step reads `GET /apps/NAME` with no credential, where a 200 means a public App
+//!    holds the name.
+//! 3. **The page** step binds the page listener and writes the page, which posts the manifest to
+//!    GitHub with a random state, served at `GET /` and written to [`PAGE_FILE`], mode 0600,
+//!    beside the settings file, removed when the code phase ends and on every exit, a stop by
+//!    [`run`]'s `stop` (SIGINT or SIGTERM in the binary) among them. Without the envoy's webhook
+//!    URL the manifest has no `hook_attributes`, and the command prints
 //!    `installation.webhook_url`'s warning.
-//! 3. **The page**, which posts the manifest to GitHub with a random state, served at `GET /`
-//!    and written to [`PAGE_FILE`], mode 0600, beside the settings file, removed when the code
-//!    phase ends and on every exit, a stop by [`run`]'s `stop` (SIGINT or SIGTERM in the binary)
-//!    among them.
-//! 4. **The code**, from `GET /callback` with exactly one `code` and the `state`, on a loopback
-//!    Host, or pasted at the prompt as the redirect address or the bare code: the first valid one
-//!    wins, the listener is shut down, and the code is converted once with
-//!    [`convert_manifest`].
-//! 5. **The writes**: the private key, client secret and webhook secret, a random one when GitHub
-//!    sent none, in one transaction, retried [`WRITE_RETRIES`] times a second apart and then on
-//!    each Enter, the values kept in memory meanwhile; then an `apps.sign-in` block of the slug,
-//!    the id, the client id and the three references, inserted into the settings text with every
-//!    other line kept.
-//! 6. **The walk-through**: the steps that turn on expiring user tokens and Device Flow on the
+//! 4. **The form and the redirect**, both waiting: the code comes from `GET /callback` with exactly
+//!    one `code` and the `state`, on a loopback Host, or pasted at the prompt as the redirect
+//!    address or the bare code. The first valid one wins and the listener is shut down. A
+//!    callback or a pasted address with the right state but a code that is not of GitHub's form
+//!    gives the `code` step's failed report, and the run keeps waiting.
+//! 5. **The conversion**, once with [`convert_manifest`]: the code is dropped after its one call,
+//!    whatever the answer, and a failure names the App, GitHub's status, and the recovery.
+//! 6. **The writes**, one path that [`recover`] shares: the private key, client secret and webhook
+//!    secret, a random one when GitHub sent none, in one transaction; then an `apps.sign-in`
+//!    block of the slug, the id, the client id and the three references, inserted into the
+//!    settings text, read again for each try, with every other line kept. Each write is retried
+//!    [`WRITE_RETRIES`] times a second apart and then on each Enter, the values kept in memory
+//!    meanwhile. At the end of input a failed settings write gives the `--recover` command with
+//!    the App's client id, which finishes it from the stored entries.
+//! 7. **The permissions** step compares what GitHub created with [`SIGN_IN_SPEC`], and a
+//!    difference is reported but does not change the exit code.
+//! 8. **The walk-through**: the steps that turn on expiring user tokens and Device Flow on the
 //!    App's settings page, then a device-code request on each Enter until one succeeds.
 //!
 //! Stdin is read by one thread for the whole command, whose lines every phase takes from one
 //! channel. The code, the state, the pasted lines and the secrets are never written to stdout,
 //! stderr or an error: a refused line is reported only as "not a redirect address or code" or
 //! "state does not match". Exit codes are [`REFUSED`] before anything is created and [`FAILED`]
-//! after. A stop's line gives the advice that end of input gives in the same phase: after the
-//! conversion, to delete the App when the secrets are not stored, and once `apps.sign-in` is
-//! written, to run the command again to finish Device Flow.
+//! after. A stop renders the `stopped` report of the step the run is at, or, in the
+//! walk-through, says to run the command again to finish Device Flow.
+
+mod recover;
+pub mod report;
 
 use std::error::Error;
 use std::ffi::OsString;
@@ -51,22 +67,23 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use axum::Router;
-use axum::extract::{RawQuery, State};
+use axum::extract::{RawQuery, State as AxumState};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::Html;
 use axum::routing::get;
 use mintswarm_config::{
-    PlaneConfig, SIGN_IN_SPEC, app_name, load_plane_config, manifest, parse_yaml,
+    PlaneConfig, SIGN_IN_SPEC, app_name, check_manifest, load_plane_config, manifest, parse_yaml,
 };
 use mintswarm_core::auth_service::web::CALLBACK_PATH;
-use mintswarm_core::auth_service::{host_pool, mint_login_token};
+use mintswarm_core::auth_service::{Pool, host_pool, mint_login_token};
 use mintswarm_core::ext::{PgSecretStore, PgTx, SecretStore, SecretStoreError};
 use mintswarm_core::{plane, plane_source};
 use mintswarm_domain::auth::SecretRef;
 use mintswarm_domain::project::AppRole;
+use mintswarm_github::app_creation::{Facts, Outcome, Report, State, Step, differences};
 use mintswarm_github::{
-    KeyStoreEnv, KeyStoreError, ManifestCode, SecretBytes, Tools, UserTokenClient, UserTokenError,
-    convert_manifest, valid_slug,
+    AppPermissions, ConversionError, KeyStoreEnv, KeyStoreError, ManifestCode, PublicApp,
+    SecretBytes, Tools, UserTokenClient, UserTokenError, convert_manifest, public_app, valid_slug,
 };
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -86,10 +103,10 @@ pub const PAGE_FILE: &str = "setup-apps-page.html";
 /// The page listener's address by default.
 pub const DEFAULT_PAGE_LISTEN: &str = "127.0.0.1:8765";
 
-/// How many times a failed store write is retried before the command waits for Enter.
+/// How many times a failed write is retried before the command waits for Enter.
 pub const WRITE_RETRIES: usize = 3;
 
-/// How long the command waits between two store writes.
+/// How long the command waits between two writes.
 const WRITE_WAIT: Duration = Duration::from_secs(1);
 
 /// How long the page listener is given to stop once the code is in.
@@ -100,6 +117,9 @@ const COMMAND: &str = "setup apps";
 
 /// The value of the probe versions, which are never committed.
 const PROBE: &[u8] = b"setup apps probe";
+
+/// What a stop by a signal adds to its step's report.
+const BY_SIGNAL: &str = "stopped by a signal";
 
 /// What `setup apps` is asked for, as given on the command line.
 #[derive(Clone, Debug)]
@@ -112,6 +132,18 @@ pub struct Request {
     pub owner: Option<String>,
     /// Where the page listener listens.
     pub page_listen: SocketAddr,
+    /// With `--recover`, the App to finish instead of creating one.
+    pub recovery: Option<Recovery>,
+}
+
+/// What `--recover` is given: the App's client id, and the private key downloaded from its
+/// settings page, or `None` to use the stored one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Recovery {
+    /// The App's client id, from its settings page.
+    pub client_id: String,
+    /// A private key file downloaded from the App's settings page.
+    pub key: Option<PathBuf>,
 }
 
 /// What the host gives the command: the environment's overrides of the settings, the key-store
@@ -174,9 +206,10 @@ impl Lines {
 }
 
 /// Runs `setup apps` for `request`, as the module doc describes, with stdin read from `stdin`,
-/// until it ends or `stop` resolves. A stop drops the run, the page file with it, and exits with
+/// until it ends or `stop` resolves. A stop drops the run, the page file with it, renders the
+/// `stopped` report of the step the [`Phase`] names, and exits with that step's code:
 /// [`REFUSED`] before anything is created and [`FAILED`] after, the rerun's Device Flow
-/// walk-through included, its line from the [`Phase`] the run reached.
+/// walk-through included.
 pub async fn run<L>(
     request: &Request,
     host: HostEnv<'_, L>,
@@ -188,7 +221,12 @@ pub async fn run<L>(
 where
     L: Fn(&str) -> Option<OsString>,
 {
-    let phase = Mutex::new(Phase::Checks);
+    let name = app_name(&request.base_name, AppRole::SignIn);
+    let phase = Mutex::new(Phase::At {
+        step: Step::Manifest,
+        facts: Box::new(base_facts(request, &name, None)),
+        code: REFUSED,
+    });
     let ended = {
         let steps = steps(request, host, stdin, stdout, &mut *stderr, &phase);
         tokio::select! {
@@ -200,21 +238,43 @@ where
         Some(code) => code,
         None => {
             let phase = phase.into_inner().unwrap_or_else(PoisonError::into_inner);
-            let (line, code) = stopped(&phase);
-            refuse(stderr, &line, code)
+            let (lines, code) = stopped(phase);
+            for line in lines {
+                tell(stderr, &line);
+            }
+            code
         }
     }
 }
 
-/// How far a run of [`run`] has gone, which a stop's line is chosen from.
+/// How far a run of [`run`] has gone, which a stop's report is chosen from.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Phase {
-    /// The checks before anything is made.
-    Checks,
-    /// The page file is written and no code is converted yet.
-    Shown,
-    /// GitHub may hold the App: the advice the end-of-input exit of the phase gives.
-    Created(String),
+pub(crate) enum Phase {
+    /// At `step`, with the facts its report is written from and the exit code of a stop there.
+    At {
+        /// The step.
+        step: Step,
+        /// Its facts.
+        facts: Box<Facts>,
+        /// The exit code of a stop at it.
+        code: u8,
+    },
+    /// In the Device Flow walk-through of the stored App `slug`.
+    Walk(String),
+}
+
+/// The facts every report of the App `name` starts from: its owner and GitHub's web address.
+fn base_facts(request: &Request, name: &str, config: Option<&PlaneConfig>) -> Facts {
+    let mut facts = Facts::new(name);
+    facts.owner.clone_from(&request.owner);
+    if let Some(config) = config {
+        config
+            .github
+            .web
+            .trim_end_matches('/')
+            .clone_into(&mut facts.web);
+    }
+    facts
 }
 
 /// Sets `phase` to `next`.
@@ -222,29 +282,109 @@ fn reach(phase: &Mutex<Phase>, next: Phase) {
     *phase.lock().unwrap_or_else(PoisonError::into_inner) = next;
 }
 
-/// The line and exit code of a stop in `phase`.
-fn stopped(phase: &Phase) -> (String, u8) {
-    match phase {
-        Phase::Checks => (
-            "stopped by a signal; no App was created".to_owned(),
-            REFUSED,
-        ),
-        Phase::Shown => (
-            "stopped by a signal; the page file is removed".to_owned(),
-            FAILED,
-        ),
-        Phase::Created(advice) => (format!("stopped by a signal: {advice}"), FAILED),
-    }
+/// Sets `phase` to `step` with `facts`, whose stop exits with `code`.
+fn at(phase: &Mutex<Phase>, step: Step, facts: &Facts, code: u8) {
+    reach(
+        phase,
+        Phase::At {
+            step,
+            facts: Box::new(facts.clone()),
+            code,
+        },
+    );
 }
 
-/// The advice once the conversion is made and the secrets are not stored.
-fn unstored(delete: &str) -> String {
-    format!("the secrets were not stored and cannot be recovered; {delete}")
+/// The lines and exit code of a stop in `phase`.
+fn stopped(phase: Phase) -> (Vec<String>, u8) {
+    match phase {
+        Phase::At {
+            step,
+            mut facts,
+            code,
+        } => {
+            facts.detail = Some(BY_SIGNAL.to_owned());
+            (
+                report_lines(step, State::Failed(step.stopped()), *facts),
+                code,
+            )
+        }
+        Phase::Walk(slug) => (vec![format!("{BY_SIGNAL}: {}", unconfirmed(&slug))], FAILED),
+    }
 }
 
 /// The advice once `apps.sign-in` is set and Device Flow is not confirmed on `slug`.
 fn unconfirmed(slug: &str) -> String {
     format!("{slug} is stored, but Device Flow is unconfirmed; run setup apps again to finish")
+}
+
+/// The lines of `step`'s report in `state` from `facts`, or, should the facts not make one, a
+/// line naming what is missing.
+fn report_lines(step: Step, state: State, facts: Facts) -> Vec<String> {
+    match Report::new(step, state, facts) {
+        Ok(report) => report.lines(),
+        Err(error) => vec![format!("{step}: {}: {error}", state.id())],
+    }
+}
+
+/// Shows `step`'s report in `state`: on stdout when done or waiting, on stderr when failed.
+pub(crate) fn show(
+    stdout: &mut (dyn Write + Send),
+    stderr: &mut (dyn Write + Send),
+    step: Step,
+    state: State,
+    facts: &Facts,
+) {
+    let failed = matches!(state, State::Failed(_));
+    for line in report_lines(step, state, facts.clone()) {
+        if failed {
+            tell(stderr, &line);
+        } else {
+            say(stdout, &line);
+        }
+    }
+}
+
+/// Shows `step`'s failed report with `outcome` on stderr and gives `code`.
+pub(crate) fn fail(
+    stderr: &mut (dyn Write + Send),
+    step: Step,
+    outcome: Outcome,
+    facts: &Facts,
+    code: u8,
+) -> u8 {
+    for line in report_lines(step, State::Failed(outcome), facts.clone()) {
+        tell(stderr, &line);
+    }
+    code
+}
+
+/// `facts` with `detail`.
+pub(crate) fn with_detail(facts: &Facts, detail: impl Into<String>) -> Facts {
+    let mut facts = facts.clone();
+    facts.detail = Some(detail.into());
+    facts
+}
+
+/// The `setup apps --recover` command that finishes the App of `request`, with its client id
+/// `client_id`, or a placeholder when it is unknown, and with `key`, a `--key` placeholder for a
+/// private key to download.
+fn recover_command(request: &Request, client_id: Option<&str>, key: bool) -> String {
+    let mut command = format!(
+        "mintswarm-server setup apps --config {} --base-name {}",
+        request.config.display(),
+        request.base_name
+    );
+    if let Some(owner) = &request.owner {
+        command.push_str(&format!(" --owner {owner}"));
+    }
+    command.push_str(&format!(
+        " --recover --client-id {}",
+        client_id.unwrap_or("CLIENT_ID")
+    ));
+    if key {
+        command.push_str(" --key KEY_FILE");
+    }
+    command
 }
 
 /// The steps of [`run`], which keep `phase` as they go.
@@ -274,17 +414,37 @@ where
         return refuse(stderr, "--owner is not an account name", REFUSED);
     }
     let mut lines = Lines::read(stdin);
+    let name = app_name(&request.base_name, AppRole::SignIn);
+    let mut out = Out {
+        request,
+        config: &config,
+        name,
+        stdout,
+        stderr,
+        phase,
+    };
+    if let Some(recovery) = &request.recovery {
+        if config.apps.contains_key(&AppRole::SignIn) {
+            return refuse(
+                out.stderr,
+                "apps.sign-in is set: --recover finishes only an App whose settings are not \
+                 written; run setup apps without --recover to check Device Flow",
+                REFUSED,
+            );
+        }
+        return recover::run(&mut out, recovery, host, &mut lines).await;
+    }
     if let Some(app) = config.apps.get(&AppRole::SignIn) {
         let Some(client_id) = &app.client_id else {
             return refuse(
-                stderr,
+                out.stderr,
                 "apps.sign-in is set without a client_id; give it the App's client id, or remove \
                  apps.sign-in to create a new App",
                 REFUSED,
             );
         };
         say(
-            stdout,
+            out.stdout,
             &format!(
                 "apps.sign-in is set: creating nothing, checking Device Flow on {}",
                 app.slug
@@ -294,77 +454,92 @@ where
             slug: app.slug.clone(),
             client_id: client_id.clone(),
         };
-        reach(phase, Phase::Created(unconfirmed(&app.slug)));
+        reach(phase, Phase::Walk(app.slug.clone()));
         return walk_through(
             &config,
             &app,
             request.owner.as_deref(),
             &mut lines,
-            stdout,
-            stderr,
+            out.stdout,
+            out.stderr,
         )
         .await;
     }
-    let name = app_name(&request.base_name, AppRole::SignIn);
-    if !valid_slug(&name) {
-        return refuse(
-            stderr,
-            &format!("the App name {name} is not made of letters, digits and -"),
+    create(&mut out, &text, host, &mut lines).await
+}
+
+/// What every step of a run writes with: the request, the settings, the App's name, stdout,
+/// stderr and the phase a stop reads.
+pub(crate) struct Out<'a> {
+    request: &'a Request,
+    config: &'a PlaneConfig,
+    name: String,
+    stdout: &'a mut (dyn Write + Send),
+    stderr: &'a mut (dyn Write + Send),
+    phase: &'a Mutex<Phase>,
+}
+
+impl Out<'_> {
+    /// The facts every report of this run starts from.
+    fn facts(&self) -> Facts {
+        base_facts(self.request, &self.name, Some(self.config))
+    }
+
+    /// Shows `step`'s report in `state` from `facts`.
+    fn show(&mut self, step: Step, state: State, facts: &Facts) {
+        show(self.stdout, self.stderr, step, state, facts);
+    }
+
+    /// Shows `step`'s failure with `outcome` from `facts` and gives `code`.
+    fn fail(&mut self, step: Step, outcome: Outcome, facts: &Facts, code: u8) -> u8 {
+        fail(self.stderr, step, outcome, facts, code)
+    }
+
+    /// Sets the phase to `step` with `facts`, whose stop exits with `code`.
+    fn at(&self, step: Step, facts: &Facts, code: u8) {
+        at(self.phase, step, facts, code);
+    }
+}
+
+/// The SecretStore and a pool on its database, once the `key-store` step has passed.
+pub(crate) struct Store {
+    store: PgSecretStore,
+    pool: Pool,
+}
+
+/// The `key-store` step before anything is created: opens the store, applies the migrations and
+/// writes a probe version of each entry of `name` in a transaction it rolls back. Reports done,
+/// or the failure, which gives `None`.
+pub(crate) async fn open_store<L>(out: &mut Out<'_>, host: HostEnv<'_, L>) -> Option<Store> {
+    let facts = out.facts();
+    out.at(Step::KeyStore, &facts, REFUSED);
+    let failed = |out: &mut Out<'_>, detail: String| {
+        out.fail(
+            Step::KeyStore,
+            Outcome::Unavailable,
+            &with_detail(&facts, detail),
             REFUSED,
         );
-    }
-    let Some(prepared) = prepare(request, &config, &name, host, stdout, stderr).await else {
-        return REFUSED;
-    };
-    create(
-        request, &config, &text, &name, prepared, &mut lines, stdout, stderr, phase,
-    )
-    .await
-}
-
-/// What the checks give the creation: the store, its database and the bound page listener.
-struct Prepared {
-    store: PgSecretStore,
-    database: plane::Config,
-    listener: TcpListener,
-}
-
-/// The checks of step 1 after the settings: the store, the migrations, the probe write and the
-/// page listener. `None` after a refusal, which it reports.
-async fn prepare<L>(
-    request: &Request,
-    config: &PlaneConfig,
-    name: &str,
-    host: HostEnv<'_, L>,
-    stdout: &mut (dyn Write + Send),
-    stderr: &mut (dyn Write + Send),
-) -> Option<Prepared> {
-    const NONE: &str = "no App was created";
-    let fail = |stderr: &mut (dyn Write + Send), what: String| {
-        refuse(stderr, &format!("{what}; {NONE}"), REFUSED);
         None
     };
-    let store = match PgSecretStore::open(&config.secret_store, host.tools, host.env).await {
+    let store = match PgSecretStore::open(&out.config.secret_store, host.tools, host.env).await {
         Ok(store) => store,
         Err(error) => {
-            return fail(
-                stderr,
-                format!(
-                    "the SecretStore cannot be opened from secret_store.key: {}",
-                    chain(&error)
-                ),
+            return failed(
+                out,
+                format!("secret_store.key does not open it: {}", chain(&error)),
             );
         }
     };
-    let database = match plane::database_config(&config.database) {
+    let database = match plane::database_config(&out.config.database) {
         Ok(database) => database,
-        Err(error) => return fail(stderr, chain(&error)),
+        Err(error) => return failed(out, chain(&error)),
     };
-    let floors = match plane_source::code_floors(config, false) {
+    let floors = match plane_source::code_floors(out.config, false) {
         Ok(floors) => floors.with_gate(crate::build_commit()),
         Err(error) => {
-            return fail(
-                stderr,
+            return failed(
+                out,
                 format!(
                     "cannot build the plane source repository's reader: {}",
                     chain(&error)
@@ -372,47 +547,33 @@ async fn prepare<L>(
             );
         }
     };
-    match plane::migrate(&database, &floors).await {
-        Ok(outcome) => say(
-            stdout,
-            &format!("applied {} migration(s)", outcome.applied.len()),
-        ),
+    let applied = match plane::migrate(&database, &floors).await {
+        Ok(outcome) => outcome.applied.len(),
         Err(error) => {
-            return fail(
-                stderr,
+            return failed(
+                out,
                 format!("cannot apply the migrations: {}", chain(&error)),
             );
         }
-    }
+    };
     let pool = match host_pool(&database) {
         Ok(pool) => pool,
-        Err(error) => return fail(stderr, chain(&error)),
+        Err(error) => return failed(out, chain(&error)),
     };
-    let entries = Entries::of(name);
+    let entries = Entries::of(&out.name);
     let probed = match PgTx::begin(&pool).await {
         Ok(tx) => probe(tx, &store, &entries).await,
         Err(error) => Err(error.into()),
     };
     if let Err(error) = probed {
-        return fail(
-            stderr,
-            format!("the SecretStore cannot be written: {}", chain(&*error)),
-        );
+        return failed(out, format!("cannot write: {}", chain(&*error)));
     }
-    let listener = match TcpListener::bind(request.page_listen).await {
-        Ok(listener) => listener,
-        Err(error) => {
-            return fail(
-                stderr,
-                format!("cannot listen on {}: {error}", request.page_listen),
-            );
-        }
-    };
-    Some(Prepared {
-        store,
-        database,
-        listener,
-    })
+    out.show(
+        Step::KeyStore,
+        State::Done,
+        &with_detail(&facts, format!("applied {applied} migration(s)")),
+    );
+    Some(Store { store, pool })
 }
 
 /// The three SecretStore entries of the App `slug`.
@@ -439,6 +600,11 @@ impl Entries {
     fn all(&self) -> [&SecretRef; 3] {
         [&self.private_key, &self.client_secret, &self.webhook_secret]
     }
+
+    /// The entries' names, as a report lists what is stored.
+    fn names(&self) -> Vec<String> {
+        self.all().iter().map(|entry| entry.0.clone()).collect()
+    }
 }
 
 /// Writes a probe version of each entry in `tx` and rolls it back.
@@ -460,29 +626,152 @@ struct Created {
     client_id: String,
 }
 
-/// Steps 2 to 6, once the checks have passed.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "one call site, which passes each phase's inputs"
-)]
-async fn create(
-    request: &Request,
-    config: &PlaneConfig,
-    text: &str,
-    name: &str,
-    prepared: Prepared,
-    lines: &mut Lines,
-    stdout: &mut (dyn Write + Send),
-    stderr: &mut (dyn Write + Send),
-    phase: &Mutex<Phase>,
-) -> u8 {
-    let web = config.github.web.trim_end_matches('/');
-    let owner = request.owner.as_deref();
-    let Prepared {
-        store,
-        database,
-        listener,
-    } = prepared;
+/// The stored App, as the shared write path takes it: what the settings block needs, the
+/// entries it writes, and the permissions and events GitHub gave it.
+pub(crate) struct Stored {
+    /// The App's slug.
+    pub(crate) slug: String,
+    /// The App's id.
+    pub(crate) id: u64,
+    /// The App's client id.
+    pub(crate) client_id: String,
+    /// The entries to write, each with its value: all three at creation, the changed ones in a
+    /// recovery.
+    pub(crate) values: Vec<(SecretRef, SecretBytes)>,
+    /// The permissions GitHub gave the App.
+    pub(crate) permissions: AppPermissions,
+    /// The events GitHub gave the App.
+    pub(crate) events: Vec<String>,
+}
+
+/// Steps 2 to 8 of the module doc, for a new App.
+async fn create<L>(out: &mut Out<'_>, text: &str, host: HostEnv<'_, L>, lines: &mut Lines) -> u8 {
+    let request = out.request;
+    let config = out.config;
+    let facts = out.facts();
+    let callback = format!("{}{CALLBACK_PATH}", config.installation.public_origin);
+    let planned = format!("http://127.0.0.1:{}/callback", request.page_listen.port());
+    let checked = manifest(
+        &SIGN_IN_SPEC,
+        &request.base_name,
+        &config.installation,
+        &planned,
+        &callback,
+    );
+    let refused = check_manifest(&checked, &SIGN_IN_SPEC);
+    if !refused.is_empty() {
+        let mut facts = facts.clone();
+        facts.fields = refused;
+        return out.fail(Step::Manifest, Outcome::Invalid, &facts, REFUSED);
+    }
+    out.show(Step::Manifest, State::Done, &facts);
+    let Some(store) = open_store(out, host).await else {
+        return REFUSED;
+    };
+    out.at(Step::Settings, &facts, REFUSED);
+    let placeholder = SignIn {
+        slug: out.name.clone(),
+        id: 1,
+        client_id: "placeholder".to_owned(),
+        entries: Entries::of(&out.name),
+    };
+    if let Err(error) = insert_sign_in(text, &placeholder) {
+        let facts = with_detail(&facts, error.to_string());
+        return out.fail(Step::Settings, Outcome::NotInsertable, &facts, REFUSED);
+    }
+    out.show(Step::Settings, State::Done, &facts);
+    out.at(Step::Name, &facts, REFUSED);
+    match public_app(&config.github.api, &out.name).await {
+        PublicApp::Taken => return out.fail(Step::Name, Outcome::Taken, &facts, REFUSED),
+        PublicApp::FreeOrPrivate => {
+            let mut free = facts.clone();
+            free.status = Some(404);
+            out.show(Step::Name, State::Waiting, &free);
+        }
+        PublicApp::Unchecked { status } => {
+            let mut unchecked = facts.clone();
+            unchecked.status = status;
+            out.show(Step::Name, State::Waiting, &unchecked);
+        }
+    }
+    let code = match page_and_code(out, lines).await {
+        Ok(code) => code,
+        Err(exit) => return exit,
+    };
+    let mut converting = facts.clone();
+    converting.recover = Some(recover_command(request, None, true));
+    out.at(Step::Conversion, &converting, FAILED);
+    let converted = match convert_manifest(&config.github.api, &code).await {
+        Ok(converted) => converted,
+        Err(error) => {
+            drop(code);
+            let (outcome, status) = match error {
+                ConversionError::Refused { status: 404 } => (Outcome::Spent, None),
+                ConversionError::Refused { status } => (Outcome::Refused, Some(status)),
+                ConversionError::Transport => (Outcome::Unreachable, None),
+                ConversionError::Malformed | ConversionError::InvalidCode => {
+                    (Outcome::MalformedAnswer, None)
+                }
+            };
+            converting.status = status;
+            return out.fail(Step::Conversion, outcome, &converting, FAILED);
+        }
+    };
+    drop(code);
+    let mut made = facts.clone();
+    made.id = Some(converted.id);
+    made.recover = Some(recover_command(request, None, true));
+    out.show(Step::Conversion, State::Done, &made);
+    let webhook_secret = match converted.webhook_secret.clone() {
+        Some(secret) => secret,
+        None => match mint_login_token() {
+            Ok(secret) => SecretBytes::new(secret.into_bytes()),
+            Err(_) => {
+                let facts = with_detail(&made, "no webhook secret could be made");
+                return out.fail(Step::KeyStore, Outcome::WriteFailed, &facts, FAILED);
+            }
+        },
+    };
+    let entries = Entries::of(&converted.slug);
+    let stored = Stored {
+        slug: converted.slug.clone(),
+        id: converted.id,
+        client_id: converted.client_id.clone(),
+        values: vec![
+            (entries.private_key.clone(), converted.pem.clone()),
+            (
+                entries.client_secret.clone(),
+                converted.client_secret.clone(),
+            ),
+            (entries.webhook_secret, webhook_secret),
+        ],
+        permissions: converted.permissions.clone(),
+        events: converted.events.clone(),
+    };
+    drop(converted);
+    finish(out, &store, stored, lines).await
+}
+
+/// Steps 3 and 4 of the module doc: the page, the form and the redirect, giving the code, or
+/// the exit code of a failure, which it reports.
+async fn page_and_code(out: &mut Out<'_>, lines: &mut Lines) -> Result<ManifestCode, u8> {
+    let request = out.request;
+    let config = out.config;
+    let facts = out.facts();
+    out.at(Step::Page, &facts, REFUSED);
+    let not_served = |out: &mut Out<'_>, detail: String| {
+        let facts = with_detail(&facts, detail);
+        Err(out.fail(Step::Page, Outcome::NotServed, &facts, REFUSED))
+    };
+    let listener = match TcpListener::bind(request.page_listen).await {
+        Ok(listener) => listener,
+        Err(error) => {
+            return not_served(
+                out,
+                format!("cannot listen on {}: {error}", request.page_listen),
+            );
+        }
+    };
     let bound = listener.local_addr().unwrap_or(request.page_listen);
     let port = bound.port();
     let redirect = format!("http://127.0.0.1:{port}/callback");
@@ -490,7 +779,7 @@ async fn create(
     if config.installation.webhook_url(AppRole::SignIn).is_none()
         && let Some(warning) = config.installation.webhook_warning()
     {
-        tell(stderr, &warning);
+        tell(out.stderr, &warning);
     }
     let manifest = manifest(
         &SIGN_IN_SPEC,
@@ -500,178 +789,163 @@ async fn create(
         &callback,
     );
     let Ok(state) = mint_login_token() else {
-        return refuse(
-            stderr,
-            "no random state could be made; no App was created",
-            REFUSED,
-        );
+        return not_served(out, "no random state could be made".to_owned());
     };
-    let action = match owner {
+    let web = facts.web.clone();
+    let action = match &request.owner {
         Some(owner) => format!("{web}/organizations/{owner}/settings/apps/new?state={state}"),
         None => format!("{web}/settings/apps/new?state={state}"),
     };
-    let page = page_html(name, &action, &manifest.to_string());
+    let page = page_html(&out.name, &action, &manifest.to_string());
     let directory = match request.config.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
         _ => PathBuf::from("."),
     };
     let page_file = match PageFile::write(&directory.join(PAGE_FILE), &page) {
         Ok(file) => file,
-        Err(error) => {
-            return refuse(
-                stderr,
-                &format!("cannot write the page file: {error}; no App was created"),
-                REFUSED,
-            );
-        }
+        Err(error) => return not_served(out, format!("cannot write the page file: {error}")),
     };
-    reach(phase, Phase::Shown);
     let page_address = if bound.ip().is_unspecified() {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)
     } else {
         bound
     };
-    say(
-        stdout,
-        &format!(
-            "to create {name} on GitHub, open http://{page_address}/ in a browser on this host"
-        ),
-    );
-    say(
-        stdout,
-        &format!(
-            "from another machine, open {} there, with `ssh -L {port}:127.0.0.1:{port} <this host>` for GitHub's redirect",
-            page_file.0.display()
-        ),
-    );
-    say(
-        stdout,
-        "when GitHub's redirect cannot load, paste its address here, or the code it carries:",
-    );
-    let code = code_phase(listener, state, port, page, lines, stderr).await;
+    let mut shown = facts.clone();
+    shown.page_url = Some(format!("http://{page_address}/"));
+    shown.page_file = Some(page_file.0.display().to_string());
+    out.show(Step::Page, State::Done, &shown);
+    out.show(Step::Form, State::Waiting, &shown);
+    out.show(Step::Redirect, State::Waiting, &facts);
+    out.at(Step::Redirect, &facts, FAILED);
+    let code = code_phase(listener, state, port, page, lines, out.stderr, &facts).await;
     drop(page_file);
     let Some(code) = code else {
-        return refuse(
-            stderr,
-            "the page listener stopped; no code was received",
-            FAILED,
-        );
+        let facts = with_detail(&facts, "the page listener stopped");
+        return Err(out.fail(Step::Redirect, Outcome::NoRedirect, &facts, FAILED));
     };
-    let delete = |slug: &str| {
-        format!(
-            "delete the App at {} before running setup apps again",
-            settings_url(web, owner, slug)
+    out.show(Step::Redirect, State::Done, &facts);
+    out.show(Step::Code, State::Done, &facts);
+    Ok(code)
+}
+
+/// Step 6 and on, the path creation and recovery share: writes `stored`'s values in one retried
+/// transaction, then the `apps.sign-in` block into the settings file, read again for each try;
+/// then compares the App's permissions and events with [`SIGN_IN_SPEC`]'s and walks through
+/// Device Flow.
+pub(crate) async fn finish(
+    out: &mut Out<'_>,
+    store: &Store,
+    stored: Stored,
+    lines: &mut Lines,
+) -> u8 {
+    let request = out.request;
+    let mut facts = out.facts();
+    stored.slug.clone_into(&mut facts.name);
+    facts.id = Some(stored.id);
+    let entries = Entries::of(&stored.slug);
+    if !stored.values.is_empty() {
+        let mut storing = facts.clone();
+        storing.recover = Some(recover_command(request, Some(&stored.client_id), true));
+        out.at(Step::KeyStore, &storing, FAILED);
+        let (pool, secrets, values) = (&store.pool, &store.store, &stored.values);
+        let (stdout, stderr) = (&mut *out.stdout, &mut *out.stderr);
+        let written = write_with_retries(
+            move || async move {
+                let tx = PgTx::begin(pool).await.map_err(SecretStoreError::Tx)?;
+                write_secrets(tx, secrets, values).await
+            },
+            lines,
+            |error| {
+                let facts = with_detail(&storing, chain(error));
+                show(stdout, stderr, Step::KeyStore, State::Waiting, &facts);
+            },
+            WRITE_WAIT,
         )
-    };
-    reach(
-        phase,
-        Phase::Created(format!("if GitHub created {name}, {}", delete(name))),
-    );
-    let converted = match convert_manifest(&config.github.api, &code).await {
-        Ok(converted) => converted,
-        Err(error) => {
-            return refuse(
-                stderr,
-                &format!(
-                    "the conversion failed: {error}; if GitHub created {name}, {}",
-                    delete(name)
-                ),
-                FAILED,
-            );
+        .await;
+        if !written {
+            return out.fail(Step::KeyStore, Outcome::WriteFailed, &storing, FAILED);
         }
+    }
+    drop(stored.values);
+    out.show(Step::KeyStore, State::Done, &facts);
+    let block = SignIn {
+        slug: stored.slug.clone(),
+        id: stored.id,
+        client_id: stored.client_id.clone(),
+        entries: entries.clone(),
     };
-    drop(code);
-    reach(phase, Phase::Created(unstored(&delete(&converted.slug))));
-    let webhook_secret = match converted.webhook_secret.clone() {
-        Some(secret) => secret,
-        None => match mint_login_token() {
-            Ok(secret) => SecretBytes::new(secret.into_bytes()),
-            Err(_) => {
-                return refuse(
-                    stderr,
-                    &format!(
-                        "no webhook secret could be made, so nothing was stored; {}",
-                        delete(&converted.slug)
-                    ),
-                    FAILED,
-                );
-            }
-        },
-    };
-    let entries = Entries::of(&converted.slug);
-    let values = [
-        (&entries.private_key, &converted.pem),
-        (&entries.client_secret, &converted.client_secret),
-        (&entries.webhook_secret, &webhook_secret),
-    ];
-    let pool = match host_pool(&database) {
-        Ok(pool) => Some(pool),
-        Err(error) => {
-            tell(stderr, &chain(&error));
-            None
-        }
-    };
-    let (pool, store, values) = (&pool, &store, &values);
-    let stored = write_with_retries(
-        move || async move {
-            let Some(pool) = pool else {
-                return Err(WriteError::NoPool);
-            };
-            let tx = PgTx::begin(pool).await.map_err(SecretStoreError::Tx)?;
-            write_secrets(tx, store, values).await?;
-            Ok(())
+    let mut writing = facts.clone();
+    writing.fields = entries.names();
+    writing.recover = Some(recover_command(request, Some(&stored.client_id), false));
+    out.at(Step::Settings, &writing, FAILED);
+    let settings = &request.config;
+    let (stdout, stderr) = (&mut *out.stdout, &mut *out.stderr);
+    let written = write_with_retries(
+        || {
+            let result = write_settings(settings, &block);
+            std::future::ready(result)
         },
         lines,
-        stderr,
+        |error| {
+            let facts = with_detail(&writing, error.to_string());
+            show(stdout, stderr, Step::Settings, State::Waiting, &facts);
+        },
         WRITE_WAIT,
     )
     .await;
-    if !stored {
-        return refuse(
-            stderr,
-            &format!("end of input: {}", unstored(&delete(&converted.slug))),
-            FAILED,
-        );
+    if !written {
+        return out.fail(Step::Settings, Outcome::WriteFailed, &writing, FAILED);
     }
-    say(
-        stdout,
-        &format!(
-            "stored {}, {} and {}",
-            entries.private_key.0, entries.client_secret.0, entries.webhook_secret.0
-        ),
+    out.show(Step::Settings, State::Done, &facts);
+    out.at(Step::Permissions, &facts, FAILED);
+    let differ = differences(
+        SIGN_IN_SPEC.default_permissions,
+        SIGN_IN_SPEC.events,
+        &stored.permissions,
+        &stored.events,
     );
-    let block = SignIn {
-        slug: converted.slug.clone(),
-        id: converted.id,
-        client_id: converted.client_id.clone(),
-        entries,
-    };
-    let written = insert_sign_in(text, &block)
-        .map_err(|error| error.to_string())
-        .and_then(|edited| {
-            replace(&request.config, &edited).map_err(|error| format!("cannot write: {error}"))
-        });
-    if let Err(error) = written {
-        tell(
-            stderr,
-            &format!(
-                "{error}; add this under apps: in {} by hand",
-                request.config.display()
-            ),
-        );
-        let _ = stdout.write_all(block.yaml("  ").as_bytes());
-        return FAILED;
+    if differ.is_empty() {
+        out.show(Step::Permissions, State::Done, &facts);
+    } else {
+        let mut facts = facts.clone();
+        facts.fields = differ;
+        out.show(Step::Permissions, State::Failed(Outcome::Differ), &facts);
     }
-    say(
-        stdout,
-        &format!("wrote apps.sign-in to {}", request.config.display()),
-    );
     let app = Created {
-        slug: converted.slug,
-        client_id: converted.client_id,
+        slug: stored.slug,
+        client_id: stored.client_id,
     };
-    reach(phase, Phase::Created(unconfirmed(&app.slug)));
-    walk_through(config, &app, owner, lines, stdout, stderr).await
+    reach(out.phase, Phase::Walk(app.slug.clone()));
+    walk_through(
+        out.config,
+        &app,
+        request.owner.as_deref(),
+        lines,
+        out.stdout,
+        out.stderr,
+    )
+    .await
+}
+
+/// Why one try of the settings write failed.
+#[derive(Debug, thiserror::Error)]
+enum SettingsError {
+    /// The settings file cannot be read.
+    #[error("cannot read the settings: {0}")]
+    Read(io::Error),
+    /// The block cannot be inserted.
+    #[error(transparent)]
+    Insert(#[from] InsertError),
+    /// The edited settings cannot be written.
+    #[error("cannot write: {0}")]
+    Write(io::Error),
+}
+
+/// Reads the settings at `path`, inserts `block` and writes them back, every other line kept.
+fn write_settings(path: &Path, block: &SignIn) -> Result<(), SettingsError> {
+    let text = fs::read_to_string(path).map_err(SettingsError::Read)?;
+    let edited = insert_sign_in(&text, block)?;
+    replace(path, &edited).map_err(SettingsError::Write)
 }
 
 /// The page file, removed when dropped.
@@ -745,12 +1019,14 @@ struct Page {
     port: u16,
     page: String,
     codes: mpsc::UnboundedSender<ManifestCode>,
+    malformed: mpsc::UnboundedSender<()>,
     taken: AtomicBool,
 }
 
 /// Serves the page on `listener` and takes the code from its `/callback` or from a pasted line,
-/// whichever brings a valid one first; then shuts the listener down. `None` when the listener
-/// stopped before a code came.
+/// whichever brings a valid one first; then shuts the listener down. A redirect or a pasted
+/// address with the state but a code not of GitHub's form gives the `code` step's failed report
+/// from `facts`, and the phase keeps waiting. `None` when the listener stopped before a code came.
 async fn code_phase(
     listener: TcpListener,
     state: String,
@@ -758,13 +1034,16 @@ async fn code_phase(
     page: String,
     lines: &mut Lines,
     stderr: &mut (dyn Write + Send),
+    facts: &Facts,
 ) -> Option<ManifestCode> {
     let (codes, mut received) = mpsc::unbounded_channel();
+    let (malformed, mut bad_codes) = mpsc::unbounded_channel();
     let shared = Arc::new(Page {
         state: state.clone(),
         port,
         page,
         codes,
+        malformed,
         taken: AtomicBool::new(false),
     });
     let router = Router::new()
@@ -782,6 +1061,9 @@ async fn code_phase(
     let code = loop {
         tokio::select! {
             code = received.recv() => break code,
+            Some(()) = bad_codes.recv() => {
+                fail(stderr, Step::Code, Outcome::Malformed, facts, FAILED);
+            }
             line = lines.next(), if !lines.ended => {
                 let Some(line) = line else {
                     continue;
@@ -791,6 +1073,9 @@ async fn code_phase(
                     Pasted::Blank => {}
                     Pasted::NotCode => tell(stderr, "not a redirect address or code"),
                     Pasted::Mismatch => tell(stderr, "state does not match"),
+                    Pasted::Malformed => {
+                        fail(stderr, Step::Code, Outcome::Malformed, facts, FAILED);
+                    }
                 };
             }
             _ = &mut server => return None,
@@ -808,14 +1093,15 @@ async fn code_phase(
 }
 
 /// `GET /`: the page.
-async fn serve_page(State(page): State<Arc<Page>>) -> Html<String> {
+async fn serve_page(AxumState(page): AxumState<Arc<Page>>) -> Html<String> {
     Html(page.page.clone())
 }
 
 /// `GET /callback`: GitHub's redirect, with exactly one `code` and the page's `state`, on a
-/// loopback Host of the listener's port. The first valid one goes to the code phase.
+/// loopback Host of the listener's port. The first valid one goes to the code phase; one with
+/// the state but a malformed code is reported there.
 async fn callback(
-    State(page): State<Arc<Page>>,
+    AxumState(page): AxumState<Arc<Page>>,
     headers: HeaderMap,
     RawQuery(query): RawQuery,
 ) -> (StatusCode, Html<&'static str>) {
@@ -835,6 +1121,7 @@ async fn callback(
         return refused("The state does not match.");
     }
     let Some(code) = ManifestCode::new(code) else {
+        let _ = page.malformed.send(());
         return refused("The code is not of the form GitHub issues.");
     };
     if page.taken.swap(true, Ordering::SeqCst) {
@@ -856,6 +1143,8 @@ enum Pasted {
     Blank,
     NotCode,
     Mismatch,
+    /// A redirect address with the state, whose code is not of GitHub's form.
+    Malformed,
 }
 
 /// The pasted `line`: the full redirect address, whose state must be `state`, or a bare code.
@@ -878,7 +1167,7 @@ fn pasted(line: &str, state: &str) -> Pasted {
     if !same(given, state) {
         return Pasted::Mismatch;
     }
-    ManifestCode::new(code).map_or(Pasted::NotCode, Pasted::Code)
+    ManifestCode::new(code).map_or(Pasted::Malformed, Pasted::Code)
 }
 
 /// The one `code` and the one `state` of `query`, or `None` when either is missing or repeated.
@@ -911,22 +1200,11 @@ fn same(given: &str, expected: &str) -> bool {
         == 0
 }
 
-/// Why one try of the store write failed.
-#[derive(Debug, thiserror::Error)]
-enum WriteError {
-    /// The pool on the store's database could not be built.
-    #[error("no pool on the plane's database")]
-    NoPool,
-    /// The transaction failed.
-    #[error(transparent)]
-    Store(#[from] SecretStoreError),
-}
-
 /// Writes each of `values` as a new version of its entry in `tx`, and commits.
 async fn write_secrets(
     tx: PgTx,
     store: &PgSecretStore,
-    values: &[(&SecretRef, &SecretBytes)],
+    values: &[(SecretRef, SecretBytes)],
 ) -> Result<(), SecretStoreError> {
     for (entry, value) in values {
         store.write(&tx, entry, value.expose()).await?;
@@ -935,13 +1213,13 @@ async fn write_secrets(
 }
 
 /// Runs `attempt` until it succeeds: up to [`WRITE_RETRIES`] more times, `wait` apart, and then
-/// once more on each line `lines` gives, saying on `stderr` why it failed. False at end of input.
-/// A write that may have committed is simply written again, which adds a newer version of the
-/// same value.
+/// once more on each line `lines` gives, with `failed` told why before each wait for a line.
+/// False at end of input. A write that may have committed is simply written again, which adds a
+/// newer version of the same value.
 pub(crate) async fn write_with_retries<F, Fut, E>(
     mut attempt: F,
     lines: &mut Lines,
-    stderr: &mut (dyn Write + Send),
+    mut failed: impl FnMut(&E),
     wait: Duration,
 ) -> bool
 where
@@ -950,24 +1228,18 @@ where
     E: Error + 'static,
 {
     loop {
-        let mut failed = 0;
+        let mut tries = 0;
         let error = loop {
             match attempt().await {
                 Ok(()) => return true,
-                Err(error) if failed == WRITE_RETRIES => break error,
+                Err(error) if tries == WRITE_RETRIES => break error,
                 Err(_) => {
-                    failed += 1;
+                    tries += 1;
                     tokio::time::sleep(wait).await;
                 }
             }
         };
-        tell(
-            stderr,
-            &format!(
-                "the SecretStore write failed: {}; the values are kept, press Enter to try again",
-                chain(&error)
-            ),
-        );
+        failed(&error);
         if lines.next().await.is_none() {
             return false;
         }
@@ -1210,9 +1482,11 @@ mod tests {
 
     use tokio::sync::mpsc;
 
+    use mintswarm_github::app_creation::{Facts, Step};
+
     use super::{
         Entries, FAILED, Input, InsertError, Lines, Pasted, Phase, REFUSED, SignIn, code_and_state,
-        insert_sign_in, pasted, same, stopped, unstored, write_with_retries,
+        insert_sign_in, pasted, same, stopped, write_with_retries,
     };
 
     #[derive(Debug, thiserror::Error)]
@@ -1246,7 +1520,7 @@ mod tests {
                 std::future::ready(result)
             },
             &mut lines,
-            &mut stderr,
+            |_: &Down| stderr.push(b'x'),
             Duration::ZERO,
         )
         .await;
@@ -1259,7 +1533,7 @@ mod tests {
     async fn a_write_that_always_fails_retries_on_enter_and_gives_up_at_end_of_input() {
         let tries = Cell::new(0);
         let mut lines = scripted(&[""]);
-        let mut stderr = Vec::new();
+        let mut failures = 0;
         let value = "kept-value-0123";
         let stored = write_with_retries(
             || {
@@ -1268,34 +1542,44 @@ mod tests {
                 std::future::ready(Err::<(), _>(Down))
             },
             &mut lines,
-            &mut stderr,
+            |_: &Down| failures += 1,
             Duration::ZERO,
         )
         .await;
         assert!(!stored);
-        // Four tries, then four more after the one Enter.
+        // Four tries, then four more after the one Enter, each four told once.
         assert_eq!(tries.get(), 8);
-        let text = String::from_utf8_lossy(&stderr);
-        assert_eq!(
-            text.matches("press Enter to try again").count(),
-            2,
-            "{text}"
-        );
-        assert!(!text.contains(value), "{text}");
+        assert_eq!(failures, 2);
     }
 
     #[test]
-    fn a_stop_gives_the_advice_of_its_phase() {
-        assert_eq!(stopped(&Phase::Checks).1, REFUSED);
-        let (line, code) = stopped(&Phase::Shown);
+    fn a_stop_gives_the_stopped_report_of_its_step() {
+        let at = |step, code| Phase::At {
+            step,
+            facts: Box::new(Facts::new("mintswarm-acme")),
+            code,
+        };
+        let (lines, code) = stopped(at(Step::Manifest, REFUSED));
+        assert_eq!(code, REFUSED);
+        assert_eq!(
+            lines[0],
+            "manifest: failed: stopped before GitHub's form was shown (stopped by a signal)"
+        );
+        assert_eq!(lines[1], "on GitHub: nothing was created");
+        let (lines, code) = stopped(at(Step::Redirect, FAILED));
         assert_eq!(code, FAILED);
-        assert!(line.contains("the page file is removed"), "{line}");
-        let delete = "delete the App at https://github.test/settings/apps/acme";
-        let (line, code) = stopped(&Phase::Created(unstored(delete)));
+        assert_eq!(
+            lines[0],
+            "redirect: failed: no redirect came from GitHub (stopped by a signal)"
+        );
+        let (lines, code) = stopped(Phase::Walk("mintswarm-acme".to_owned()));
         assert_eq!(code, FAILED);
-        assert!(line.contains("the secrets were not stored"), "{line}");
-        assert!(line.contains(delete), "{line}");
-        assert!(!line.contains("page file"), "{line}");
+        assert_eq!(
+            lines,
+            [
+                "stopped by a signal: mintswarm-acme is stored, but Device Flow is unconfirmed; run setup apps again to finish"
+            ]
+        );
     }
 
     #[test]
@@ -1319,6 +1603,13 @@ mod tests {
         ));
         assert!(matches!(pasted("  abc-1.2_x ", state), Pasted::Code(_)));
         assert!(matches!(pasted("not a code", state), Pasted::NotCode));
+        assert!(matches!(
+            pasted(
+                "http://127.0.0.1:8765/callback?code=a%2Fb&state=st4te",
+                state
+            ),
+            Pasted::Malformed
+        ));
         assert!(matches!(pasted("   ", state), Pasted::Blank));
         assert!(same("abc", "abc"));
         assert!(!same("abc", "abd"));
