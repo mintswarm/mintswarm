@@ -5262,7 +5262,7 @@ terms:
       It is declared by a migration's code-floor header and kept in the migration ledger's floor
       columns, and down refuses to revert across a row that has one.
     kind: "project"
-    see: ["migration ledger"]
+    see: ["migration ledger", "code-floor header"]
     not: ["floor"]
     refs: ["crates/core/src/migrations/ledger.rs"]
 
@@ -5347,3 +5347,23 @@ terms:
     kind: "project"
     see: ["code floor"]
     refs: ["docker/server/Dockerfile"]
+
+  - term: "code-floor header"
+    definition: >-
+      The header line '-- migrate: code-floor #N' of an up migration file, naming the merged
+      change N that is the migration's code floor. Apply resolves N on the plane source
+      repository and records the change, its merge commit and the repository in the migration
+      ledger's floor columns.
+    kind: "project"
+    see: ["code floor", "migration ledger", "plane source repository"]
+    refs: ["crates/core/src/migrations/tree.rs"]
+
+  - term: "code floor strict mode"
+    definition: >-
+      The opt-in mode of migrate and serve, switched on with --strict-code-floors, in which a
+      pending file whose code-floor header does not resolve to a merge commit refuses the whole
+      apply before any file runs. Without it, the file is applied and its migration ledger row
+      is recorded with no floor_commit.
+    kind: "project"
+    see: ["code-floor header", "code floor"]
+    refs: ["crates/core/src/migrations/apply.rs"]
