@@ -1,7 +1,7 @@
 //! `mintswarm-server project fields check` and `status` against a Postgres database and a fake
 //! GitHub: the field roles' records of a passing and a failing check, a role that is `off`, the
 //! rows `status` prints, and the settings-location checks: CODEOWNERS, the ruleset code-owner
-//! review, the fork warning and the roles each tracker serves, with the keeper's key in the test
+//! review, the fork warnings for settings and definitions and the roles each tracker serves, with the keeper's key in the test
 //! SecretStore and none of it in the output.
 
 #![cfg(feature = "pg-tests")]
@@ -394,6 +394,26 @@ async fn settings_on_a_forks_work_branch_give_a_warning_naming_the_parent() {
 }
 
 #[tokio::test]
+async fn definitions_on_a_forks_work_branch_give_a_warning_never_an_error() {
+    let world = World::new("mintswarm-settings", "").await;
+    world.fake.change_repo(REPO, |repo| {
+        repo.parent = Some("upstream/widgets".to_owned());
+    });
+    let (code, stdout, stderr) = world.check();
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    let warning = stdout
+        .lines()
+        .find(|line| line.starts_with("warning fork_definitions: "))
+        .unwrap_or_else(|| panic!("no definitions warning in {stdout}"));
+    assert!(warning.contains("upstream/widgets"), "{warning}");
+    assert!(
+        warning.contains("carries the definitions upstream"),
+        "{warning}"
+    );
+    assert!(!stdout.contains("error "), "{stdout}");
+}
+
+#[tokio::test]
 async fn a_fork_with_settings_on_another_ref_and_a_non_fork_give_no_fork_warning() {
     let world = World::new("mintswarm-settings", "").await;
     world.fake.change_repo(REPO, |repo| {
@@ -401,7 +421,8 @@ async fn a_fork_with_settings_on_another_ref_and_a_non_fork_give_no_fork_warning
     });
     let (code, stdout, stderr) = world.check();
     assert_eq!(code, Some(0), "{stdout}{stderr}");
-    assert!(!stdout.contains("warning fork"), "{stdout}");
+    assert!(!stdout.contains("warning fork: "), "{stdout}");
+    assert!(stdout.contains("warning fork_definitions: "), "{stdout}");
 
     let world = World::new("main", "").await;
     let (code, stdout, stderr) = world.check();
