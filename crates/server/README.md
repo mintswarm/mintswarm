@@ -392,7 +392,7 @@ Under the migration lock, right after the plan and before the descent gate and a
 
   In each, a column or constraint counts by its table or type, and names are compared as Postgres stores them, cut to 63 bytes.
 
-A narrowing in a file with the header, of an object the pending migrations create, or in a file at or below the cut-over, is applied. An added check or foreign key on a table that existed before the pending migrations is a warning line.
+A narrowing in a file with the header, of an object the pending migrations create, or in a file at or below the cut-over, is applied. A `DROP … CASCADE`, a `DROP OWNED` or a write to a system catalog also narrows the objects it reaches without naming them, and those always count as existing, so above the cut-over such a statement needs the header even when the pending migrations create its target. An added check or foreign key on a table that existed before the pending migrations is a warning line.
 
 ### The descent gate
 
@@ -431,7 +431,7 @@ It checks the migration tree on disk, under `--tree`, as the branch, against the
 - a code floor narrowing, a narrowing in a new up file of an object that existed at the merge base, in a file without a `code-floor` header, naming the file, the object and the header the file needs, `-- migrate: code-floor #N` with N the merged change that stopped using the object;
 - a `code-floor` header on a new up file that holds no code floor narrowing.
 
-The check validates only the `code-floor` header's presence and form, and resolves nothing: it runs offline through git. It requires the header on every new up file that holds a code floor narrowing, whatever its version, and a code floor narrowing whose file has the header passes. An object existing at the merge base includes one the base's migration files created conditionally, renamed or moved into place, or got implicitly, such as a primary key index or an identity sequence; a narrowing of an object the branch's new up files create, in any order, is a code floor narrowing only when the base brings the object, or the table or type holding it, into being too.
+The check validates only the `code-floor` header's presence and form, and resolves nothing: it runs offline through git. It requires the header on every new up file that holds a code floor narrowing, whatever its version, and a code floor narrowing whose file has the header passes. An object existing at the merge base includes one the base's migration files created conditionally, renamed or moved into place, or got implicitly, such as a primary key index or an identity sequence; a narrowing of an object the branch's new up files create, in any order, is a code floor narrowing only when the base brings the object, or the table or type holding it, into being too. A `DROP … CASCADE`, a `DROP OWNED` or a write to a system catalog also narrows the objects it reaches without naming them, which always count as existing at the merge base, so its file needs the header even when the branch creates its target.
 
 It warns on a new migration without a down, and on a statement of a new down that deletes or truncates rows when its up carries the header. Its notices are each check or foreign key a new up file adds to a table that existed at the merge base, and each enum value a new up file adds that no header declares, or whose value is not a lone plain literal. The order, the code floor rules and the enum rules need the planner, so they run only when no base file changed and the tree validation passes.
 
