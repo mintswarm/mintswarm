@@ -7,14 +7,17 @@
 //! [`validate`], and its pending migrations, with the base's migrations as the applied set, are
 //! put in the order [`plan`] gives. The interim narrowing rule runs over the pending up files in
 //! that order, no file may hold a grant or revoke, and the irreversible-enum header must name a
-//! value its file adds.
+//! value its file adds. The code floor rules run over the same pending up files with the base's
+//! up files: each code floor narrowing needs a code-floor header on its file, and a new up file
+//! with the header must hold a code floor narrowing. The check validates only the header's
+//! presence and form, and resolves nothing.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
 
 use super::ledger::{Drift, lines, plan, recorded};
-use super::narrowing::{self, Notice, Refusal, read};
+use super::narrowing::{self, CodeFloorNarrowing, Notice, Refusal, read};
 use super::sql::{Kind, LexError, Statement, Token, classify, split, word_at};
 use super::tree::{IrreversibleEnum, Migration, TreeError, validate};
 
@@ -83,6 +86,16 @@ pub enum CheckError {
         /// What the header declares.
         declared: IrreversibleEnum,
     },
+    /// A new up file holds a code floor narrowing, a narrowing of an object that existed at the
+    /// merge base, and has no code-floor header.
+    MissingCodeFloor(CodeFloorNarrowing),
+    /// A new up file has a code-floor header and holds no code floor narrowing.
+    UnneededCodeFloor {
+        /// The up file.
+        file: String,
+        /// The change number the header names.
+        change: i64,
+    },
 }
 
 impl fmt::Display for CheckError {
@@ -119,6 +132,20 @@ impl fmt::Display for CheckError {
                     "{file}: the irreversible-enum header declares {schema}.{type_name}.{value}, but the file adds no such value with a plain literal"
                 )
             }
+            Self::MissingCodeFloor(CodeFloorNarrowing {
+                file,
+                line,
+                statement,
+                narrowing,
+                object,
+            }) => write!(
+                f,
+                "{file}:{line}: {statement}: narrows {object} ({narrowing}), a code floor narrowing of an object that existed at the merge base; the file needs the header '-- migrate: code-floor #N', N the merged change that stopped using it"
+            ),
+            Self::UnneededCodeFloor { file, change } => write!(
+                f,
+                "{file}: the code-floor header names #{change}, but the file holds no code floor narrowing"
+            ),
         }
     }
 }
@@ -219,11 +246,13 @@ impl Error for BaseRefused {}
 /// It refuses a base file missing or changed on the branch, anything [`validate`] refuses on the
 /// branch, a drift from the base's migrations as applied, a narrowing the interim rule refuses
 /// over the pending up files in [`plan`] order, a grant or revoke in any up or down file, a file
-/// that cannot be split, and an irreversible-enum header naming a value its file does not add.
-/// It warns on a new migration without a down, and on a new down of a header's up file that
+/// that cannot be split, an irreversible-enum header naming a value its file does not add, a code
+/// floor narrowing in a pending up file without a code-floor header, and a code-floor header on a
+/// pending up file that holds no code floor narrowing. It warns on a new migration without a down, and on a new down of a header's up file that
 /// deletes or truncates rows. Its notices are the rule's advisories and each enum value a new up
-/// file adds that no header declares. The order, the narrowing rule and the enum rules need the
-/// plan, so they run only when the append-only rule and the validation find nothing.
+/// file adds that no header declares. The order, the narrowing rule, the code floor rules and the
+/// enum rules need the plan, so they run only when the append-only rule and the validation find
+/// nothing.
 pub fn check_against_base(
     base: &[(&str, &[u8])],
     branch: &[(&str, &[u8])],
@@ -294,6 +323,15 @@ pub fn check_against_base(
                     .notices
                     .extend(verdict.advisories.into_iter().map(CheckNotice::Advisory));
                 grant_scan(&branch_files, &mut statements, &mut check);
+                let base_ups: Vec<(&str, &str)> = base
+                    .iter()
+                    .filter(|(file, _)| file.ends_with(".up.sql"))
+                    .filter_map(|(file, bytes)| Some((*file, std::str::from_utf8(bytes).ok()?)))
+                    .collect();
+                let floors = narrowing::code_floor_narrowings(&base_ups, &texts);
+                for migration in &pending {
+                    code_floor_rules(migration, &floors, &statements, &mut check);
+                }
                 for migration in &pending {
                     enum_rules(migration, &statements, &mut check);
                 }
@@ -349,6 +387,35 @@ fn grant_scan<'a>(
                 statements.insert(file, split);
             }
         }
+    }
+}
+
+/// The code floor rules on a pending up file: each of its code floor narrowings needs a
+/// code-floor header, and a header needs a code floor narrowing. A file that cannot be split is
+/// refused by the grant scan already, so its header is not judged.
+fn code_floor_rules(
+    migration: &Migration,
+    floors: &[CodeFloorNarrowing],
+    statements: &BTreeMap<&str, Vec<Statement>>,
+    check: &mut BranchCheck,
+) {
+    let mut in_file = floors
+        .iter()
+        .filter(|floor| floor.file == migration.up)
+        .peekable();
+    match migration.code_floor {
+        None => check
+            .errors
+            .extend(in_file.cloned().map(CheckError::MissingCodeFloor)),
+        Some(change)
+            if in_file.peek().is_none() && statements.contains_key(migration.up.as_str()) =>
+        {
+            check.errors.push(CheckError::UnneededCodeFloor {
+                file: migration.up.clone(),
+                change,
+            });
+        }
+        Some(_) => {}
     }
 }
 
