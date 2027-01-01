@@ -5,7 +5,7 @@ use std::fmt;
 use std::future::Future;
 use std::time::Duration;
 
-use crate::ids::RevId;
+use crate::ids::{PrNumber, RevId};
 use crate::vcs::{BranchName, RepoPath};
 
 /// The code host of a project, of one of its repositories, or the kind of one of its trackers.
@@ -211,7 +211,8 @@ pub enum RepoReadError {
         retry_after: Option<Duration>,
     },
     /// The repository or its branch is missing or not shown to the credential, or the
-    /// credential is refused or lacks the permission to read it.
+    /// credential is refused or lacks the permission to read it. A change or a commit the
+    /// host does not show is this class too.
     Inaccessible,
     /// The branch name is not valid, as [`BranchName::is_valid`] reads it, so it is not sent.
     InvalidBranch,
@@ -311,6 +312,47 @@ pub trait RepoReads: Send + Sync {
         rev: &RevId,
         path: &RepoPath,
     ) -> impl Future<Output = Result<Option<Vec<u8>>, RepoReadError>> + Send;
+}
+
+/// Where a change stands on the host: merged, with the commit its merge made, or not merged.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MergeCommit {
+    /// The change is merged, and this is the commit its merge made on the base branch.
+    Merged(RevId),
+    /// The change is open, or closed without being merged.
+    NotMerged,
+}
+
+/// How one commit stands to another in the history the host shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ancestry {
+    /// The head commit is the base commit or descends from it.
+    Descends,
+    /// The head commit does not descend from the base commit: it is behind it, or the two
+    /// have diverged.
+    DoesNotDescend,
+}
+
+/// Reads of merged changes and commit ancestry in one hosted repository, without a clone.
+///
+/// Both reads fail closed: a change the host does not know, or a commit it does not show, is
+/// an error, never [`MergeCommit::NotMerged`] or [`Ancestry::Descends`].
+pub trait MergeReads: Send + Sync {
+    /// Whether the change `change` is merged, and the commit its merge made when it is. An
+    /// unknown change is [`RepoReadError::Inaccessible`].
+    fn merge_commit(
+        &self,
+        change: PrNumber,
+    ) -> impl Future<Output = Result<MergeCommit, RepoReadError>> + Send;
+
+    /// Whether commit `head` is commit `base` or descends from it. Both must be full commit
+    /// ids or the read fails with [`RepoReadError::InvalidRev`] before any request; a commit
+    /// the host does not show is [`RepoReadError::Inaccessible`].
+    fn ancestry(
+        &self,
+        head: &RevId,
+        base: &RevId,
+    ) -> impl Future<Output = Result<Ancestry, RepoReadError>> + Send;
 }
 
 #[cfg(test)]

@@ -462,7 +462,7 @@ fn head_error(error: ReadError) -> RepoReadError {
 /// and one that ran out on another transient failure is [`RepoReadError::Transport`]. A 401 or a
 /// 403 that is not a rate limit is a credential or permission fault, so it is
 /// [`RepoReadError::Inaccessible`].
-fn read_error(error: ReadError) -> RepoReadError {
+pub(crate) fn read_error(error: ReadError) -> RepoReadError {
     match error {
         ReadError::Exhausted(Exhausted {
             last: Failure::RateLimited { wait },

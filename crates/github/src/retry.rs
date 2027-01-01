@@ -72,7 +72,8 @@ impl sealed::Sealed for crate::rest::Http {}
 pub(crate) struct Request<'a> {
     pub method: Method,
     pub path: &'a str,
-    pub token: &'a Token,
+    /// The bearer token, or `None` for a request sent without a credential.
+    pub token: Option<&'a Token>,
     pub body: Option<&'a Value>,
     pub if_none_match: Option<&'a str>,
 }
@@ -202,6 +203,17 @@ impl<T: Transport> Retrying<T> {
         token: &Token,
         if_none_match: Option<&str>,
     ) -> Result<Reply, Exhausted> {
+        self.get_as(path, Some(token), if_none_match).await
+    }
+
+    /// A GET like [`get`](Self::get), sent with `token` when one is given and with no
+    /// `Authorization` header when it is `None`.
+    pub(crate) async fn get_as(
+        &self,
+        path: &str,
+        token: Option<&Token>,
+        if_none_match: Option<&str>,
+    ) -> Result<Reply, Exhausted> {
         let request = Request {
             method: Method::GET,
             path,
@@ -225,7 +237,7 @@ impl<T: Transport> Retrying<T> {
         let request = Request {
             method: Method::PUT,
             path,
-            token,
+            token: Some(token),
             body: Some(body),
             if_none_match: None,
         };
@@ -245,7 +257,7 @@ impl<T: Transport> Retrying<T> {
         let request = Request {
             method: Method::PUT,
             path,
-            token,
+            token: Some(token),
             body: Some(body),
             if_none_match: None,
         };
@@ -258,7 +270,7 @@ impl<T: Transport> Retrying<T> {
         let request = Request {
             method: Method::DELETE,
             path,
-            token,
+            token: Some(token),
             body: None,
             if_none_match: None,
         };
@@ -279,7 +291,7 @@ impl<T: Transport> Retrying<T> {
         let request = Request {
             method: Method::DELETE,
             path,
-            token,
+            token: Some(token),
             body,
             if_none_match: None,
         };
@@ -297,7 +309,7 @@ impl<T: Transport> Retrying<T> {
         let request = Request {
             method: Method::POST,
             path,
-            token,
+            token: Some(token),
             body: Some(body),
             if_none_match: None,
         };
@@ -316,7 +328,7 @@ impl<T: Transport> Retrying<T> {
         let request = Request {
             method: Method::PATCH,
             path,
-            token,
+            token: Some(token),
             body: Some(body),
             if_none_match: None,
         };
@@ -336,7 +348,7 @@ impl<T: Transport> Retrying<T> {
         let request = Request {
             method: Method::POST,
             path,
-            token,
+            token: Some(token),
             body: Some(body),
             if_none_match: None,
         };
@@ -362,7 +374,7 @@ impl<T: Transport> Retrying<T> {
         let request = Request {
             method: Method::POST,
             path,
-            token,
+            token: Some(token),
             body: Some(body),
             if_none_match: None,
         };
@@ -386,7 +398,7 @@ impl<T: Transport> Retrying<T> {
         let request = Request {
             method: Method::PATCH,
             path,
-            token,
+            token: Some(token),
             body: Some(body),
             if_none_match: None,
         };

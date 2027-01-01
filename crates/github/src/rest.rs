@@ -162,16 +162,12 @@ fn send_failure(error: &reqwest::Error) -> Failure {
 }
 
 impl Transport for Http {
-    /// Sends one request with the caller's token, a JSON body if any, and `If-None-Match` if an
+    /// Sends one request with the caller's token, if any, a JSON body if any, and `If-None-Match` if an
     /// ETag is given. Only a failure to send or to read the body is a [`Failure`] here; statuses
     /// are the layer's and the caller's to classify. A header or URL that cannot be built means
     /// nothing was sent and nothing would be on another attempt, a [`Failure::Request`].
     async fn send(&self, request: &Request<'_>) -> Attempt {
         let endpoint = request.endpoint();
-        let mut authorization =
-            HeaderValue::from_str(&format!("Bearer {}", request.token.expose()))
-                .map_err(|_| Failure::Request)?;
-        authorization.set_sensitive(true);
         let mut headers = HeaderMap::new();
         headers.insert(
             ACCEPT,
@@ -182,7 +178,12 @@ impl Transport for Http {
             HeaderValue::from_static("2022-11-28"),
         );
         headers.insert(USER_AGENT, HeaderValue::from_static("mintswarm"));
-        headers.insert(AUTHORIZATION, authorization);
+        if let Some(token) = request.token {
+            let mut authorization = HeaderValue::from_str(&format!("Bearer {}", token.expose()))
+                .map_err(|_| Failure::Request)?;
+            authorization.set_sensitive(true);
+            headers.insert(AUTHORIZATION, authorization);
+        }
         if let Some(etag) = request.if_none_match {
             headers.insert(
                 IF_NONE_MATCH,
@@ -345,7 +346,7 @@ mod tests {
         let request = Request {
             method: Method::GET,
             path,
-            token: &token,
+            token: Some(&token),
             body: None,
             if_none_match: None,
         };

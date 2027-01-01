@@ -102,6 +102,9 @@
 //! and dismissals with their ids and times, and [`GitHubReads::read_merged_change`] reads the
 //! merged pull request a commit came from, with its opener, its merger and its reviews at the
 //! merge, as a [`MergedChange`](mintswarm_domain::auth::MergedChange).
+//! [`GitHubMergeReads`] answers [`MergeReads`](mintswarm_domain::hosting::MergeReads) for one
+//! repository, the merge commit of a merged pull request and whether one commit descends from
+//! another, with a token of its own or with no credential at all.
 //! [`EditHistoryReads`] reads the edit history of its body or of a comment on it through
 //! read-only GraphQL queries, as
 //! [`EditHistory`](mintswarm_domain::cla::EditHistory): each edit's editor and time, whether the
@@ -212,6 +215,7 @@ mod label_setters;
 mod labels;
 mod limit;
 mod membership;
+mod merge_reads;
 mod merged_change;
 mod merges;
 mod meter;
@@ -286,6 +290,7 @@ pub use label_events::LabelEventReads;
 pub use labels::LabelWrites;
 pub use limit::{CONTENT_PER_HOUR, CONTENT_PER_MINUTE, ContentLimiter};
 pub use membership::{Membership, MembershipReads};
+pub use merge_reads::GitHubMergeReads;
 pub use merged_change::CommitPull;
 pub use merges::{MergeClient, MergeError};
 pub use meter::{CORE_RESOURCE, GRAPHQL_RESOURCE, Meter, Metered, Quota};
