@@ -129,9 +129,12 @@ fn a_valid_branch_exits_zero_and_prints_its_new_files_in_version_order() {
     );
 }
 
+/// A change made to a repository's tree on disk.
+type Edit = fn(&Repository);
+
 #[test]
 fn an_edited_deleted_or_renamed_base_file_exits_one_naming_it() {
-    let edits: [(&str, fn(&Repository)); 4] = [
+    let edits: [(&str, Edit); 4] = [
         ("edited up", |repository| {
             repository.write(
                 &up("20260101000000", "t1"),
