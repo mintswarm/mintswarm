@@ -5328,3 +5328,13 @@ terms:
     see: ["human call", "approving outcome"]
     not: ["held interaction"]
     refs: ["docs/architecture/control-api.md#writes"]
+
+  - term: "plane source repository"
+    definition: >-
+      The repository, owner/name, that mintswarm-server itself is built from, named in the
+      plane's settings with mintswarm/mintswarm as its default and read through the hosting
+      integration, optionally with a token of its own, for merge commits and commit ancestry.
+    kind: "project"
+    see: ["code floor", "migration ledger"]
+    not: ["source tracker"]
+    refs: ["crates/config/src/plane.rs"]
