@@ -128,9 +128,15 @@ fn retries() -> RetrySettings {
     }
 }
 
-fn writer() -> PullFactWriter {
+/// The instance id of the plane process the tests' executors run as, unless a test names another.
+const INSTANCE: &str = "0190a9b8-0000-7000-8000-000000000001";
+/// Another plane process's instance id, as after a restart or on a second instance.
+const OTHER_INSTANCE: &str = "0190a9b8-0000-7000-8000-000000000003";
+
+/// The fact writer of the plane process `instance`.
+fn writer(instance: &str) -> PullFactWriter {
     PullFactWriter {
-        origin: plane_origin("0190a9b8-0000-7000-8000-000000000001", "plane-host"),
+        origin: plane_origin(instance, "plane-host"),
         factory: vec![login(BEE), login(KEEPER)],
     }
 }
@@ -332,6 +338,12 @@ impl World {
     /// An executor running `reconcile_pull` on a queue of its own, with the fact writer when
     /// `facts` is set.
     fn executor(&self, facts: bool) -> PlaneExecutor {
+        self.executor_as(facts.then_some(INSTANCE))
+    }
+
+    /// An executor running `reconcile_pull` on a queue of its own, writing facts as the plane
+    /// process `instance` when one is given.
+    fn executor_as(&self, instance: Option<&str>) -> PlaneExecutor {
         let queue = PgJobQueue::new(pool_on(&self.db));
         let handler = ReconcilePull::new(
             queue.clone(),
@@ -339,10 +351,9 @@ impl World {
             self.admission.clone(),
             HashMap::from([(project(), "O/R".to_owned())]),
         );
-        let handler = if facts {
-            handler.with_facts(writer())
-        } else {
-            handler
+        let handler = match instance {
+            Some(instance) => handler.with_facts(writer(instance)),
+            None => handler,
         };
         let mut handlers = Handlers::new();
         handlers.insert(Kind::Job(JobKind::ReconcilePull), Arc::new(handler));
@@ -548,6 +559,32 @@ async fn reconciling_again_stores_no_second_pr_opened() {
     let opened = world.opened_of(4).await;
     assert_eq!(opened.len(), 1, "{opened:?}");
     assert_eq!(world.every().await.len(), 1);
+}
+
+#[tokio::test]
+async fn another_plane_instance_reconciling_again_stores_no_second_row() {
+    let world = World::new().await;
+    world.full(4).await;
+    world.tracker.add_pull(merged(40, "mintswarm/4-x", BEE));
+    world.tracker.add_pull(revert(41, 40, "mintswarm/4-x"));
+    let first = world.executor_as(Some(INSTANCE));
+    world.reconcile(40).await;
+    world.reconcile(41).await;
+    drop(first);
+    assert_eq!(world.every().await.len(), 2, "pr_opened and pr_reverted");
+
+    // A restarted or second plane process writes other bytes for the same facts.
+    world.tracker.add_pull(PullDetail {
+        title: "Retitled".to_owned(),
+        ..merged(40, "mintswarm/4-x", BEE)
+    });
+    let _second = world.executor_as(Some(OTHER_INSTANCE));
+    world.reconcile(40).await;
+    world.reconcile(41).await;
+    assert_eq!(world.opened_of(4).await.len(), 1);
+    assert_eq!(world.reverted_of(4).await.len(), 1);
+    let every = world.every().await;
+    assert_eq!(every.len(), 2, "{every:?}");
 }
 
 #[tokio::test]

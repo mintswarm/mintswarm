@@ -38,9 +38,10 @@
 //!    linked item at the pull request's `created_at`, and `pr_reverted` on the reverted pull
 //!    request's item at this pull request's `merged_at`, with `revert_pr` this pull request.
 //!    Each is built on every run and only on its own item, never on the job's number, the pull
-//!    request's; a pull request with no item for a fact builds none. They are returned in the
-//!    completion, appended in the queue's locked transaction, so a rerun's identical bytes are
-//!    stored once.
+//!    request's; a pull request with no item for a fact builds none. The locked transaction
+//!    also reads the fact ids stored on those items, and a fact whose id is stored already is
+//!    left out, so a rerun stores no second row whichever plane instance runs it. The rest are
+//!    returned in the completion, appended in the queue's locked transaction.
 //!
 //! 4. **The reviews, after the write commits.** With the engine's [`ReviewedCalls`] and a row
 //!    linked to an item, [`observed::observe`] ends the item's open `approve_pr` call for the
@@ -66,12 +67,13 @@
 //! out of retries is re-opened [`PENDING_RETRY`] later. Until #1253 wires the engine writer in,
 //! [`ReconcilePull::new`] leaves the hook unset and step 4 does not run.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use mintswarm_domain::facts::Item;
+use mintswarm_domain::facts::ids::FactId;
+use mintswarm_domain::facts::{Fact, Item};
 use mintswarm_domain::hosting::{CodeOwnersFile, RepoReadError, RepoReads};
 use mintswarm_domain::ids::{IssueNumber, PrNumber, ProjectId, RevId};
 use mintswarm_domain::item_dag::pull::{self, PullFacts, PullKey, PullRow, pull_diff};
@@ -87,7 +89,7 @@ use mintswarm_proto::job::queue::{
     AttemptFailure, Job, JobScope, NewJob, NewJobScope, ServiceScope,
 };
 use mintswarm_proto::job::v1::{Executor, JobKind};
-use mintswarm_proto::otlp::Export;
+use mintswarm_proto::otlp::{self, Export};
 use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 use serde_json::{Value, json};
 
@@ -97,9 +99,10 @@ use super::pull_facts::{self, PullFactWriter, reverted_pr};
 use super::review_requests::{self, PullWriteError, RequestInputs};
 use crate::executor::facts::node_item;
 use crate::executor::{Done, HandlerFailure, HandlerFuture, PlaneJobHandler};
+use crate::facts::{PgFacts, PgFactsError};
 use crate::item_dag::postgres::PgTrackedItems;
 use crate::item_dag::{Mark, PullWrite, TrackedItems, TrackedItemsError};
-use crate::queue::PgJobQueue;
+use crate::queue::{LimitedClient, PgJobQueue};
 use crate::state_sync::queue::PENDING_RETRY;
 use crate::tracker::{ReadFailure, ReadFailureKind, attempt_failure};
 use crate::watch::item_events::Changes;
@@ -349,6 +352,8 @@ struct WriteOutcome {
     /// The fact item of the node row the reverted pull request's head branch names, when the
     /// pull request reverts one and that row is full.
     reverted_item: Option<Item>,
+    /// The fact ids already stored on those items, read in the same transaction.
+    recorded: HashSet<FactId>,
 }
 
 impl<R: PullReads + 'static> ReconcilePull<R> {
@@ -469,7 +474,7 @@ impl<R: PullReads + 'static> ReconcilePull<R> {
             .await
             .map_err(|_| AttemptFailure::failed())?;
         let result = async {
-            let written = write(
+            let mut written = write(
                 &mut PgTrackedItems::new(&tx),
                 &key,
                 own,
@@ -478,6 +483,9 @@ impl<R: PullReads + 'static> ReconcilePull<R> {
                 reverted_branch.as_deref(),
             )
             .await?;
+            if self.facts.is_some() {
+                written.recorded = recorded(tx.client(), &written).await?;
+            }
             let requests = review_requests::write_in(&tx, &key, inputs).await?;
             Ok::<_, PullWriteError>((written, requests))
         }
@@ -543,9 +551,9 @@ impl<R: PullReads + 'static> ReconcilePull<R> {
         let (Some(writer), Some(opened)) = (self.facts.as_deref(), opened) else {
             return Vec::new();
         };
-        let mut facts = Vec::new();
+        let mut built = Vec::new();
         if let Some(item) = &written.fact_item {
-            facts.extend(pull_facts::pr_opened(
+            built.extend(pull_facts::pr_opened(
                 writer,
                 item.clone(),
                 key.number(),
@@ -554,7 +562,7 @@ impl<R: PullReads + 'static> ReconcilePull<R> {
             ));
         }
         if let (Some(item), Some(reverted)) = (&written.reverted_item, &opened.reverted) {
-            facts.extend(pull_facts::pr_reverted(
+            built.extend(pull_facts::pr_reverted(
                 writer,
                 item.clone(),
                 &reverted.number,
@@ -563,7 +571,15 @@ impl<R: PullReads + 'static> ReconcilePull<R> {
                 opened.merged_at.as_deref(),
             ));
         }
-        facts
+        built
+            .into_iter()
+            .filter(|export| {
+                otlp::decode(export)
+                    .ok()
+                    .and_then(|fact| fact.fact_id())
+                    .is_none_or(|id| !written.recorded.contains(&id))
+            })
+            .collect()
     }
 
     /// The tracker reads of `key`, outside any lock.
@@ -676,6 +692,7 @@ async fn write(
                 item: None,
                 fact_item: None,
                 reverted_item: None,
+                recorded: HashSet::new(),
             });
         }
         Read::Facts { facts, .. } => *facts,
@@ -730,7 +747,39 @@ async fn write(
         item: linked,
         fact_item,
         reverted_item,
+        recorded: HashSet::new(),
     })
+}
+
+/// The fact ids stored on the items of `written`'s facts, read on `client`, the locked
+/// transaction's connection: a fact whose id one of them holds is not returned again, whichever
+/// plane instance stored it.
+async fn recorded(
+    client: &LimitedClient,
+    written: &WriteOutcome,
+) -> Result<HashSet<FactId>, TrackedItemsError> {
+    let mut keys = Vec::new();
+    for item in [&written.fact_item, &written.reverted_item]
+        .into_iter()
+        .flatten()
+    {
+        if !keys.contains(item.key()) {
+            keys.push(item.key().clone());
+        }
+    }
+    let mut recorded = HashSet::new();
+    for key in &keys {
+        let facts = PgFacts::item_in(client, key)
+            .await
+            .map_err(|error| match error {
+                PgFactsError::Query(error) => TrackedItemsError::Postgres(error),
+                PgFactsError::Unanswered(error) => TrackedItemsError::Unanswered(error),
+                PgFactsError::Pool(error) => TrackedItemsError::Pool(error),
+                other => TrackedItemsError::Invalid(other.to_string()),
+            })?;
+        recorded.extend(facts.iter().filter_map(Fact::fact_id));
+    }
+    Ok(recorded)
 }
 
 /// The full node row in `own` of the item the head branch `branch` names, in `key`'s project,
