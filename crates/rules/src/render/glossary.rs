@@ -54,7 +54,8 @@ fn base_entries(files: &[Item]) -> Option<Vec<Entry>> {
     Some(entries)
 }
 
-fn kind_name(kind: TermKind) -> &'static str {
+/// The name of `kind` as the glossary writes it: `domain` or `project`.
+pub fn kind_name(kind: TermKind) -> &'static str {
     match kind {
         TermKind::Domain => "domain",
         TermKind::Project => "project",
@@ -66,31 +67,125 @@ fn spans<'a>(items: impl Iterator<Item = &'a str>) -> String {
     items.map(span).collect::<Vec<_>>().join(", ")
 }
 
-/// What a changed entry gains and loses in one list: `; gains <name> …` and `; loses <name> …`,
-/// each left out when empty.
-fn gained_and_lost(name: &str, new: &[Line], old: &[Line]) -> String {
-    let mut out = String::new();
-    let gained: Vec<&str> = new
-        .iter()
+/// The items of `new` that `old` lacks, in their order.
+fn gained<'a>(new: &'a [Line], old: &[Line]) -> Vec<&'a str> {
+    new.iter()
         .filter(|item| !old.contains(item))
         .map(Line::as_str)
-        .collect();
-    let lost: Vec<&str> = old
-        .iter()
-        .filter(|item| !new.contains(item))
-        .map(Line::as_str)
-        .collect();
-    if !gained.is_empty() {
-        out.push_str(&format!("; gains {name} {}", spans(gained.into_iter())));
-    }
-    if !lost.is_empty() {
-        out.push_str(&format!("; loses {name} {}", spans(lost.into_iter())));
-    }
-    out
+        .collect()
 }
 
-/// The Changes row of `entry`, which replaces `old`.
-fn change_row(entry: &Entry, old: &Entry) -> String {
+/// A plan's glossary changes against the glossary at the base commit, as the auto-approval
+/// comment and the approval packages list them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Listing {
+    /// The plan's frontmatter does not read.
+    UnusablePlan,
+    /// The plan proposes no change: its `glossary` key lists nothing, or is absent on a failed
+    /// plan.
+    NoChanges,
+    /// The glossary at the base commit cannot be read.
+    UnusableGlossary,
+    /// The rows of the changes, each group in the order the plan gives it.
+    Changes {
+        /// The entries whose term the glossary does not hold, in the order of `terms`.
+        adds: Vec<Entry>,
+        /// The entries that replace one the glossary holds, in the order of `terms`.
+        changes: Vec<Change>,
+        /// The terms to delete, in the order of `remove`.
+        removes: Vec<Removal>,
+    },
+}
+
+/// An entry of the plan that replaces one the glossary holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Change {
+    /// The plan's entry.
+    pub entry: Entry,
+    /// The entry it replaces, the first the glossary holds under the same term, ignoring case.
+    pub old: Entry,
+}
+
+impl Change {
+    /// For each list a change compares, `aliases`, `see`, `not` and `replaces` in that order,
+    /// its name, the items the entry gains and the items it loses, each in their order.
+    pub fn lists(&self) -> [(&'static str, Vec<&str>, Vec<&str>); 4] {
+        let (new, old) = (&self.entry, &self.old);
+        [
+            ("aliases", &new.aliases, &old.aliases),
+            ("see", &new.see, &old.see),
+            ("not", &new.not, &old.not),
+            ("replaces", &new.replaces, &old.replaces),
+        ]
+        .map(|(name, new, old)| (name, gained(new, old), gained(old, new)))
+    }
+}
+
+/// A term the plan deletes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Removal {
+    /// The term as the plan writes it.
+    pub term: Line,
+    /// The entry it deletes, or `None` when the glossary does not hold the term.
+    pub old: Option<Entry>,
+}
+
+/// The listing of the glossary changes of the stage artefact `document` (a plan, an analysis or a
+/// design) against the glossary files at the base commit, `None` when they could not be read.
+/// The frontmatter is read first, then the changes, then the glossary, so a plan that proposes
+/// nothing never needs the glossary.
+pub fn listing(document: &[u8], base: Option<&[Item]>) -> Listing {
+    let Some(document) = std::str::from_utf8(document)
+        .ok()
+        .and_then(|text| crate::frontmatter::read(text).ok())
+    else {
+        return Listing::UnusablePlan;
+    };
+    let Some(changes) = document
+        .frontmatter
+        .glossary()
+        .filter(|changes| !changes.is_empty())
+    else {
+        return Listing::NoChanges;
+    };
+    let Some(entries) = base.and_then(base_entries) else {
+        return Listing::UnusableGlossary;
+    };
+    let find = |term: &str| {
+        entries
+            .iter()
+            .find(|entry| key(entry.term.as_str()) == key(term))
+            .cloned()
+    };
+    let mut adds = Vec::new();
+    let mut changed = Vec::new();
+    for entry in &changes.terms {
+        match find(entry.term.as_str()) {
+            None => adds.push(entry.clone()),
+            Some(old) => changed.push(Change {
+                entry: entry.clone(),
+                old,
+            }),
+        }
+    }
+    let removes = changes
+        .remove
+        .iter()
+        .map(|term| Removal {
+            term: term.clone(),
+            old: find(term.as_str()),
+        })
+        .collect();
+    Listing::Changes {
+        adds,
+        changes: changed,
+        removes,
+    }
+}
+
+/// The Changes row of `change`.
+fn change_row(change: &Change) -> String {
+    let (entry, old) = (&change.entry, &change.old);
     let mut row = format!(
         "- **Changes:** {} ({}): {}; was {}",
         span(entry.term.as_str()),
@@ -101,73 +196,55 @@ fn change_row(entry: &Entry, old: &Entry) -> String {
     if entry.kind != old.kind {
         row.push_str(&format!("; kind was {}", kind_name(old.kind)));
     }
-    for (name, new, previous) in [
-        ("aliases", &entry.aliases, &old.aliases),
-        ("see", &entry.see, &old.see),
-        ("not", &entry.not, &old.not),
-        ("replaces", &entry.replaces, &old.replaces),
-    ] {
-        row.push_str(&gained_and_lost(name, new, previous));
+    for (name, gained, lost) in change.lists() {
+        if !gained.is_empty() {
+            row.push_str(&format!("; gains {name} {}", spans(gained.into_iter())));
+        }
+        if !lost.is_empty() {
+            row.push_str(&format!("; loses {name} {}", spans(lost.into_iter())));
+        }
     }
     row
 }
 
 /// The glossary part of the auto-approval comment for the plan `plan`, against the glossary
-/// files at the base commit, `None` when they could not be read: [`NO_CHANGES`],
-/// [`UNUSABLE_PLAN`], [`UNUSABLE_GLOSSARY`], or [`HEADING`], a blank line and one row per
-/// change. The rows are the Adds in the order of `terms`, then the Changes, then the Removes in
-/// the order of `remove`; model text in them is in code spans.
+/// files at the base commit, `None` when they could not be read, rendered from its
+/// [`listing`]: [`NO_CHANGES`], [`UNUSABLE_PLAN`], [`UNUSABLE_GLOSSARY`], or [`HEADING`], a
+/// blank line and one row per change. The rows are the Adds in the order of `terms`, then the
+/// Changes, then the Removes in the order of `remove`; model text in them is in code spans.
 pub fn glossary_part(plan: &[u8], base: Option<&[Item]>) -> Vec<String> {
     let one = |line: &str| vec![line.to_owned()];
-    let Some(document) = std::str::from_utf8(plan)
-        .ok()
-        .and_then(|text| crate::frontmatter::read(text).ok())
-    else {
-        return one(UNUSABLE_PLAN);
+    let (adds, changes, removes) = match listing(plan, base) {
+        Listing::UnusablePlan => return one(UNUSABLE_PLAN),
+        Listing::NoChanges => return one(NO_CHANGES),
+        Listing::UnusableGlossary => return one(UNUSABLE_GLOSSARY),
+        Listing::Changes {
+            adds,
+            changes,
+            removes,
+        } => (adds, changes, removes),
     };
-    let Some(changes) = document
-        .frontmatter
-        .glossary()
-        .filter(|changes| !changes.is_empty())
-    else {
-        return one(NO_CHANGES);
-    };
-    let Some(entries) = base.and_then(base_entries) else {
-        return one(UNUSABLE_GLOSSARY);
-    };
-    let find = |term: &str| {
-        entries
-            .iter()
-            .find(|entry| key(entry.term.as_str()) == key(term))
-    };
-    let mut adds = Vec::new();
-    let mut changed = Vec::new();
-    for entry in &changes.terms {
-        match find(entry.term.as_str()) {
-            None => adds.push(format!(
-                "- **Adds:** {} ({}): {}",
-                span(entry.term.as_str()),
-                kind_name(entry.kind),
-                span(&entry.definition)
-            )),
-            Some(old) => changed.push(change_row(entry, old)),
-        }
-    }
-    let removes = changes.remove.iter().map(|term| match find(term.as_str()) {
+    let mut lines = vec![HEADING.to_owned(), String::new()];
+    lines.extend(adds.iter().map(|entry| {
+        format!(
+            "- **Adds:** {} ({}): {}",
+            span(entry.term.as_str()),
+            kind_name(entry.kind),
+            span(&entry.definition)
+        )
+    }));
+    lines.extend(changes.iter().map(change_row));
+    lines.extend(removes.iter().map(|removal| match &removal.old {
         Some(old) => format!(
             "- **Removes:** {}: {}",
-            span(term.as_str()),
+            span(removal.term.as_str()),
             span(&old.definition)
         ),
         None => format!(
             "- **Removes:** {}: not in the glossary at the base commit",
-            span(term.as_str())
+            span(removal.term.as_str())
         ),
-    });
-    let mut lines = vec![HEADING.to_owned(), String::new()];
-    lines.extend(adds);
-    lines.extend(changed);
-    lines.extend(removes);
+    }));
     lines
 }
 
@@ -272,5 +349,35 @@ mod tests {
                 "- **Removes:** `steward`: not in the glossary at the base commit",
             ]
         );
+    }
+
+    #[test]
+    fn the_listing_holds_the_rows_the_part_renders() {
+        let plan = plan_with(
+            "{terms: [{term: Bee, definition: Pushes branches., kind: domain, aliases: [the bee], \
+             see: [keeper]}], remove: [steward]}",
+        );
+        let base = vec![Item::new(
+            FILE,
+            b"terms:\n  - {term: bee, definition: Pushes., kind: project, see: [floor]}\n".to_vec(),
+        )];
+        let Listing::Changes {
+            adds,
+            changes,
+            removes,
+        } = listing(plan.as_bytes(), Some(&base))
+        else {
+            panic!("not a listing of changes");
+        };
+        assert!(adds.is_empty());
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].old.definition, "Pushes.");
+        let lists = changes[0].lists();
+        assert_eq!(lists[0], ("aliases", vec!["the bee"], vec![]));
+        assert_eq!(lists[1], ("see", vec!["keeper"], vec!["floor"]));
+        assert_eq!(removes.len(), 1);
+        assert_eq!(removes[0].term.as_str(), "steward");
+        assert!(removes[0].old.is_none());
+        assert_eq!(listing(plan.as_bytes(), None), Listing::UnusableGlossary);
     }
 }
