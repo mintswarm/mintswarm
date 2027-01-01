@@ -47,9 +47,12 @@ impl GitHubReads {
     }
 
     /// The permissions a token for [`GitHubReads::read_issue_types`] asks for: reading the
-    /// organisation's issue types.
+    /// organisation's issue types and the repository's metadata. `issue_types` is an
+    /// organisation permission; `metadata`, a repository permission, makes the
+    /// repository-scoped mint's reply name the repository. Without it GitHub's reply carries no
+    /// `repositories` list and the token client refuses the token.
     pub fn issue_type_permissions() -> Permissions {
-        Permissions::read(["issue_types"])
+        Permissions::read(["issue_types", "metadata"])
     }
 
     /// The permissions a token for [`GitHubReads::read_fork_parent`] asks for: reading the
