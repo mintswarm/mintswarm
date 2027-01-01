@@ -49,13 +49,12 @@ impl GitHubMergeReads {
         repository: &str,
         token: Option<Token>,
     ) -> Result<Self, ClientError> {
-        let (owner, repo) =
-            repository
-                .split_once('/')
-                .ok_or_else(|| ClientError::InvalidName {
-                    what: "repository",
-                    value: repository.to_owned(),
-                })?;
+        let (owner, repo) = repository
+            .split_once('/')
+            .ok_or_else(|| ClientError::InvalidName {
+                what: "repository",
+                value: repository.to_owned(),
+            })?;
         Ok(Self {
             reads: GitHubReads::plain(api_base, owner, repo)?,
             token,
