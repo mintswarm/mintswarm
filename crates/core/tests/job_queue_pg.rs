@@ -1,8 +1,10 @@
 //! The job queue in Postgres: the migration's tables, and `PgJobQueue`'s primitives against a
 //! real database: successors written by `complete`, blocking by failed and cancelled jobs,
 //! cycles, fences, work items deleted with their last job, the attempt log, the one clock and
-//! refused jobs. The revision facts' migration is refused on a database that has its table
-//! already, and the operator's undo file makes it apply there.
+//! refused jobs. Postgres refuses the revision facts' migration on a database whose
+//! `run_revisions` holds a row, and the operator's undo file makes it apply there. The
+//! `notice_kind` and `user_action_echoes` migrations apply headerless, below the code floor
+//! cut-over.
 //!
 //! Runs only with `--features pg-tests` and a local Postgres or container image.
 
@@ -12,7 +14,7 @@ use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime};
 
 use deadpool_postgres::{Manager, Pool, Runtime};
-use mintswarm_core::migrations::{self, ApplyError};
+use mintswarm_core::migrations::{self, ApplyError, CODE_FLOOR_CUT_OVER};
 use mintswarm_core::queue::{JobReads, JobSelect, PgJobQueue, PgJobQueueError};
 use mintswarm_core::testing::merge_reads::unscripted_floors;
 use mintswarm_core::testing::pg::{self, TestDatabase};
@@ -3508,7 +3510,7 @@ async fn the_revision_facts_migration_reverts_to_the_tree_before_it() {
 }
 
 #[tokio::test]
-async fn the_narrowing_rule_refuses_the_revision_facts_where_the_table_exists() {
+async fn postgres_refuses_the_revision_facts_where_run_revisions_holds_a_row() {
     let (db, admin) = migrated_before(REVISION_FACTS).await;
     admin
         .batch_execute(&format!(
@@ -3544,20 +3546,15 @@ async fn the_narrowing_rule_refuses_the_revision_facts_where_the_table_exists() 
     );
     assert_eq!(before.2.len(), 1);
 
-    // In the tree that ends with the facts every refusal is theirs. The rule may refuse a later
-    // migration of the embedded tree too.
+    // The migration is the first pending one in both trees, so it is the one that fails, and
+    // Postgres rolls it back.
     let through = tree_through(REVISION_FACTS);
-    for (tree, only) in [(&through[..], true), (migrations::embedded(), false)] {
+    for tree in [&through[..], migrations::embedded()] {
         let refused = migrations::apply(db.config(), tree, &unscripted_floors()).await;
-        let Err(ApplyError::Narrowing { refusals }) = refused else {
-            panic!("the narrowing rule refuses the migration, not {refused:?}");
+        let Err(ApplyError::Failed { file, .. }) = refused else {
+            panic!("Postgres refuses the migration, not {refused:?}");
         };
-        let theirs = refusals
-            .iter()
-            .filter(|refusal| refusal.to_string().contains(REVISION_FACTS))
-            .count();
-        assert!(theirs > 0, "{refusals:?}");
-        assert!(!only || theirs == refusals.len(), "{refusals:?}");
+        assert!(file.contains(REVISION_FACTS), "{file}");
         let after = (
             catalog(&admin).await,
             ledger(&admin).await,
@@ -3590,7 +3587,7 @@ async fn the_run_tables_migration_reverts_to_the_tree_before_it() {
 }
 
 #[tokio::test]
-async fn the_narrowing_rule_refuses_the_run_tables_where_the_table_exists() {
+async fn postgres_refuses_the_run_tables_where_run_revisions_holds_a_row() {
     let (db, admin) = migrated_before(RUN_TABLES).await;
     admin
         .batch_execute(&format!(
@@ -3627,19 +3624,15 @@ async fn the_narrowing_rule_refuses_the_run_tables_where_the_table_exists() {
     );
     assert_eq!(before.2.len(), 1);
 
-    // In the tree that ends with the run tables every refusal is theirs.
+    // The migration is the first pending one in both trees, so it is the one that fails, and
+    // Postgres rolls it back.
     let through = tree_through(RUN_TABLES);
-    for (tree, only) in [(&through[..], true), (migrations::embedded(), false)] {
+    for tree in [&through[..], migrations::embedded()] {
         let refused = migrations::apply(db.config(), tree, &unscripted_floors()).await;
-        let Err(ApplyError::Narrowing { refusals }) = refused else {
-            panic!("the narrowing rule refuses the migration, not {refused:?}");
+        let Err(ApplyError::Failed { file, .. }) = refused else {
+            panic!("Postgres refuses the migration, not {refused:?}");
         };
-        let theirs = refusals
-            .iter()
-            .filter(|refusal| refusal.to_string().contains(RUN_TABLES))
-            .count();
-        assert!(theirs > 0, "{refusals:?}");
-        assert!(!only || theirs == refusals.len(), "{refusals:?}");
+        assert!(file.contains(RUN_TABLES), "{file}");
         let after = (
             catalog(&admin).await,
             ledger(&admin).await,
@@ -3647,6 +3640,75 @@ async fn the_narrowing_rule_refuses_the_run_tables_where_the_table_exists() {
             other_rows(&admin).await,
         );
         assert_eq!(after, before);
+    }
+}
+
+const NOTICE_KIND: &str = "20261226153037_notice_kind";
+const USER_ACTION_ECHOES: &str = "20261229195848_user_action_echoes";
+
+#[tokio::test]
+async fn the_notice_kind_and_user_action_echoes_migrations_apply_headerless_below_the_cut_over() {
+    let tree = tree_through(USER_ACTION_ECHOES);
+    for stem in [NOTICE_KIND, USER_ACTION_ECHOES] {
+        assert!(&stem[..14] <= CODE_FLOOR_CUT_OVER, "{stem}");
+        let up = format!("mintswarm/migrations/{stem}.up.sql");
+        let (_, bytes) = tree
+            .iter()
+            .find(|(path, _)| *path == up)
+            .unwrap_or_else(|| panic!("{up} is in the tree"));
+        let text = std::str::from_utf8(bytes).expect("the file is UTF-8");
+        assert!(
+            !text.contains("code-floor"),
+            "{up} has no code-floor header"
+        );
+    }
+
+    let (db, admin) = migrated_before(NOTICE_KIND).await;
+    let outcome = migrations::apply(db.config(), &tree, &unscripted_floors())
+        .await
+        .unwrap_or_else(|error| panic!("both migrations apply: {error:?}"));
+    let applied: Vec<String> = outcome
+        .applied
+        .iter()
+        .map(|applied| format!("{}_{}", applied.version, applied.name))
+        .collect();
+    assert_eq!(
+        (applied.first(), applied.last()),
+        (
+            Some(&NOTICE_KIND.to_owned()),
+            Some(&USER_ACTION_ECHOES.to_owned())
+        ),
+        "both are applied, in version order, with the files between them: {applied:?}"
+    );
+
+    let floors: Vec<(String, Option<i64>)> = admin
+        .query(
+            "SELECT version, floor_change FROM mintswarm_migrations.ledger \
+             WHERE version = ANY($1) ORDER BY version",
+            &[&vec![&NOTICE_KIND[..14], &USER_ACTION_ECHOES[..14]]],
+        )
+        .await
+        .expect("the test database answers")
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    assert_eq!(
+        floors,
+        [
+            (NOTICE_KIND[..14].to_owned(), None),
+            (USER_ACTION_ECHOES[..14].to_owned(), None),
+        ]
+    );
+    for index in [
+        "mintswarm.interactions_notice_key_unique",
+        "mintswarm.user_actions_echo_delivery_id",
+    ] {
+        let exists: bool = admin
+            .query_one("SELECT to_regclass($1) IS NOT NULL", &[&index])
+            .await
+            .expect("the test database answers")
+            .get(0);
+        assert!(exists, "{index}");
     }
 }
 
