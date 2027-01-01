@@ -4005,10 +4005,11 @@ terms:
     definition: >-
       The directory worktrees/<work>/ in the runner directory that holds everything one work
       item makes: a writable tree under repos/<repo-key>/ for each repository the item's
-      components belong to, which is one repository for an implementation item, and inputs/,
+      components belong to, which is one repository for an implementation item, the item's
+      pinned factory definitions read-only under definitions/, beside repos/, and inputs/,
       outputs/, scratch/, harness/ and tools/. Removing it removes all of that.
     kind: "project"
-    see: ["runner directory", "repo key", "work item", "snapshot"]
+    see: ["runner directory", "repo key", "work item", "snapshot", "definitions commit"]
     refs: ["docs/architecture/runner-layout.md", "crates/runner/src/exec/store/mod.rs"]
 
   - term: "snapshot"
@@ -4913,7 +4914,7 @@ terms:
       A check of one tracker that an operator runs by hand with their own token through project
       fields check, comparing each field role's listed options with the tracker mapping and
       checking the settings location's code-owner protection, the roles each tracker can serve
-      and settings on a fork's work branch.
+      and settings or definitions on a fork's work branch.
     kind: "project"
     see: ["field role", "tracker mapping"]
     refs: ["docs/architecture/field-maps.md#clearing", "docs/architecture/project-trackers.md"]
@@ -5401,3 +5402,46 @@ terms:
     see: ["code floor rule", "code-floor header"]
     refs: ["crates/core/src/migrations/apply.rs"]
     symbols: ["CODE_FLOOR_CUT_OVER"]
+
+  - term: "definitions commit"
+    definition: >-
+      The commit of the project's factory definitions location that a work item pins and every
+      job of the item reads its factory definitions at. In the repository whose tree holds the
+      definitions it is the job's base commit. Otherwise it is the head of the location's ref
+      when the item is assigned.
+    kind: "project"
+    see: ["pin", "factory definitions", "location"]
+    refs: ["docs/architecture/projects.md#pins"]
+
+  - term: "harness file"
+    definition: >-
+      A file rendered for a harness into a git work tree it runs in, such as a per-job agent, as
+      opposed to one of the tree's committed files. The renderer lists it in the exclude file
+      git reads for that tree, so it is never committed.
+    kind: "project"
+    see: ["harness", "per-job agent", "work root"]
+    refs: ["docs/architecture/runner-layout.md"]
+
+  - term: "fork"
+    definition: >-
+      A repository copied on the host from another repository, its parent repository, whose pull
+      requests can go back to that parent.
+    kind: "domain"
+    see: ["parent repository"]
+
+  - term: "parent repository"
+    aliases: ["upstream"]
+    definition: >-
+      The repository a fork was copied from, which the host names as the fork's parent.
+    kind: "domain"
+    see: ["fork"]
+
+  - term: "fork onboarding"
+    definition: >-
+      Setup's handling of a code repository that is a fork: when the setup file has no tracking
+      tracker, a finding that proposes the fork as tracking and decision tracker with its parent
+      repository as a source, or offers both, writing to neither; the settings branch kept in
+      the fork; and advice against settings or definitions on the fork's work branch.
+    kind: "project"
+    see: ["fork", "tracking tracker", "source tracker", "settings branch", "setup step"]
+    refs: ["docs/architecture/project-trackers.md"]

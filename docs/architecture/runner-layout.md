@@ -10,6 +10,7 @@ The runner directory is the directory a runner daemon, `mintswarm-runner run`, o
 - [`crates/runner/src/exec/git/location.rs`](../../crates/runner/src/exec/git/location.rs): `GitLocationReader::through_stores`, which reads a location through the store of its repository.
 - [`crates/runner/src/exec/git/work_root.rs`](../../crates/runner/src/exec/git/work_root.rs): `WorkRoot`, with `create`, `remove`, `empty_tree`, `clone_tree` and `definitions`, `WorkName`, `DefinitionsSource`, and beneath it `clone.rs`, the clone walk with `CloneMode` and `CloneReport`, and `move_tree.rs`, `move_tree`.
 - [`crates/runner/src/exec/git/snapshot.rs`](../../crates/runner/src/exec/git/snapshot.rs): `write_location_tree`, which writes a commit's tree under a location path, with the path stripped, read-only into a directory.
+- [`crates/runner/src/harness/exclude.rs`](../../crates/runner/src/harness/exclude.rs): `exclude` and `unexclude`, which add and drop the lines of [harness files](#harness-files) in the exclude file of the git work tree they are rendered into.
 - [`crates/runner/src/exec/git/tests/repo_stores.rs`](../../crates/runner/src/exec/git/tests/repo_stores.rs), [`crates/runner/src/exec/git/tests/location.rs`](../../crates/runner/src/exec/git/tests/location.rs), [`crates/runner/src/exec/git/tests/work_root.rs`](../../crates/runner/src/exec/git/tests/work_root.rs), [`crates/runner/src/exec/git/tests/work_root_item.rs`](../../crates/runner/src/exec/git/tests/work_root_item.rs), [`crates/runner/src/exec/git/tests/definitions.rs`](../../crates/runner/src/exec/git/tests/definitions.rs) and [`crates/runner/tests/daemon.rs`](../../crates/runner/tests/daemon.rs): the tests, on temporary runner directories, against a local TLS git server, and through the daemon.
 
 ## The stores
@@ -90,6 +91,17 @@ It then removes the removed paths deepest first, removes the directories that le
 
 `WorkRoot::remove` removes the root and everything in it, every tree it holds included, making each directory writable first and never following a symlink; a missing root is not an error. The job loop that creates and removes roots is planned.
 
+## Harness files
+
+A harness file is a file rendered for a harness into a git work tree it runs in, such as a per-job agent, as opposed to one of the tree's committed files. Each one is listed in the exclude file git reads for that tree, the file `git rev-parse --git-path info/exclude` names, which in a linked worktree is the common directory's. So `git status` in the tree does not report it, and no commit from the tree holds it.
+
+- **The line.** Each path is one line, anchored at the top of the work tree: `/`, the rendering directory's prefix in the tree, and the path, with every `\`, `*`, `?` and `[` and each trailing space escaped by a backslash, so the line matches that one path only. A path that holds a line end is refused.
+- **Once per path.** Only the lines the file lacks are added, so rendering the same files again adds nothing. Every other line is kept. The file is locked while it is read and changed.
+- **Removal.** A harness file's line is dropped when the file is removed.
+- **Committed files.** They are left alone: nothing is untracked or deleted, and git ignores an exclude line for a tracked path.
+- **Writers.** The one writer today is [`tool job-agent`](job-tools.md#tool-job-agent), whose directory is covered when it is a git work tree. A directory outside a git work tree gets its agent and no exclude line.
+- **Work-root trees.** The trees under `repos/<repo-key>/` hold no git directory yet, so nothing is excluded there. The Claude Code adapter writes its files, such as `mcp.json`, into the work root's `harness/`, outside every tree.
+
 ## Decisions
 
 - Locations come in `RegisterResponse` and `HelloAccepted`, and a location on a code repository's branch shares that repository's store, while a store of a separate repository is held but not listed: [#914, maintainer answers to q1 and q2](https://github.com/mintswarm/mintswarm/issues/914#issuecomment-8119728069).
@@ -97,3 +109,4 @@ It then removes the removed paths deepest first, removes the directories that le
 - Work roots under `worktrees/<work>/`, their trees cloned from snapshots with a copy as the fallback, moved in place and removed with the root: [#683's approved decomposition](https://github.com/mintswarm/mintswarm/issues/683#issuecomment-7234811895), child `work-roots` ([#689](https://github.com/mintswarm/mintswarm/issues/689)).
 - A work root holds a tree for every repository a design or plan item's components belong to, and the tree of its one repository for an implementation item: [#914's approved decomposition](https://github.com/mintswarm/mintswarm/issues/914#issuecomment-8120591393), child `work-root-repos` ([#2368](https://github.com/mintswarm/mintswarm/issues/2368)).
 - Every work root holds the pinned definitions read-only at `definitions/`, whether the definitions location is in a code repository's tree or in a separate repository: [#914's approved decomposition](https://github.com/mintswarm/mintswarm/issues/914#issuecomment-8120591393), child `definitions-dir` ([#2369](https://github.com/mintswarm/mintswarm/issues/2369)).
+- Harness files are listed in the exclude file of the git work tree they are rendered into and never committed, the tree being the job-agent directory when it is a git work tree: [#914's approved decomposition](https://github.com/mintswarm/mintswarm/issues/914#issuecomment-8120591393), child `harness-exclude` ([#2370](https://github.com/mintswarm/mintswarm/issues/2370)), and the [#2370 Q&A record](https://github.com/mintswarm/mintswarm/issues/2370).
