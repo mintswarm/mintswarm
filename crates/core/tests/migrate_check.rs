@@ -3,7 +3,7 @@
 
 #![cfg(test)]
 
-use mintswarm_core::migrations::narrowing::Refusal;
+use mintswarm_core::migrations::narrowing::{CodeFloorNarrowing, Name, Narrowing, Object, Refusal};
 use mintswarm_core::migrations::{
     BranchCheck, CheckError, CheckNotice, CheckWarning, TreeError, check_against_base, embedded,
 };
@@ -236,10 +236,20 @@ fn a_narrowing_of_a_base_object_is_refused_and_of_a_new_one_accepted() {
         ],
     );
     let refused = check(&base(), &on_base);
-    let [CheckError::Narrowing(Refusal::Narrowing { file, .. })] = refused.errors.as_slice() else {
-        panic!("one narrowing refusal: {:?}", refused.errors);
+    let [
+        CheckError::Narrowing(Refusal::Narrowing { file, .. }),
+        CheckError::MissingCodeFloor(CodeFloorNarrowing {
+            file: floor_file, ..
+        }),
+    ] = refused.errors.as_slice()
+    else {
+        panic!(
+            "one narrowing refusal and one missing code floor: {:?}",
+            refused.errors
+        );
     };
     assert_eq!(file, &up(V2, "unique"));
+    assert_eq!(floor_file, &up(V2, "unique"));
     assert!(
         refused.errors[0]
             .to_string()
@@ -259,6 +269,205 @@ fn a_narrowing_of_a_base_object_is_refused_and_of_a_new_one_accepted() {
     let checked = check(&base, &on_new);
     assert!(checked.is_accepted(), "{:?}", checked.errors);
     assert_eq!(checked.order, [up(V2, "t2"), up(V3, "unique")]);
+}
+
+// The code floor rules.
+
+/// The header naming change 450.
+const FLOOR_450: &str = "-- migrate: code-floor #450\n";
+
+fn t1() -> Object {
+    Object::Relation(Name::unqualified("t1"))
+}
+
+/// The code floor narrowings the check found missing a header, by file and object.
+fn missing_floors(checked: &BranchCheck) -> Vec<(String, Object)> {
+    checked
+        .errors
+        .iter()
+        .filter_map(|error| match error {
+            CheckError::MissingCodeFloor(floor) => Some((floor.file.clone(), floor.object.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_narrowing_of_a_base_object_is_a_code_floor_narrowing() {
+    let branch = plus(
+        base(),
+        &[(up(V2, "unique"), "CREATE UNIQUE INDEX t1_id ON t1 (id);")],
+    );
+    let checked = check(&base(), &branch);
+    assert_eq!(missing_floors(&checked), [(up(V2, "unique"), t1())]);
+    assert!(matches!(
+        checked
+            .errors
+            .iter()
+            .find(|error| matches!(error, CheckError::MissingCodeFloor(_))),
+        Some(CheckError::MissingCodeFloor(CodeFloorNarrowing {
+            narrowing: Narrowing::UniqueIndex,
+            line: 1,
+            ..
+        }))
+    ));
+}
+
+#[test]
+fn a_base_object_dropped_and_created_again_is_still_a_code_floor_narrowing() {
+    let branch = plus(
+        base(),
+        &[(up(V2, "again"), "DROP TABLE t1; CREATE TABLE t1 (id int);")],
+    );
+    assert_eq!(
+        missing_floors(&check(&base(), &branch)),
+        [(up(V2, "again"), t1())]
+    );
+}
+
+#[test]
+fn a_renamed_base_table_dropped_and_created_again_is_a_code_floor_narrowing() {
+    let base = vec![
+        (
+            up(V1, "t"),
+            "CREATE TABLE t_old (id int); ALTER TABLE t_old RENAME TO t_new;".to_owned(),
+        ),
+        (down(V1, "t"), "DROP TABLE t_new;".to_owned()),
+    ];
+    let branch = plus(
+        base.clone(),
+        &[(
+            up(V2, "again"),
+            "DROP TABLE t_new; CREATE TABLE t_new (id int);",
+        )],
+    );
+    assert_eq!(
+        missing_floors(&check(&base, &branch)),
+        [(
+            up(V2, "again"),
+            Object::Relation(Name::unqualified("t_new"))
+        )]
+    );
+}
+
+#[test]
+fn a_narrowing_of_an_object_the_change_creates_is_not_a_code_floor_narrowing_in_either_order() {
+    let base = without(without(base(), &up(V3, "t3")), &down(V3, "t3"));
+    let created_first = plus(
+        base.clone(),
+        &[
+            (up(V2, "t2"), "CREATE TABLE t2 (id int);"),
+            (up(V3, "unique"), "CREATE UNIQUE INDEX t2_id ON t2 (id);"),
+        ],
+    );
+    let checked = check(&base, &created_first);
+    assert!(missing_floors(&checked).is_empty(), "{:?}", checked.errors);
+    assert!(checked.is_accepted(), "{:?}", checked.errors);
+
+    let created_later = plus(
+        base.clone(),
+        &[
+            (up(V2, "unique"), "CREATE UNIQUE INDEX t2_id ON t2 (id);"),
+            (up(V3, "t2"), "CREATE TABLE t2 (id int);"),
+        ],
+    );
+    let checked = check(&base, &created_later);
+    assert!(missing_floors(&checked).is_empty(), "{:?}", checked.errors);
+    let [CheckError::Narrowing(Refusal::Narrowing { file, .. })] = checked.errors.as_slice() else {
+        panic!("one interim refusal: {:?}", checked.errors);
+    };
+    assert_eq!(file, &up(V2, "unique"));
+}
+
+#[test]
+fn a_code_floor_narrowing_without_a_header_names_the_file_the_object_and_the_header() {
+    let branch = plus(
+        base(),
+        &[(up(V2, "unique"), "CREATE UNIQUE INDEX t1_id ON t1 (id);")],
+    );
+    let checked = check(&base(), &branch);
+    assert!(!checked.is_accepted());
+    assert!(
+        checked
+            .errors
+            .iter()
+            .any(|error| matches!(error, CheckError::Narrowing(Refusal::Narrowing { .. })))
+    );
+    let message = checked
+        .errors
+        .iter()
+        .find(|error| matches!(error, CheckError::MissingCodeFloor(_)))
+        .expect("a missing code floor")
+        .to_string();
+    assert!(message.starts_with(&up(V2, "unique")), "{message}");
+    assert!(message.contains("relation mintswarm.t1"), "{message}");
+    assert!(message.contains("-- migrate: code-floor #N"), "{message}");
+}
+
+#[test]
+fn a_code_floor_header_without_a_code_floor_narrowing_fails() {
+    for text in [
+        "CREATE TABLE t2 (id int);",
+        "CREATE TABLE t2 (id int); CREATE UNIQUE INDEX t2_id ON t2 (id);",
+    ] {
+        let branch = plus(base(), &[(up(V2, "t2"), &format!("{FLOOR_450}{text}"))]);
+        let checked = check(&base(), &branch);
+        assert_eq!(
+            checked.errors,
+            [CheckError::UnneededCodeFloor {
+                file: up(V2, "t2"),
+                change: 450
+            }],
+            "{text}"
+        );
+        let message = checked.errors[0].to_string();
+        assert!(message.starts_with(&up(V2, "t2")), "{message}");
+        assert!(message.contains("#450"), "{message}");
+    }
+}
+
+#[test]
+fn a_headered_new_file_that_cannot_be_split_has_no_unneeded_code_floor_error() {
+    let branch = plus(
+        base(),
+        &[(
+            up(V2, "t2"),
+            &format!("{FLOOR_450}CREATE TABLE t2 (id int); SELECT 'open"),
+        )],
+    );
+    let checked = check(&base(), &branch);
+    assert!(
+        checked.errors.iter().any(
+            |error| matches!(error, CheckError::Unsplit { file, .. } if file == &up(V2, "t2"))
+        ),
+        "{:?}",
+        checked.errors
+    );
+    assert!(
+        !checked
+            .errors
+            .iter()
+            .any(|error| matches!(error, CheckError::UnneededCodeFloor { .. })),
+        "{:?}",
+        checked.errors
+    );
+}
+
+#[test]
+fn a_headered_code_floor_narrowing_is_still_refused_by_the_interim_rule() {
+    let branch = plus(
+        base(),
+        &[(
+            up(V2, "unique"),
+            &format!("{FLOOR_450}CREATE UNIQUE INDEX t1_id ON t1 (id);"),
+        )],
+    );
+    let checked = check(&base(), &branch);
+    assert!(!checked.is_accepted());
+    let [CheckError::Narrowing(Refusal::Narrowing { file, .. })] = checked.errors.as_slice() else {
+        panic!("one interim refusal: {:?}", checked.errors);
+    };
+    assert_eq!(file, &up(V2, "unique"));
 }
 
 // The enum rules.
@@ -455,5 +664,24 @@ fn the_user_action_echoes_migration_is_a_narrowing_of_a_base_table() {
         "{:?}",
         messages(&checked.errors)
     );
+    assert!(
+        checked.errors.iter().any(|error| matches!(
+            error,
+            CheckError::MissingCodeFloor(CodeFloorNarrowing { file, .. }) if file == echoes
+        )),
+        "{:?}",
+        messages(&checked.errors)
+    );
     assert_eq!(checked.order.first().map(String::as_str), Some(echoes));
+}
+
+#[test]
+fn a_table_a_change_creates_on_the_embedded_tree_is_not_a_code_floor_narrowing() {
+    let file = "mintswarm/migrations/20991231235959_t2.up.sql";
+    let text = b"CREATE TABLE t2 (id int); CREATE UNIQUE INDEX t2_id ON t2 (id);";
+    let mut branch: Vec<(&str, &[u8])> = embedded().to_vec();
+    branch.push((file, text));
+    let checked = check_against_base(embedded(), &branch).expect("the embedded tree is valid");
+    assert!(checked.is_accepted(), "{:?}", messages(&checked.errors));
+    assert_eq!(checked.order, [file]);
 }
