@@ -143,6 +143,12 @@
 //! CSV, over [`mintswarm_rules::metrics`], where every figure is defined. It is checked by
 //! `rust-test` rather than a self-test.
 //!
+//! [`verdict_subjects`] and [`identities`] take over what `msw-judged-land/preconditions.py`
+//! loaded from the ported dogfood scripts: `verdict-subjects protected` and `gate-words` read the
+//! paths that need a safe verdict by the plan floor's glob and gate words, and `identities` prints
+//! the bee's and the keeper's logins and the bee cut-over. Both are checked by `rust-test`, and the
+//! session-skills self-test runs them in its Rust mode.
+//!
 //! [`wall_clock`] has no Python counterpart: it prints every stage's wall-clock limit and the
 //! default as one JSON object, in whole seconds, from the work directory's `runner.yaml`. It is
 //! checked by `rust-test` rather than a self-test.
@@ -206,7 +212,8 @@
 //! landing-floor, landing-decision, pr, push, field, issue, decision, ship, address, ancestor-decisions, render-agents, job-agent,
 //! intake-trust, readiness and guideline-pack. The path-only tools, which open no checkout and resolve their path operands
 //! against the current directory, refuse it: save-output, artefact, artefact-name, approval-record, size,
-//! frontmatter, check, template, prefetch, screen, metrics and wall-clock. corpus, fact and related decide per subcommand:
+//! frontmatter, check, template, prefetch, screen, metrics, wall-clock, verdict-subjects and
+//! identities. corpus, fact and related decide per subcommand:
 //! corpus seed, fact end, fact sweep, fact root, fact append with `--repo` and related write
 //! require it, and corpus sync, fact request, fact decision, plain fact append and related check
 //! refuse it.
@@ -238,6 +245,7 @@ pub mod gate_paths;
 pub mod gate_select;
 pub mod glossary;
 pub mod guideline_pack;
+pub mod identities;
 pub mod intake_trust;
 pub mod issue;
 pub mod job_agent;
@@ -267,5 +275,6 @@ pub mod size;
 pub mod step_record;
 pub mod template;
 pub mod tracker;
+pub mod verdict_subjects;
 pub mod wall_clock;
 pub mod worktree;

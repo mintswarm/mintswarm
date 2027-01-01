@@ -43,9 +43,9 @@ use mintswarm_runner::tool::worktree;
 use mintswarm_runner::tool::{
     address, approval_record, artefact, artefact_name, check, cla, commit, corpus,
     decomposition_floor, fact, frontmatter, gate_launch, gate_paths, gate_select, glossary,
-    guideline_pack, intake_trust, job_agent, job_inputs, metrics, msw_tracker, msw_vcs,
+    guideline_pack, identities, intake_trust, job_agent, job_inputs, metrics, msw_tracker, msw_vcs,
     plan_decision, plan_floor, pr, pr_labels, push, readiness, related, render_agents, run_gates,
-    save_output, ship, size, template, wall_clock,
+    save_output, ship, size, template, verdict_subjects, wall_clock,
 };
 
 /// The mintswarm runner
@@ -683,6 +683,30 @@ enum Tool {
     )]
     Template {
         /// `render ...`, checked by the tool itself
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        operands: Vec<OsString>,
+    },
+    /// Print the paths a glob matches case-insensitively (protected), or the config and the words
+    /// the gate commands may name (gate-words), as the plan floor reads them, as one JSON array
+    #[command(
+        name = "verdict-subjects",
+        disable_help_flag = true,
+        override_usage = "mintswarm-runner tool verdict-subjects protected --globs FILE --paths FILE\n       \
+                          mintswarm-runner tool verdict-subjects gate-words --gates FILE"
+    )]
+    VerdictSubjects {
+        /// The tool's arguments, checked by the tool itself
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        operands: Vec<OsString>,
+    },
+    /// Print the bee's login, the keeper's login and the bee cut-over, one per line
+    #[command(
+        name = "identities",
+        disable_help_flag = true,
+        override_usage = "mintswarm-runner tool identities"
+    )]
+    Identities {
+        /// No operands; any is refused by the tool itself
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         operands: Vec<OsString>,
     },
@@ -1453,6 +1477,19 @@ fn main() -> ExitCode {
         Command::Tool(Tool::Template { .. }) => {
             let (argv, cwd) = or_exit!(path_only("template"));
             template::run(&argv, &cwd, &mut io::stdout().lock(), &mut io::stderr())
+        }
+        Command::Tool(Tool::VerdictSubjects { .. }) => {
+            let (argv, cwd) = or_exit!(path_only("verdict-subjects"));
+            verdict_subjects::run(&argv, &cwd, &mut io::stdout().lock(), &mut io::stderr())
+        }
+        Command::Tool(Tool::Identities { .. }) => {
+            let (argv, _) = or_exit!(path_only("identities"));
+            identities::run(
+                &argv,
+                &|name| std::env::var_os(name),
+                &mut io::stdout().lock(),
+                &mut io::stderr(),
+            )
         }
         Command::Tool(Tool::WallClock { .. }) => {
             let (argv, _) = or_exit!(path_only("wall-clock"));
