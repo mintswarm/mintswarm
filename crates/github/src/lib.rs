@@ -134,7 +134,9 @@
 //! [`BranchRule`]s that apply to a branch with the id of the ruleset each comes from.
 //! [`UserInstallationReads`] lists, with a person's user token, the installations it reaches as
 //! [`UserInstallation`]s with each App's id and granted permissions, and each one's
-//! repositories.
+//! repositories. For the keeper, [`GitDataWrites`] also reads a release tag, peeling an annotated
+//! one to its commit, and creates an annotated release tag: the tag object, then its ref, probed
+//! by reading the ref back.
 //!
 //! [`RepoAdmin`], [`OrgAdmin`] and [`SettingsWrites`] declare the permissions of repository
 //! administration, organisation administration and the keeper's settings-branch write (R12).

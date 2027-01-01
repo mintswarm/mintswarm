@@ -1,5 +1,6 @@
-//! A branch's ref read, and an orphan branch made through GitHub's git data API, as an App
-//! installation or a person, with a token the caller passes in.
+//! A branch's or a release tag's ref read, an orphan branch and an annotated release tag made
+//! through GitHub's git data API, as an App installation or a person, with a token the caller
+//! passes in.
 //!
 //! [`GitDataWrites::read_branch`] reads `git/ref/heads/{branch}`, where a 404 is an absent branch,
 //! not an error. [`GitDataWrites::create_orphan_branch`] makes a commit with no parents on the
@@ -7,6 +8,10 @@
 //! an unreferenced commit, so it is sent as an idempotent POST; repeating the ref's POST after it
 //! landed would be refused, so it is sent as [`Retrying::create`](crate::retry) with a probe that
 //! reads the ref back. Every write takes a grant of the [`ContentLimiter`] first.
+//!
+//! [`GitDataWrites::read_tag`] reads `git/ref/tags/{tag}` the same way, peeling an annotated tag
+//! once to its commit, and [`GitDataWrites::create_annotated_tag`] makes the tag object, then the
+//! tag's ref pointing at it, with the same idempotent POST and probed create.
 
 use std::sync::Arc;
 
@@ -14,6 +19,7 @@ use reqwest::StatusCode;
 use serde_json::Value;
 
 use mintswarm_domain::ids::RevId;
+use mintswarm_domain::release::{ReleaseTag, TaggedCommit};
 use mintswarm_domain::retry::{Exhausted, RetryPolicy};
 use mintswarm_domain::vcs::BranchName;
 
@@ -43,6 +49,9 @@ pub enum GitDataError {
     /// The branch name is not one git accepts, refused before any request.
     #[error("not a valid branch name")]
     InvalidBranch,
+    /// The commit is not a full commit id, refused before any request.
+    #[error("not a full commit id")]
+    InvalidCommit,
     /// Reading the ref failed.
     #[error(transparent)]
     Read(#[from] ReadError),
@@ -51,7 +60,8 @@ pub enum GitDataError {
     Write(#[from] PullWriteError),
 }
 
-/// Reads branch refs of one repository and creates orphan branches on it.
+/// Reads branch and release tag refs of one repository, and creates orphan branches and
+/// annotated release tags on it.
 #[derive(Debug)]
 pub struct GitDataWrites {
     reads: GitHubReads,
@@ -105,10 +115,95 @@ impl GitDataWrites {
             Err(ReadError::NotFound { .. }) => return Ok(None),
             Err(error) => return Err(error.into()),
         };
-        match ref_commit(&body) {
+        match ref_object(&body, COMMIT) {
             Some(sha) => Ok(Some(RevId(sha.to_owned()))),
             None => Err(unexpected(&format!("GET {path}")).into()),
         }
+    }
+
+    /// What the release tag `tag` names, or `None` when GitHub answers 404 for its ref.
+    ///
+    /// A ref to a commit is a lightweight tag, with no tag object. A ref to a tag object is
+    /// peeled once through `GET git/tags/{sha}`, whose `object` must be a commit. Any other shape,
+    /// of the ref or of the tag object, is [`ReadError::Unexpected`]; any other failure its
+    /// [`ReadError`]. As for [`read_branch`](Self::read_branch), `None` means an absent tag only
+    /// once the caller knows the token reaches the repository.
+    pub async fn read_tag(
+        &self,
+        token: &Token,
+        tag: &ReleaseTag,
+    ) -> Result<Option<TaggedCommit>, GitDataError> {
+        let path = self.tag_ref_path(tag);
+        let body = match self.reads.get(token, &path).await {
+            Ok(body) => body,
+            Err(ReadError::NotFound { .. }) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        if let Some(commit) = ref_object(&body, COMMIT) {
+            return Ok(Some(TaggedCommit {
+                commit: RevId(commit.to_owned()),
+                tag_object: None,
+            }));
+        }
+        let Some(object) = ref_object(&body, TAG) else {
+            return Err(unexpected(&format!("GET {path}")).into());
+        };
+        let object_path = format!("{}/git/tags/{object}", self.reads.repo_path());
+        let annotated = self.reads.get(token, &object_path).await?;
+        match ref_object(&annotated, COMMIT) {
+            Some(commit) => Ok(Some(TaggedCommit {
+                commit: RevId(commit.to_owned()),
+                tag_object: Some(RevId(object.to_owned())),
+            })),
+            None => Err(unexpected(&format!("GET {object_path}")).into()),
+        }
+    }
+
+    /// Creates the annotated release tag `tag` on `commit`: the tag object, with `message` and no
+    /// `tagger`, so GitHub records the token's App or person, then the ref `refs/tags/{tag}`
+    /// pointing at it. Returns the tag object.
+    ///
+    /// A `commit` that is not a full commit id is [`GitDataError::InvalidCommit`] before any
+    /// request. Repeating the tag object's POST leaves only an unreferenced object, so it is sent
+    /// as an idempotent POST. A ref create whose attempt may have landed is answered by reading
+    /// the ref back: the new tag object there means it landed, and an absent ref or another
+    /// object means it did not, so the resend's refusal of a tag that already exists comes back
+    /// as [`PullWriteError::Unprocessable`].
+    pub async fn create_annotated_tag(
+        &self,
+        token: &Token,
+        tag: &ReleaseTag,
+        commit: &RevId,
+        message: &str,
+    ) -> Result<RevId, GitDataError> {
+        if !is_commit_id(&commit.0) {
+            return Err(GitDataError::InvalidCommit);
+        }
+        let ref_path = self.tag_ref_path(tag);
+        let tags_path = format!("{}/git/tags", self.reads.repo_path());
+        let object = serde_json::json!({
+            "tag": tag.name(),
+            "message": message,
+            "object": commit.0,
+            "type": COMMIT,
+        });
+        self.grant().await;
+        let gate: Gate<'_> = Box::new(move || Box::pin(self.grant()));
+        // Idempotent: a repeat makes at most another tag object that nothing references.
+        let sent = self
+            .reads
+            .rest
+            .post_idempotent_gated(&tags_path, token, &object, gate)
+            .await;
+        let reply = self.success(sent)?;
+        let sha = reply_sha(&reply)?;
+        let new_ref = serde_json::json!({
+            "ref": format!("refs/tags/{}", tag.name()),
+            "sha": sha.0,
+        });
+        self.create_ref(token, &ref_path, TAG, &new_ref, &sha)
+            .await?;
+        Ok(sha)
     }
 
     /// Creates `branch` as an orphan branch: a commit with `message`, no parents and the
@@ -141,30 +236,43 @@ impl GitDataWrites {
             .await;
         let reply = self.success(sent)?;
         let sha = reply_sha(&reply)?;
-        let refs_path = format!("{}/git/refs", self.reads.repo_path());
         let new_ref = serde_json::json!({
             "ref": format!("refs/heads/{}", branch.0),
             "sha": sha.0,
         });
+        self.create_ref(token, &ref_path, COMMIT, &new_ref, &sha)
+            .await?;
+        Ok(sha)
+    }
+
+    /// Sends `new_ref` to `POST git/refs` as [`Retrying::create`](crate::retry), with a probe
+    /// that reads the ref back at `ref_path`, where the ref must point at the `kind` object
+    /// `sha`.
+    async fn create_ref(
+        &self,
+        token: &Token,
+        ref_path: &str,
+        kind: &'static str,
+        new_ref: &Value,
+        sha: &RevId,
+    ) -> Result<(), GitDataError> {
+        let refs_path = format!("{}/git/refs", self.reads.repo_path());
         self.grant().await;
-        let probe: Probe<'_> = Box::new({
-            let (ref_path, sha) = (&ref_path, &sha);
-            move || Box::pin(self.probe(token, ref_path, sha))
-        });
+        let probe: Probe<'_> = Box::new(move || Box::pin(self.probe(token, ref_path, kind, sha)));
         let gate: Gate<'_> = Box::new(move || Box::pin(self.grant()));
         let created = self
             .reads
             .rest
-            .create(&refs_path, token, &new_ref, probe, gate)
+            .create(&refs_path, token, new_ref, probe, gate)
             .await;
         self.success(created)?;
-        Ok(sha)
+        Ok(())
     }
 
     /// Whether an earlier attempt to create the ref at `ref_path` landed: the ref pointing at
-    /// `sha`. An absent ref or another commit is [`Landing::NotLanded`], and any failed read
-    /// [`Landing::Unknown`].
-    async fn probe(&self, token: &Token, ref_path: &str, sha: &RevId) -> Landing {
+    /// the `kind` object `sha`. An absent ref, another object or an object of another type is
+    /// [`Landing::NotLanded`], and any failed read or other shape [`Landing::Unknown`].
+    async fn probe(&self, token: &Token, ref_path: &str, kind: &str, sha: &RevId) -> Landing {
         let Ok(reply) = self.reads.rest.get(ref_path, token, None).await else {
             return Landing::Unknown;
         };
@@ -177,11 +285,13 @@ impl GitDataWrites {
         let Ok(body) = serde_json::from_slice::<Value>(&reply.body) else {
             return Landing::Unknown;
         };
-        match ref_commit(&body) {
-            Some(found) if found == sha.0 => Landing::Landed(Reply {
-                status: StatusCode::CREATED,
-                ..reply
-            }),
+        match ref_target(&body) {
+            Some((found_kind, found)) if found_kind == kind && found == sha.0 => {
+                Landing::Landed(Reply {
+                    status: StatusCode::CREATED,
+                    ..reply
+                })
+            }
             Some(_) => Landing::NotLanded,
             None => Landing::Unknown,
         }
@@ -200,6 +310,15 @@ impl GitDataWrites {
         ))
     }
 
+    /// The path of the release tag `tag`'s ref.
+    fn tag_ref_path(&self, tag: &ReleaseTag) -> String {
+        format!(
+            "{}/git/ref/tags/{}",
+            self.reads.repo_path(),
+            encode_segments(tag.name())
+        )
+    }
+
     /// Waits until the limiter grants one request.
     async fn grant(&self) {
         while let Err(wait) = self.limiter.try_acquire() {
@@ -212,19 +331,30 @@ impl GitDataWrites {
     }
 }
 
-/// The commit a ref's `object` names, when it is a commit with a full id.
-fn ref_commit(body: &Value) -> Option<&str> {
+/// The object type of a commit.
+const COMMIT: &str = "commit";
+/// The object type of an annotated tag.
+const TAG: &str = "tag";
+
+/// The type and full id of the object a ref's or a tag object's `object` names.
+fn ref_target(body: &Value) -> Option<(&str, &str)> {
     let object = body.get("object")?;
-    if object.get("type").and_then(Value::as_str) != Some("commit") {
-        return None;
-    }
-    object
+    let kind = object.get("type").and_then(Value::as_str)?;
+    let sha = object
         .get("sha")
         .and_then(Value::as_str)
-        .filter(|sha| is_commit_id(sha))
+        .filter(|sha| is_commit_id(sha))?;
+    Some((kind, sha))
 }
 
-/// The `sha` of the commit a create's reply describes.
+/// The full id of the object `body`'s `object` names, when it is of type `kind`.
+fn ref_object<'a>(body: &'a Value, kind: &str) -> Option<&'a str> {
+    ref_target(body)
+        .filter(|(found, _)| *found == kind)
+        .map(|(_, sha)| sha)
+}
+
+/// The `sha` of the commit or tag object a create's reply describes.
 fn reply_sha(reply: &Reply) -> Result<RevId, GitDataError> {
     serde_json::from_slice::<Value>(&reply.body)
         .ok()
