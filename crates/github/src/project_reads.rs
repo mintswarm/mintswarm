@@ -6,6 +6,9 @@
 //! - [`GitHubReads::read_fork_parent`] reads `parent.full_name` from the same reply: the
 //!   repository it is a fork of, with a token for [`GitHubReads::fork_parent_permissions`],
 //!   `metadata: read` only.
+//! - [`GitHubReads::read_fork_facts`] reads the same reply as [`ForkFacts`]: the parent, whether
+//!   issues are on, and the token owner's role on the repository from its `permissions`, for
+//!   setup's fork onboarding with the operator's token.
 //! - [`GitHubReads::read_issues_readable`] lists one issue with
 //!   `GET /repos/{owner}/{repo}/issues?state=all&per_page=1`
 //!   (<https://docs.github.com/en/rest/issues/issues#list-repository-issues>), and tells a list
@@ -19,12 +22,26 @@
 //! A repository or organisation the token cannot see, or that is not there, is
 //! [`ReadError::NotFound`], and any other refusal [`ReadError::Status`].
 
+use mintswarm_domain::tracker::RepoRole;
 use serde_json::Value;
 
 use crate::reads::{GitHubReads, ReadError, str_at, unexpected};
 use crate::rest::path_segment;
 use crate::secret::Token;
 use crate::token::Permissions;
+
+/// What setup's fork onboarding reads of a repository from one `GET /repos/{owner}/{repo}`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForkFacts {
+    /// The repository this one is a fork of, as `parent.full_name` gives it, or `None` when it
+    /// is not a fork.
+    pub parent: Option<String>,
+    /// Whether the repository has issues enabled.
+    pub has_issues: bool,
+    /// The token owner's role on the repository: the highest one its reply's `permissions`
+    /// sets, or [`RepoRole::NoAccess`] when the reply has no `permissions`.
+    pub viewer: RepoRole,
+}
 
 /// Whether a repository's issues can be listed with a token.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,6 +90,33 @@ impl GitHubReads {
                 .map(|name| Some(name.to_owned()))
                 .ok_or_else(|| unexpected(&endpoint)),
         }
+    }
+
+    /// The repository's [`ForkFacts`], from one read. A reply without a boolean `has_issues`, or
+    /// with a `parent` without a string `full_name`, is [`ReadError::Unexpected`].
+    pub async fn read_fork_facts(&self, token: &Token) -> Result<ForkFacts, ReadError> {
+        let path = self.repository_path();
+        let endpoint = format!("GET {path}");
+        let reply = self.get(token, &path).await?;
+        let parent = match reply.get("parent") {
+            None | Some(Value::Null) => None,
+            Some(parent) => Some(
+                parent
+                    .get("full_name")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .ok_or_else(|| unexpected(&endpoint))?,
+            ),
+        };
+        let has_issues = reply
+            .get("has_issues")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| unexpected(&endpoint))?;
+        Ok(ForkFacts {
+            parent,
+            has_issues,
+            viewer: viewer_role(reply.get("permissions")),
+        })
     }
 
     /// Whether the repository has issues enabled. A reply without a boolean `has_issues` is
@@ -138,4 +182,25 @@ impl GitHubReads {
             .map(|item| str_at(item, "name", &endpoint))
             .collect()
     }
+}
+
+/// The highest role a repository reply's `permissions` object sets, or [`RepoRole::NoAccess`]
+/// when there is none or it sets none.
+fn viewer_role(permissions: Option<&Value>) -> RepoRole {
+    let set = |key: &str| {
+        permissions
+            .and_then(|permissions| permissions.get(key))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    };
+    [
+        ("admin", RepoRole::Admin),
+        ("maintain", RepoRole::Maintain),
+        ("push", RepoRole::Write),
+        ("triage", RepoRole::Triage),
+        ("pull", RepoRole::Read),
+    ]
+    .into_iter()
+    .find(|(key, _)| set(key))
+    .map_or(RepoRole::NoAccess, |(_, role)| role)
 }
