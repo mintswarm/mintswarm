@@ -91,7 +91,8 @@ from pathlib import Path
 from typing import NamedTuple
 
 ROOT = Path(__file__).resolve().parents[3]
-DOGFOOD = ROOT / ".mintswarm/dogfood"
+PROJECT_SETUP = ROOT / ".mintswarm/dogfood/project-setup.py"
+RUNNER_AT_BASE = ROOT / ".mintswarm/dogfood/runner-at-base.sh"
 
 CODES = (
     # record and binding
@@ -472,9 +473,7 @@ def work_branch() -> str:
     branch = os.environ.get("MSW_WORK_BRANCH", "")
     if branch:
         return branch
-    shown = subprocess.run(
-        [sys.executable, "-I", str(DOGFOOD / "project-setup.py"), "work-branch"], capture_output=True, cwd=ROOT
-    )
+    shown = subprocess.run([sys.executable, "-I", str(PROJECT_SETUP), "work-branch"], capture_output=True, cwd=ROOT)
     branch = shown.stdout.decode("utf-8", "replace").strip()
     if shown.returncode != 0 or not branch or "\n" in branch:
         raise ValueError("project-setup.py work-branch gives no work branch")
@@ -487,7 +486,7 @@ def runner(*args: str) -> list:
     binary = os.environ.get("MSW_RUST_BIN", "")
     if binary:
         return [binary, "tool", *args]
-    return ["bash", str(DOGFOOD / "runner-at-base.sh"), "--head", f"origin/{work_branch()}", *args]
+    return ["bash", str(RUNNER_AT_BASE), "--head", f"origin/{work_branch()}", *args]
 
 
 def run_tool(*args: str) -> str:
