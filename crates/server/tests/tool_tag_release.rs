@@ -1,8 +1,10 @@
 //! `mintswarm-server tool tag-release` against a scripted GitHub: the tag is made as the keeper,
 //! with the tokens it mints in process, after the record, the issue, the tag's absence, the
 //! commit's ancestry on the work branch and its workspace version are read; the tag object and
-//! its ref are posted with their bodies and the keyed note is posted. An existing tag, a commit
-//! off the work branch and a mismatched version exit 1 with no POST; bad arguments, a repository
+//! its ref are posted with their bodies and the keyed note is posted, a head identical to the
+//! commit included. An existing tag, a commit off the work branch and a mismatched version exit 1
+//! with no POST, and so do a comparison GitHub answers 404 for, settled by the commit read as a
+//! commit off the work branch or one GitHub does not show; bad arguments, a repository
 //! the setup does not name and a keeper whose key is missing exit 2 with nothing sent; and no
 //! secret leaks on any path.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
@@ -225,14 +227,21 @@ fn script_to_the_tag(server: &Responder, tag: (u16, String)) {
 
 /// Scripts every read, the branch comparing as `status` and the manifest at `version`.
 fn script_reads(server: &Responder, status: &str, version: &str) {
-    script_to_the_tag(server, (404, r#"{"message": "Not Found"}"#.to_owned()));
+    script_to_the_head(server);
+    server.reply(200, compare(status));
+    server.reply(200, manifest(version));
+}
+
+/// Scripts the reads up to the work branch's head.
+fn script_to_the_head(server: &Responder) {
+    script_to_the_tag(server, (404, NOT_FOUND.to_owned()));
     server.reply(
         200,
         json!({"name": "main", "commit": {"sha": HEAD}}).to_string(),
     );
-    server.reply(200, compare(status));
-    server.reply(200, manifest(version));
 }
+
+const NOT_FOUND: &str = r#"{"message": "Not Found"}"#;
 
 /// Scripts the tag object, its ref and the note.
 fn script_writes(server: &Responder) {
@@ -380,6 +389,59 @@ async fn a_commit_off_the_work_branch_or_a_mismatched_version_exits_1_with_no_po
         let outcome = run(&home, &server, request()).await;
         assert_failed(&outcome, FAILED);
         assert_eq!(outcome.stderr, format!("{PREFIX}refused: {refused}\n"));
+        assert!(outcome.posts().is_empty(), "{:?}", outcome.posts());
+    }
+}
+
+#[tokio::test]
+async fn an_identical_head_is_tagged() {
+    let (home, server) = ready().await;
+    script_reads(&server, "identical", "0.1.0-rc.3");
+    script_writes(&server);
+    let outcome = run(&home, &server, request()).await;
+    assert_eq!(outcome.code, 0, "stderr {:?}", outcome.stderr);
+    assert!(
+        outcome
+            .stdout
+            .starts_with(&format!("tagged: {TAG} on {COMMIT}\ntag: {TAG_OBJECT}\n")),
+        "{}",
+        outcome.stdout
+    );
+    assert_eq!(outcome.posts().len(), 3, "{:?}", outcome.posts());
+}
+
+#[tokio::test]
+async fn a_comparison_github_does_not_answer_is_settled_by_the_commit_read() {
+    for (commit_status, commit_body, refused) in [
+        (
+            200,
+            json!({"sha": COMMIT, "commit": {"tree": {"sha": HEAD}}, "parents": []}).to_string(),
+            format!("{COMMIT} is not a commit of the work branch main"),
+        ),
+        (
+            404,
+            NOT_FOUND.to_owned(),
+            format!("GitHub does not show the commit {COMMIT}"),
+        ),
+    ] {
+        let (home, server) = ready().await;
+        script_to_the_head(&server);
+        server.reply(404, NOT_FOUND);
+        server.reply(commit_status, commit_body);
+        let outcome = run(&home, &server, request()).await;
+        assert_failed(&outcome, FAILED);
+        assert_eq!(outcome.stderr, format!("{PREFIX}refused: {refused}\n"));
+        let reads: Vec<&str> = outcome
+            .requests
+            .iter()
+            .filter(|sent| sent.method == "GET")
+            .map(|sent| sent.path.as_str())
+            .collect();
+        assert_eq!(
+            reads.last(),
+            Some(&format!("/repos/{REPO}/commits/{COMMIT}").as_str()),
+            "{reads:?}"
+        );
         assert!(outcome.posts().is_empty(), "{:?}", outcome.posts());
     }
 }
