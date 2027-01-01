@@ -20,6 +20,7 @@ use mintswarm_core::projects::{
     ReconcileError, Reconciled, SharedRepository, StoredTracker, StoredTrackersError,
     project_observed, reconcile, stored_trackers,
 };
+use mintswarm_core::testing::merge_reads::unscripted_floors;
 use mintswarm_core::testing::pg;
 use mintswarm_core::testing::project::{parts, record};
 use mintswarm_domain::hosting::Host;
@@ -104,7 +105,9 @@ async fn count(client: &Client, table: &str) -> i64 {
 /// A migrated database, with a client and a pool on it.
 async fn migrated() -> (pg::TestDatabase, Client, Pool) {
     let db = pg::database().await.expect("a test database");
-    plane::migrate(db.config()).await.expect("migrates");
+    plane::migrate(db.config(), &unscripted_floors())
+        .await
+        .expect("migrates");
     let client = connect(db.config()).await;
     let pool = pool(db.config());
     (db, client, pool)
@@ -795,7 +798,7 @@ async fn before_role_required(rows: &str) -> (pg::TestDatabase, Client) {
 async fn the_role_migration_applies_where_every_installation_has_a_role() {
     let (db, mut client) = before_role_required("('github', 1, 'acme', 'keeper')").await;
     assert!(takes_a_roleless_row(&mut client).await);
-    migrations::apply(db.config(), migrations::embedded())
+    migrations::apply(db.config(), migrations::embedded(), &unscripted_floors())
         .await
         .expect("the migrations apply");
     assert!(!takes_a_roleless_row(&mut client).await);
@@ -812,7 +815,7 @@ async fn the_role_migration_applies_where_every_installation_has_a_role() {
 async fn the_role_migration_fails_naming_a_roleless_installation_and_changes_nothing() {
     let (db, mut client) =
         before_role_required("('github', 1, 'acme', 'keeper'), ('github', 7, 'acme', NULL)").await;
-    let error = migrations::apply(db.config(), migrations::embedded())
+    let error = migrations::apply(db.config(), migrations::embedded(), &unscripted_floors())
         .await
         .expect_err("a roleless installation");
     let ApplyError::Failed { file, source } = &error else {

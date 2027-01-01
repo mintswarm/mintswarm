@@ -10,6 +10,7 @@ use tokio_postgres::{Client, Config, NoTls};
 use super::{Intervals, LEADER_LOCK_KEY, Readiness, StartError, start};
 use crate::migrations::{self, MIGRATION_LOCK_KEY};
 use crate::queue::LOCK_WAIT_DEFAULT;
+use crate::testing::merge_reads::unscripted_floors;
 use crate::testing::pg::silent::bounded;
 use crate::testing::{pg, project};
 
@@ -68,8 +69,16 @@ async fn losing_the_lock_during_the_migrations_ends_the_start() {
         .expect("the migration lock is free");
     let (readiness, _seen) = watch::channel(Readiness::default());
     let config = db.config().clone();
-    let starting =
-        tokio::spawn(async move { start(&config, &[], &readiness, Intervals::default()).await });
+    let starting = tokio::spawn(async move {
+        start(
+            &config,
+            &[],
+            &readiness,
+            Intervals::default(),
+            &unscripted_floors(),
+        )
+        .await
+    });
     bounded(terminate_leader(&admin)).await;
     let started = bounded(starting).await.expect("the start returns");
     assert!(
@@ -98,10 +107,16 @@ async fn losing_the_lock_during_the_reconciliation_ends_the_start() {
         "acme/tracker",
     )];
     let began = Instant::now();
-    let starting =
-        tokio::spawn(
-            async move { start(&config, &records, &readiness, Intervals::default()).await },
-        );
+    let starting = tokio::spawn(async move {
+        start(
+            &config,
+            &records,
+            &readiness,
+            Intervals::default(),
+            &unscripted_floors(),
+        )
+        .await
+    });
     bounded(async {
         loop {
             let waiting: bool = admin

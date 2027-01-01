@@ -5,11 +5,17 @@
 #![cfg(all(test, feature = "pg-tests"))]
 
 use mintswarm_core::migrations::{
-    DownError, DownEvent, DownOutcome, DownWarning, LEDGER_SCHEMA, LEDGER_TABLE,
-    MIGRATION_LOCK_KEY, OutsideFailure, apply, down,
+    self, ApplyError, DownError, DownEvent, DownOutcome, DownWarning, LEDGER_SCHEMA, LEDGER_TABLE,
+    MIGRATION_LOCK_KEY, Outcome, OutsideFailure, down,
 };
+use mintswarm_core::testing::merge_reads::unscripted_floors;
 use mintswarm_core::testing::pg;
 use tokio_postgres::{Client, Config, NoTls};
+
+/// Applies `tree` with code floors that have nothing scripted and strict mode off.
+async fn apply(config: &Config, tree: &[(&str, &[u8])]) -> Result<Outcome, ApplyError> {
+    migrations::apply(config, tree, &unscripted_floors()).await
+}
 
 const V1: &str = "20260101000000";
 const V2: &str = "20260102000000";

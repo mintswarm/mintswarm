@@ -29,6 +29,7 @@ use mintswarm_core::facts;
 use mintswarm_core::migrations;
 use mintswarm_core::plane;
 use mintswarm_core::queue::{LockReport, PgJobQueue, PgJobQueueError};
+use mintswarm_core::testing::merge_reads::unscripted_floors;
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::totals::{OPERATIONAL, Operational, SeriesValue, Totals, TotalsObserver};
 use mintswarm_core::tracker::{ReadFailure, ReadFailureKind, attempt_failure};
@@ -1112,7 +1113,7 @@ async fn the_job_queue_opens_once_the_leader_has_migrated() {
     })
     .await;
     assert!(!opening.is_finished());
-    migrations::apply(db.config(), migrations::embedded())
+    migrations::apply(db.config(), migrations::embedded(), &unscripted_floors())
         .await
         .expect("the migrations apply");
     let queue = tokio::time::timeout(DEADLINE, opening)

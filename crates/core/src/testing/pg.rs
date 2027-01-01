@@ -53,6 +53,7 @@ use tokio::sync::OnceCell;
 use tokio_postgres::{Client, Config, NoTls};
 
 use crate::migrations::{self, Outcome};
+use crate::testing::merge_reads::unscripted_floors;
 
 pub use discovery::Backend;
 pub use error::PgHarnessError;
@@ -180,9 +181,14 @@ async fn migrate(
     tree: &[(&str, &[u8])],
     limit: Duration,
 ) -> Result<Outcome, PgHarnessError> {
-    within("the migrations", limit, migrations::apply(config, tree))
-        .await?
-        .map_err(|source| PgHarnessError::Migrate { source })
+    let floors = unscripted_floors();
+    within(
+        "the migrations",
+        limit,
+        migrations::apply(config, tree, &floors),
+    )
+    .await?
+    .map_err(|source| PgHarnessError::Migrate { source })
 }
 
 /// The process's instance, started on the first call and ready for connections.

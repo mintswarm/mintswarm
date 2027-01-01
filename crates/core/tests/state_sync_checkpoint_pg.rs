@@ -10,6 +10,7 @@ use std::time::Duration;
 use deadpool_postgres::{Manager, Pool, Runtime};
 use mintswarm_core::migrations;
 use mintswarm_core::state_sync::store::{CheckpointStore, PgCheckpoints};
+use mintswarm_core::testing::merge_reads::unscripted_floors;
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use tokio_postgres::{Client, NoTls};
 
@@ -88,7 +89,7 @@ async fn the_embedded_tree_creates_the_checkpoint_table() {
         .collect();
     assert_eq!(keys, vec!["repository".to_owned()]);
 
-    let again = migrations::apply(db.config(), migrations::embedded())
+    let again = migrations::apply(db.config(), migrations::embedded(), &unscripted_floors())
         .await
         .unwrap();
     assert!(again.applied.is_empty(), "{:?}", again.applied);

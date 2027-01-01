@@ -1,6 +1,7 @@
 //! The migration runner against real databases: the ledger, the checks before any write, each
 //! file in its own transaction or, with the no-transaction header, outside one, the session
-//! lock, and the read-only plan. Runs only with `--features pg-tests` and a local Postgres or
+//! lock, the code floors of code-floor headers with and without strict mode, and the read-only
+//! plan. Runs only with `--features pg-tests` and a local Postgres or
 //! container image.
 
 #![cfg(all(test, feature = "pg-tests"))]
@@ -9,11 +10,55 @@ use std::time::Duration;
 
 use deadpool_postgres::{Manager, Object, Pool, Runtime};
 use mintswarm_core::migrations::{
-    ApplyError, ApplyWarning, Drift, LEDGER_SCHEMA, LEDGER_TABLE, MIGRATION_LOCK_KEY,
-    OutsideFailure, apply, plan, plan_database, recorded, validate,
+    self, ApplyError, ApplyWarning, CodeFloors, Drift, LEDGER_SCHEMA, LEDGER_TABLE,
+    MIGRATION_LOCK_KEY, Outcome, OutsideFailure, UnresolvedFloor, UnresolvedReason, plan,
+    plan_database, recorded, validate,
 };
+use mintswarm_core::testing::merge_reads::{FAKE_SOURCE, FakeMergeReads, unscripted_floors};
 use mintswarm_core::testing::pg;
+use mintswarm_domain::hosting::{MergeReads, RepoReadError};
+use mintswarm_domain::ids::{PrNumber, RevId};
 use tokio_postgres::{Client, Config, NoTls};
+
+/// Applies `tree` with code floors that have nothing scripted and strict mode off.
+async fn apply(config: &Config, tree: &[(&str, &[u8])]) -> Result<Outcome, ApplyError> {
+    apply_with(config, tree, &unscripted_floors()).await
+}
+
+/// Applies `tree` with the code floors `floors`.
+async fn apply_with<M: MergeReads>(
+    config: &Config,
+    tree: &[(&str, &[u8])],
+    floors: &CodeFloors<M>,
+) -> Result<Outcome, ApplyError> {
+    migrations::apply(config, tree, floors).await
+}
+
+/// A code floor as the migration ledger records it: `floor_change`, `floor_commit` and
+/// `floor_source`.
+type Floor = (Option<i64>, Option<String>, Option<String>);
+
+/// Each migration ledger row's version and code floor, in version order.
+async fn code_floors(client: &Client) -> Vec<(String, Floor)> {
+    client
+        .query(
+            &format!(
+                "SELECT version, floor_change, floor_commit, floor_source \
+                 FROM {LEDGER_SCHEMA}.{LEDGER_TABLE} ORDER BY schema, version"
+            ),
+            &[],
+        )
+        .await
+        .expect("the ledger is readable")
+        .iter()
+        .map(|row| (row.get(0), (row.get(1), row.get(2), row.get(3))))
+        .collect()
+}
+
+/// A full commit id of one repeated character.
+fn rev(c: char) -> RevId {
+    RevId(c.to_string().repeat(40))
+}
 
 /// A ledger row as the tests compare it: schema, version, name, kind, sha256 in hex,
 /// applied_at as text, compacted.
@@ -458,6 +503,10 @@ async fn files_land_in_their_schema_and_the_ledger_has_its_shape() {
         ("mintswarm", V1, "plain", "migration")
     );
     assert!(!row.6);
+    assert_eq!(
+        code_floors(&client).await,
+        [(V1.to_owned(), (None, None, None))]
+    );
 }
 
 #[tokio::test]
@@ -845,4 +894,230 @@ async fn a_lost_ledger_reply_after_a_no_transaction_file_is_an_unknown_outcome()
     assert_eq!(named, file);
 
     assert_eq!(versions(&client).await, [V1]);
+}
+
+/// The header that names change 7 as a file's code floor.
+const FLOOR_7: &str = "-- migrate: code-floor #7\n";
+
+#[tokio::test]
+async fn a_headered_file_records_its_change_merge_commit_and_source() {
+    let db = pg::database().await.unwrap();
+    let transactional = format!("{FLOOR_7}CREATE TABLE floored (id int);\n");
+    let outside = format!(
+        "{NO_TRANSACTION}{FLOOR_7}CREATE INDEX CONCURRENTLY floored_idx ON floored (id);\n"
+    );
+    let files = [
+        (up(V1, "floored"), transactional.as_str()),
+        (up(V2, "floored_idx"), outside.as_str()),
+    ];
+    let floors = FakeMergeReads::default()
+        .merged(PrNumber(7), rev('a'))
+        .floors(true);
+    let outcome = apply_with(db.config(), &tree(&files), &floors)
+        .await
+        .unwrap();
+    assert_eq!(outcome.applied.len(), 2);
+    assert!(
+        !outcome
+            .warnings
+            .iter()
+            .any(|warning| matches!(warning, ApplyWarning::CodeFloor(_))),
+        "{:?}",
+        outcome.warnings
+    );
+    assert_eq!(floors.reads().merge_commit_calls(), 1);
+
+    let client = connect(db.config()).await;
+    let floor = (Some(7), Some(rev('a').0), Some(FAKE_SOURCE.to_owned()));
+    assert_eq!(
+        code_floors(&client).await,
+        [(V1.to_owned(), floor.clone()), (V2.to_owned(), floor)]
+    );
+}
+
+#[tokio::test]
+async fn an_up_to_date_database_makes_no_merge_read() {
+    let db = pg::database().await.unwrap();
+    let text = format!("{FLOOR_7}CREATE TABLE floored (id int);\n");
+    let files = [(up(V1, "floored"), text.as_str())];
+    let first = FakeMergeReads::default()
+        .merged(PrNumber(7), rev('a'))
+        .floors(true);
+    apply_with(db.config(), &tree(&files), &first)
+        .await
+        .unwrap();
+    assert_eq!(first.reads().merge_commit_calls(), 1);
+
+    let second = FakeMergeReads::default()
+        .failing_merge_commit(RepoReadError::Unexpected)
+        .floors(true);
+    let outcome = apply_with(db.config(), &tree(&files), &second)
+        .await
+        .unwrap();
+    assert!(outcome.applied.is_empty());
+    assert_eq!(second.reads().merge_commit_calls(), 0);
+}
+
+/// Applies V1, then runs V2, plain, and V3, headered with change 7, with `floors`, strict. The
+/// run must refuse with the code floors error naming V3 before any file runs, and leave the
+/// migration ledger as it was.
+async fn assert_strict_refusal(floors: &CodeFloors<FakeMergeReads>, reason: UnresolvedReason) {
+    let db = pg::database().await.unwrap();
+    let first = (up(V1, "first"), "CREATE TABLE first (id int);");
+    apply(db.config(), &tree(std::slice::from_ref(&first)))
+        .await
+        .unwrap();
+    let client = connect(db.config()).await;
+    let before = ledger(&client).await;
+
+    let floored = up(V3, "floored");
+    let text = format!("{FLOOR_7}CREATE TABLE floored (id int);\n");
+    let files = [
+        first,
+        (up(V2, "plain"), "CREATE TABLE plain (id int);"),
+        (floored.clone(), text.as_str()),
+    ];
+    let error = apply_with(db.config(), &tree(&files), floors)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("nothing was applied"), "{error}");
+    let ApplyError::CodeFloors {
+        repository,
+        unresolved,
+    } = error
+    else {
+        panic!("expected a code floors refusal, got {error:?}");
+    };
+    assert_eq!(repository, FAKE_SOURCE);
+    assert_eq!(
+        unresolved,
+        [UnresolvedFloor {
+            file: floored,
+            change: 7,
+            repository: FAKE_SOURCE.to_owned(),
+            reason,
+        }]
+    );
+    assert!(!exists(&client, "mintswarm.plain").await);
+    assert!(!exists(&client, "mintswarm.floored").await);
+    assert_eq!(ledger(&client).await, before);
+    assert!(lock_is_free(db.config()).await);
+}
+
+#[tokio::test]
+async fn strict_mode_refuses_an_unmerged_change_before_any_file_runs() {
+    let floors = FakeMergeReads::default()
+        .not_merged(PrNumber(7))
+        .floors(true);
+    assert_strict_refusal(&floors, UnresolvedReason::NotMerged).await;
+}
+
+#[tokio::test]
+async fn strict_mode_refuses_a_failed_or_missing_read_before_any_file_runs() {
+    let limited = RepoReadError::RateLimited { retry_after: None };
+    let failing = FakeMergeReads::default()
+        .merged(PrNumber(7), rev('a'))
+        .failing_merge_commit(limited.clone())
+        .floors(true);
+    assert_strict_refusal(&failing, UnresolvedReason::Read(limited)).await;
+
+    let missing = FakeMergeReads::default().floors(true);
+    assert_strict_refusal(
+        &missing,
+        UnresolvedReason::Read(RepoReadError::Inaccessible),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn without_strict_mode_an_unresolved_change_is_recorded_with_no_commit() {
+    let db = pg::database().await.unwrap();
+    let transactional = format!("{FLOOR_7}CREATE TABLE floored (id int);\n");
+    let outside = format!(
+        "{NO_TRANSACTION}-- migrate: code-floor #8\nCREATE INDEX CONCURRENTLY floored_idx ON floored (id);\n"
+    );
+    let files = [
+        (up(V1, "floored"), transactional.as_str()),
+        (up(V2, "floored_idx"), outside.as_str()),
+    ];
+    let floors = FakeMergeReads::default()
+        .not_merged(PrNumber(7))
+        .floors(false);
+    let outcome = apply_with(db.config(), &tree(&files), &floors)
+        .await
+        .unwrap();
+    assert_eq!(outcome.applied.len(), 2);
+    let warned: Vec<(String, i64)> = outcome
+        .warnings
+        .iter()
+        .filter_map(|warning| match warning {
+            ApplyWarning::CodeFloor(floor) => Some((floor.file.clone(), floor.change)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(warned, [(files[0].0.clone(), 7), (files[1].0.clone(), 8)]);
+
+    let client = connect(db.config()).await;
+    assert_eq!(
+        code_floors(&client).await,
+        [
+            (V1.to_owned(), (Some(7), None, Some(FAKE_SOURCE.to_owned()))),
+            (V2.to_owned(), (Some(8), None, Some(FAKE_SOURCE.to_owned()))),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_file_without_the_header_records_no_code_floor() {
+    let db = pg::database().await.unwrap();
+    let floored = format!("{FLOOR_7}CREATE TABLE floored (id int);\n");
+    let files = [
+        (up(V1, "plain"), "CREATE TABLE plain (id int);"),
+        (up(V2, "floored"), floored.as_str()),
+    ];
+    let floors = FakeMergeReads::default()
+        .merged(PrNumber(7), rev('a'))
+        .floors(true);
+    apply_with(db.config(), &tree(&files), &floors)
+        .await
+        .unwrap();
+
+    let client = connect(db.config()).await;
+    let rows = code_floors(&client).await;
+    assert_eq!(rows[0], (V1.to_owned(), (None, None, None)));
+    assert_eq!(rows[1].1.0, Some(7));
+}
+
+#[tokio::test]
+async fn a_headered_narrowing_of_an_applied_table_is_still_refused() {
+    let db = pg::database().await.unwrap();
+    let a = (up(V1, "create_t"), "CREATE TABLE t (id int);");
+    apply(db.config(), &tree(std::slice::from_ref(&a)))
+        .await
+        .unwrap();
+    let client = connect(db.config()).await;
+    let before = ledger(&client).await;
+
+    let drop = up(V2, "drop_t");
+    let text = format!("{FLOOR_7}DROP TABLE t;\n");
+    let files = [a, (drop.clone(), text.as_str())];
+    let floors = FakeMergeReads::default()
+        .merged(PrNumber(7), rev('a'))
+        .floors(true);
+    let error = apply_with(db.config(), &tree(&files), &floors)
+        .await
+        .unwrap_err();
+    let ApplyError::Narrowing { refusals } = error else {
+        panic!("expected a narrowing refusal, got {error:?}");
+    };
+    assert!(
+        !refusals.is_empty()
+            && refusals
+                .iter()
+                .all(|refusal| refusal.to_string().starts_with(&drop)),
+        "{refusals:?}"
+    );
+    assert_eq!(floors.reads().merge_commit_calls(), 0);
+    assert_eq!(ledger(&client).await, before);
+    assert!(exists(&client, "mintswarm.t").await);
 }

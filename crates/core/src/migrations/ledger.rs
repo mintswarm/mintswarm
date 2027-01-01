@@ -4,8 +4,9 @@
 //!
 //! The ledger is keyed by (schema, version), so a migration is applied once whatever its
 //! position in the chain. A row records the up file's name, its kind and the sha256 of its
-//! bytes; the floor columns stay empty until floors land, and down refuses to cross a row that
-//! has one. [`plan`] is the one definition of
+//! bytes, and, for a file with a code-floor header, its code floor: the change, the change's
+//! merge commit when it resolved, and the plane source repository. A file without the header
+//! leaves the three floor columns empty, and down refuses to cross a row that has one. [`plan`] is the one definition of
 //! what is pending: [`apply`](super::apply) runs it under its lock, [`plan_database`] runs it on
 //! a database's ledger without writing, and a caller without a database passes its own rows.
 
@@ -56,11 +57,12 @@ pub(crate) async fn bootstrap(client: &LimitedClient) -> Result<(), StatementErr
 }
 
 /// The statement that records an applied file, with the parameters schema, version, name,
-/// kind and sha256.
+/// kind, sha256, and the code floor's change, commit and source, each NULL when there is none.
 pub(crate) fn insert_statement() -> String {
     format!(
-        "INSERT INTO {LEDGER_SCHEMA}.{LEDGER_TABLE} (schema, version, name, kind, sha256) \
-         VALUES ($1, $2, $3, $4, $5)"
+        "INSERT INTO {LEDGER_SCHEMA}.{LEDGER_TABLE} \
+         (schema, version, name, kind, sha256, floor_change, floor_commit, floor_source) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)"
     )
 }
 
