@@ -15,7 +15,8 @@
 //! same lock, after [`down_plan`] has refused a missing target, a code floor or baseline it
 //! would cross, or a drift, before anything runs. [`check_against_base`] checks a branch's tree
 //! against its merge base's without a database: append-only base files, the full validation,
-//! the pending order, the interim narrowing rule, no grant or revoke, and the enum header.
+//! the pending order, the interim narrowing rule, the code floor rules, no grant or revoke, and
+//! the enum header.
 
 mod apply;
 mod check;
