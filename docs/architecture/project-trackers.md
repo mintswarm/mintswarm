@@ -27,7 +27,7 @@ Every tracker in the project record has one of two roles:
 - **`tracking`**: mintswarm tracks the project's work on it. It writes lifecycle states and verdicts, files children and decisions, posts packages and records, and reads the hand-over label. A tracking tracker needs a mapping that covers kinds and state.
 - **`source`**: a tracker mintswarm reads but never writes, links included. Its items become work only through a tracking item that refers to them, and its content is data, never a decision or a steer.
 
-A source tracker names a **target**, the tracker key of the tracking tracker its work goes to; a tracking tracker names none. Every project has at least one tracking tracker, and its decision tracker is one of them. The project record checks these rules (see [Invariants](projects.md#invariants)). The [operator check](#the-operator-check) prints each tracker's serves report and fails on a tracker that cannot serve its record role; probing each tracker in setup is planned. Setup already judges a fork and its parent when no tracker in the setup file has the tracking role (see [Fork onboarding](#fork-onboarding)).
+A source tracker names a **target**, the tracker key of the tracking tracker its work goes to; a tracking tracker names none. Every project has at least one tracking tracker, and its decision tracker is one of them. The project record checks these rules (see [Invariants](projects.md#invariants)). The [operator check](#the-operator-check) prints each tracker's serves report and fails on a tracker that cannot serve its record role; probing each tracker in setup is planned. Setup judges a fork and its parent when no tracker in the setup file has the tracking role (see [Fork onboarding](#fork-onboarding)).
 
 ## The serve probe
 
@@ -168,7 +168,7 @@ Setup prints a `finding fork <fork>: ...` line, then, in this order of precedenc
 2. When only the fork can serve, it names the **fixes** in `fix:` lines: turn issues on in the fork when they are off, add the fork as a tracking tracker and the decision tracker, and add the parent as a source tracker whose target is the fork's tracker.
 3. When neither can serve, a `cannot serve tracking:` line for each says why.
 
-Every outcome refuses with `NoTrackingTracker`, exit 2, and writes nothing. A setup file with no tracking tracker and no fork is refused by the loader as before. A failed read, of a repository or of an installation other than a 404, refuses before anything is written.
+Every outcome refuses with `NoTrackingTracker`, exit 2, and writes nothing. A setup file with no tracking tracker and no fork is refused by the loader. A failed read, of a repository or of an installation other than a 404, refuses before anything is written.
 
 With a tracking tracker, and no `locations.settings`, the settings location setup adds for a project with a fork is `mintswarm-settings` at the root of the fork, never a location in the parent: the first fork in file order whose repository or parent holds the definitions, otherwise the first fork. With `--definitions-on-main` it is the definitions location, unless the definitions are in that fork's parent, when it stays the fork's settings branch and setup says so.
 
