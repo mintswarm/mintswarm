@@ -4914,7 +4914,7 @@ terms:
       A check of one tracker that an operator runs by hand with their own token through project
       fields check, comparing each field role's listed options with the tracker mapping and
       checking the settings location's code-owner protection, the roles each tracker can serve
-      and settings on a fork's work branch.
+      and settings or definitions on a fork's work branch.
     kind: "project"
     see: ["field role", "tracker mapping"]
     refs: ["docs/architecture/field-maps.md#clearing", "docs/architecture/project-trackers.md"]
@@ -5421,3 +5421,27 @@ terms:
     kind: "project"
     see: ["harness", "per-job agent", "work root"]
     refs: ["docs/architecture/runner-layout.md"]
+
+  - term: "fork"
+    definition: >-
+      A repository copied on the host from another repository, its parent repository, whose pull
+      requests can go back to that parent.
+    kind: "domain"
+    see: ["parent repository"]
+
+  - term: "parent repository"
+    aliases: ["upstream"]
+    definition: >-
+      The repository a fork was copied from, which the host names as the fork's parent.
+    kind: "domain"
+    see: ["fork"]
+
+  - term: "fork onboarding"
+    definition: >-
+      Setup's handling of a code repository that is a fork: when the setup file has no tracking
+      tracker, a finding that proposes the fork as tracking and decision tracker with its parent
+      repository as a source, or offers both, writing to neither; the settings branch kept in
+      the fork; and advice against settings or definitions on the fork's work branch.
+    kind: "project"
+    see: ["fork", "tracking tracker", "source tracker", "settings branch", "setup step"]
+    refs: ["docs/architecture/project-trackers.md"]
