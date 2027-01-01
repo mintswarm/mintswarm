@@ -1284,18 +1284,27 @@ pub struct CodeFloorNarrowing {
     pub object: Object,
 }
 
-/// Finds the code floor narrowings of a change, in change order, from the base's up files and
-/// the change's new up files, each as `(path relative to the tree root, text)` pairs.
+/// What [`code_floor_reading`] finds in a change: its code floor narrowings and its advisories
+/// on tables that existed at the merge base, each in change order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CodeFloorReading {
+    /// The code floor narrowings.
+    pub narrowings: Vec<CodeFloorNarrowing>,
+    /// The advisories on a table that existed at the merge base.
+    pub advisories: Vec<Notice>,
+}
+
+/// Finds the code floor narrowings of a change, and its advisories on tables that existed at
+/// the merge base, in change order, from the base's up files and the change's new up files, each
+/// as `(path relative to the tree root, text)` pairs.
 ///
-/// A narrowing is exempt only when a statement of the change, in any file and in any order, the
-/// narrowing statement included, creates its object or the relation or type holding it, and no
-/// statement of the base brings either into being. Nothing is exempt when a base file cannot be
-/// split, when a base statement may bring into being objects it does not name, or when any
-/// statement of the change may be temporary. A change file that cannot be split adds nothing.
-pub fn code_floor_narrowings(
-    base: &[(&str, &str)],
-    change: &[(&str, &str)],
-) -> Vec<CodeFloorNarrowing> {
+/// A narrowing or an advisory is dropped only when a statement of the change, in any file and in
+/// any order, the narrowing statement included, creates its object or the relation or type
+/// holding it, and no statement of the base brings either into being. Nothing is dropped when a
+/// base file cannot be split, when a base statement may bring into being objects it does not
+/// name, or when any statement of the change may be temporary. A change file that cannot be
+/// split adds nothing.
+pub fn code_floor_reading(base: &[(&str, &str)], change: &[(&str, &str)]) -> CodeFloorReading {
     let base = read_files(base);
     let mut voided = !base.unsplit.is_empty();
     let mut brought = BTreeSet::new();
@@ -1312,7 +1321,8 @@ pub fn code_floor_narrowings(
     if voided {
         created.clear();
     }
-    let mut found = Vec::new();
+    let existed = |object: &Object| !covers(&created, object) || covers(&brought, object);
+    let mut found = CodeFloorReading::default();
     for ReadStatement {
         file,
         statement,
@@ -1320,16 +1330,26 @@ pub fn code_floor_narrowings(
     } in change.statements
     {
         for (narrowing, object) in reading.narrowings {
-            if covers(&created, &object) && !covers(&brought, &object) {
-                continue;
+            if existed(&object) {
+                found.narrowings.push(CodeFloorNarrowing {
+                    file: file.clone(),
+                    line: statement.line,
+                    statement: statement.text.clone(),
+                    narrowing,
+                    object,
+                });
             }
-            found.push(CodeFloorNarrowing {
-                file: file.clone(),
-                line: statement.line,
-                statement: statement.text.clone(),
-                narrowing,
-                object,
-            });
+        }
+        for (advisory, object) in reading.advisories {
+            if existed(&object) {
+                found.advisories.push(Notice {
+                    file: file.clone(),
+                    line: statement.line,
+                    statement: statement.text.clone(),
+                    advisory,
+                    object,
+                });
+            }
         }
     }
     found

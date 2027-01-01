@@ -4,7 +4,7 @@
 
 use mintswarm_core::migrations::narrowing::{
     Advisory, CodeFloorNarrowing, Name, Narrowing, Object, Places, Reading, Refusal, check,
-    code_floor_narrowings, covers, pending_places, read, read_files, stored,
+    code_floor_reading, covers, pending_places, read, read_files, stored,
 };
 use mintswarm_core::migrations::sql::{Kind, LexError, Statement, Token, classify, split};
 
@@ -1360,7 +1360,7 @@ fn forms_that_bring_objects_they_do_not_name_are_marked() {
 const BASE: &str = "mintswarm/migrations/20250101000000_base.up.sql";
 
 fn floors(base: &str, change: &[(&str, &str)]) -> Vec<CodeFloorNarrowing> {
-    code_floor_narrowings(&[(BASE, base)], change)
+    code_floor_reading(&[(BASE, base)], change).narrowings
 }
 
 fn floor_objects(base: &str, change: &[(&str, &str)]) -> Vec<(Narrowing, Object)> {

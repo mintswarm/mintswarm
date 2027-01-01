@@ -5,19 +5,20 @@
 //! Files present at the base are append-only: each must be on the branch with the same bytes,
 //! up and down files alike, and no rename is allowed. The branch tree gets the full
 //! [`validate`], and its pending migrations, with the base's migrations as the applied set, are
-//! put in the order [`plan`] gives. The interim narrowing rule runs over the pending up files in
-//! that order, no file may hold a grant or revoke, and the irreversible-enum header must name a
-//! value its file adds. The code floor rules run over the same pending up files with the base's
-//! up files: each code floor narrowing needs a code-floor header on its file, and a new up file
-//! with the header must hold a code floor narrowing. The check validates only the header's
-//! presence and form, and resolves nothing.
+//! put in the order [`plan`] gives. No file may hold a grant or revoke, and the
+//! irreversible-enum header must name a value its file adds. The code floor rules run over the
+//! pending up files with the base's up files: each code floor narrowing needs a code-floor header
+//! on its file, whatever the file's version, and a new up file with the header must hold a code
+//! floor narrowing, so a code floor narrowing whose file has the header passes. The check
+//! validates only the header's presence and form, and resolves nothing. An advisory on a table
+//! that existed at the merge base is a notice.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
 
 use super::ledger::{Drift, lines, plan, recorded};
-use super::narrowing::{self, CodeFloorNarrowing, Notice, Refusal, read};
+use super::narrowing::{self, CodeFloorNarrowing, Notice, read};
 use super::sql::{Kind, LexError, Statement, Token, classify, split, word_at};
 use super::tree::{IrreversibleEnum, Migration, TreeError, validate};
 
@@ -61,8 +62,6 @@ pub enum CheckError {
     Tree(TreeError),
     /// The branch's tree does not match the base's migrations as applied.
     Drift(Drift),
-    /// The interim narrowing rule refuses a new up file.
-    Narrowing(Refusal),
     /// A statement grants or revokes, which no migration may do.
     GrantOrRevoke {
         /// The file.
@@ -111,7 +110,6 @@ impl fmt::Display for CheckError {
             ),
             Self::Tree(error) => error.fmt(f),
             Self::Drift(drift) => drift.fmt(f),
-            Self::Narrowing(refusal) => refusal.fmt(f),
             Self::GrantOrRevoke {
                 file,
                 line,
@@ -190,7 +188,8 @@ impl fmt::Display for CheckWarning {
 /// Something the branch does that a reviewer should see.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CheckNotice {
-    /// The interim narrowing rule's advisory on a new up file.
+    /// An advisory in a new up file on a table that existed at the merge base: an added check
+    /// or foreign key, which old writers may break on but which needs no code-floor header.
     Advisory(Notice),
     /// A new up file adds an enum value its irreversible-enum header does not declare, or whose
     /// value is not a lone plain literal.
@@ -244,15 +243,15 @@ impl Error for BaseRefused {}
 /// tree root, bytes)` pairs.
 ///
 /// It refuses a base file missing or changed on the branch, anything [`validate`] refuses on the
-/// branch, a drift from the base's migrations as applied, a narrowing the interim rule refuses
-/// over the pending up files in [`plan`] order, a grant or revoke in any up or down file, a file
-/// that cannot be split, an irreversible-enum header naming a value its file does not add, a code
-/// floor narrowing in a pending up file without a code-floor header, and a code-floor header on a
-/// pending up file that holds no code floor narrowing. It warns on a new migration without a down, and on a new down of a header's up file that
-/// deletes or truncates rows. Its notices are the rule's advisories and each enum value a new up
-/// file adds that no header declares. The order, the narrowing rule, the code floor rules and the
-/// enum rules need the plan, so they run only when the append-only rule and the validation find
-/// nothing.
+/// branch, a drift from the base's migrations as applied, a grant or revoke in any up or down
+/// file, a file that cannot be split, an irreversible-enum header naming a value its file does
+/// not add, a code floor narrowing in a pending up file without a code-floor header, and a
+/// code-floor header on a pending up file that holds no code floor narrowing. A code floor
+/// narrowing whose file has the header passes. It warns on a new migration without a down, and on
+/// a new down of a header's up file that deletes or truncates rows. Its notices are each check or
+/// foreign key a new up file adds to a table that existed at the merge base, and each enum value
+/// a new up file adds that no header declares. The order, the code floor rules and the enum rules
+/// need the plan, so they run only when the append-only rule and the validation find nothing.
 pub fn check_against_base(
     base: &[(&str, &[u8])],
     branch: &[(&str, &[u8])],
@@ -311,26 +310,18 @@ pub fn check_against_base(
                     .iter()
                     .map(|migration| (migration.up.as_str(), text_of(branch, &migration.up)))
                     .collect();
-                let verdict = narrowing::check(&texts);
-                check.errors.extend(
-                    verdict
-                        .refusals
-                        .into_iter()
-                        .filter(|refusal| matches!(refusal, Refusal::Narrowing { .. }))
-                        .map(CheckError::Narrowing),
-                );
-                check
-                    .notices
-                    .extend(verdict.advisories.into_iter().map(CheckNotice::Advisory));
-                grant_scan(&branch_files, &mut statements, &mut check);
                 let base_ups: Vec<(&str, &str)> = base
                     .iter()
                     .filter(|(file, _)| file.ends_with(".up.sql"))
                     .filter_map(|(file, bytes)| Some((*file, std::str::from_utf8(bytes).ok()?)))
                     .collect();
-                let floors = narrowing::code_floor_narrowings(&base_ups, &texts);
+                let reading = narrowing::code_floor_reading(&base_ups, &texts);
+                check
+                    .notices
+                    .extend(reading.advisories.into_iter().map(CheckNotice::Advisory));
+                grant_scan(&branch_files, &mut statements, &mut check);
                 for migration in &pending {
-                    code_floor_rules(migration, &floors, &statements, &mut check);
+                    code_floor_rules(migration, &reading.narrowings, &statements, &mut check);
                 }
                 for migration in &pending {
                     enum_rules(migration, &statements, &mut check);
