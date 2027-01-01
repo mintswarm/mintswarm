@@ -86,9 +86,12 @@ struct World {
 impl World {
     async fn new(settings_ref: &str, extra: &str) -> Self {
         let db = pg::database().await.expect("a test database");
-        mintswarm_core::plane::migrate(db.config())
-            .await
-            .expect("the test database is migrated");
+        mintswarm_core::plane::migrate(
+            db.config(),
+            &mintswarm_core::testing::merge_reads::unscripted_floors(),
+        )
+        .await
+        .expect("the test database is migrated");
         let fake = Fake::start();
         let mut repo = widgets(&format!(
             "{TRACKING}{}",

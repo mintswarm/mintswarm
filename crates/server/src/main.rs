@@ -11,7 +11,7 @@ use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use mintswarm_config::{PlaneConfig, load_plane_config};
 use mintswarm_core::mint::{MintSource, Role};
 use mintswarm_core::watch::{Retention, WatchError};
-use mintswarm_core::{migrations, plane};
+use mintswarm_core::{migrations, plane, plane_source};
 use mintswarm_domain::auth::SecretRef;
 use mintswarm_domain::process_log;
 use mintswarm_domain::tracker::Login;
@@ -1006,6 +1006,10 @@ struct ServeArgs {
     /// The file each verified delivery is also appended to, as one JSON line, as webhooks does
     #[arg(long)]
     log: Option<PathBuf>,
+    /// Refuse the start, before any migration runs, when a pending migration's code-floor
+    /// header does not resolve to a merge commit on the plane source repository
+    #[arg(long)]
+    strict_code_floors: bool,
 }
 
 /// Reads `<n>s`, `<n>m`, `<n>h` or `<n>d`.
@@ -1030,9 +1034,15 @@ fn parse_age(text: &str) -> Result<Duration, String> {
 /// The `migrate` options.
 #[derive(Debug, Args)]
 struct MigrateArgs {
-    /// The plane's settings file, of which bare `migrate` and `migrate down` use the database
+    /// The plane's settings file, of which bare `migrate` uses `database`, `github.api` and
+    /// `source_repository`, and `migrate down` uses `database`
     #[arg(long, default_value = DEFAULT_CONFIG)]
     config: PathBuf,
+    /// With bare `migrate`, refuse the run, before any migration runs, when a pending
+    /// migration's code-floor header does not resolve to a merge commit on the plane source
+    /// repository
+    #[arg(long)]
+    strict_code_floors: bool,
     #[command(subcommand)]
     action: Option<MigrateAction>,
 }
@@ -1590,6 +1600,8 @@ enum MainError {
     Plane(#[from] serve::ServeError),
     #[error(transparent)]
     Database(#[from] plane::DatabaseConfigError),
+    #[error("cannot build the plane source repository's reader")]
+    SourceRepository(#[source] mintswarm_github::ClientError),
     #[error(transparent)]
     Migrate(#[from] migrations::ApplyError),
     #[error(transparent)]
@@ -2680,6 +2692,7 @@ fn run_serve(args: &ServeArgs) -> Result<(), MainError> {
         limits: args.receiver.limits(),
         self_logins: args.self_logins.iter().cloned().map(Login).collect(),
         log: args.log.clone(),
+        strict_code_floors: args.strict_code_floors,
     };
     let config = load_config(&args.config)?;
     let runtime = runtime()?;
@@ -2706,7 +2719,12 @@ const RUNTIME_STOP: Duration = Duration::from_secs(1);
 /// and prints its path; `check` checks the tree against a merge base.
 fn run_migrate(args: MigrateArgs) -> ExitCode {
     let (name, tree) = match args.action {
-        None => return exit_code("migrate", apply_migrations(&args.config)),
+        None => {
+            return exit_code(
+                "migrate",
+                apply_migrations(&args.config, args.strict_code_floors),
+            );
+        }
         Some(MigrateAction::Down { to }) => {
             return exit_code("migrate down", revert_migrations(&args.config, &to));
         }
@@ -2769,12 +2787,15 @@ fn check_migrations(tree: &std::path::Path, base: &str) -> ExitCode {
     }
 }
 
-/// Applies the embedded migrations to the database the settings at `config` name. The whole
-/// file must load, though only `database` is used.
-fn apply_migrations(config: &std::path::Path) -> Result<(), MainError> {
+/// Applies the embedded migrations to the database the settings at `config` name, recording
+/// each pending file's code floor from the plane source repository, and refusing an unresolved
+/// one when `strict` is set. The whole file must load, though only `database`, `github.api` and
+/// `source_repository` are used.
+fn apply_migrations(config: &std::path::Path, strict: bool) -> Result<(), MainError> {
     let config = load_config(config)?;
     let database = plane::database_config(&config.database)?;
-    let outcome = runtime()?.block_on(plane::migrate(&database))?;
+    let floors = plane_source::code_floors(&config, strict).map_err(MainError::SourceRepository)?;
+    let outcome = runtime()?.block_on(plane::migrate(&database, &floors))?;
     println!("applied {} migration(s)", outcome.applied.len());
     Ok(())
 }

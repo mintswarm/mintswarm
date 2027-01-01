@@ -20,7 +20,9 @@
 //! Before anything connects or binds, `serve` refuses settings it cannot serve: a project with
 //! a code repository ([`needs_keeper`]) when the settings give no `apps.keeper`
 //! ([`ServeError::Keeper`]), and a github login provider when they give no
-//! `apps.sign-in.client_id` ([`ServeError::GitHubLogin`]).
+//! `apps.sign-in.client_id` ([`ServeError::GitHubLogin`]). It also builds the plane source
+//! repository's reader, which resolves the pending migrations' code-floor headers, and stops when
+//! it cannot ([`ServeError::SourceRepository`]).
 //!
 //! Right after it loads the webhook secret, still before anything connects or binds, `serve`
 //! opens the SecretStore from the settings' `secret_store` with [`PgSecretStore::open`]. A key
@@ -195,6 +197,7 @@ use mintswarm_core::observe::ObserveService;
 use mintswarm_core::pins::github::GitHubPinHost;
 use mintswarm_core::pins::{PgPins, PinHost};
 use mintswarm_core::plane::{self, DatabaseConfigError, Intervals, Leader, Readiness, StartError};
+use mintswarm_core::plane_source;
 use mintswarm_core::priority::PgPriority;
 use mintswarm_core::probe::github::GitHubProbeHost;
 use mintswarm_core::probe::{ProbeReruns, ProbeRun, ProjectProbeHost, probe_loop};
@@ -329,6 +332,10 @@ pub enum ServeError {
     /// The client of GitHub's status page could not be built.
     #[error("cannot build the GitHub status page client")]
     StatusPage(#[source] ClientError),
+    /// The plane source repository's reader, which resolves the migrations' code-floor
+    /// headers, could not be built.
+    #[error("cannot build the plane source repository's reader")]
+    SourceRepository(#[source] ClientError),
     /// An address could not be bound.
     #[error(transparent)]
     Listen(webhooks::ServeError),
@@ -377,6 +384,9 @@ pub struct ServeSettings {
     pub self_logins: Vec<Login>,
     /// The delivery log file each accepted delivery is also appended to, if any.
     pub log: Option<PathBuf>,
+    /// Whether a pending migration whose code-floor header does not resolve refuses the start,
+    /// `--strict-code-floors`.
+    pub strict_code_floors: bool,
 }
 
 /// Why a delivery answered `202` was not stored.
@@ -3529,6 +3539,8 @@ async fn serve_plane(
     let status_page = StatusPageClient::new(config.github_status.endpoint.clone())
         .map_err(ServeError::StatusPage)?;
     let database = plane::database_config(&config.database)?;
+    let floors = plane_source::code_floors(&config, settings.strict_code_floors)
+        .map_err(ServeError::SourceRepository)?;
     // The shared secret may be unset only when every role with an `apps` entry has its own.
     let shared = match webhooks::load_secret(&settings.secret, |var| std::env::var_os(var)).await {
         Ok(secret) => Some(secret),
@@ -4038,6 +4050,7 @@ async fn serve_plane(
         &config.projects,
         &readiness_tx,
         Intervals::default(),
+        &floors,
     );
     let started = tokio::select! {
         started = start => Ok(started),
@@ -4779,6 +4792,7 @@ projects:
             },
             self_logins: Vec::new(),
             log: None,
+            strict_code_floors: false,
         };
         let log = DeliveryLog::with_writer("panics.jsonl".into(), Panicking);
         let running = tokio::spawn(run_with_log(

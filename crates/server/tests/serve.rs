@@ -1328,6 +1328,7 @@ async fn run_refuses_projects_that_share_a_repository_before_binding() {
         limits: Limits::default(),
         self_logins: Vec::new(),
         log: None,
+        strict_code_floors: false,
     };
     let result = run(config, settings, std::future::pending()).await;
     let Err(ServeError::Projects(shared)) = &result else {
@@ -1455,9 +1456,12 @@ mod pg_tests {
         use mintswarm_core::ext::{PgSecretStore, PgTx, SecretStore};
         use mintswarm_domain::auth::SecretRef;
 
-        mintswarm_core::plane::migrate(db.config())
-            .await
-            .expect("the test database is migrated");
+        mintswarm_core::plane::migrate(
+            db.config(),
+            &mintswarm_core::testing::merge_reads::unscripted_floors(),
+        )
+        .await
+        .expect("the test database is migrated");
         let settings = SecretStoreSettings {
             key: KeySource::Given(Secret::new(store_key)),
         };
@@ -2018,6 +2022,42 @@ github:
             warnings[0]["warning"]
                 .as_str()
                 .is_some_and(|warning| warning.contains("20990101000000_ghost")),
+            "{stderr}"
+        );
+    }
+
+    #[tokio::test]
+    async fn migrate_with_strict_code_floors_applies_the_embedded_tree() {
+        use super::support::split_warnings;
+
+        let db = pg::database().await.expect("a test database");
+        let dir = tempfile::TempDir::new().expect("a temporary directory");
+        let url = connection_string(db.config()).replace('"', "\\\"");
+        let config = dir.path().join("mintswarm.yaml");
+        std::fs::write(
+            &config,
+            format!("listen: 127.0.0.1:0\ndatabase:\n  url: \"{url}\"\nsecret_store:\n  key:\n    store: file\n    service: mintswarm-secret-store\n    account: plane\n"),
+        )
+        .expect("the settings are written");
+        let mut command = Command::new(BIN);
+        command
+            .current_dir(dir.path())
+            .args(["migrate", "--strict-code-floors", "--config"])
+            .arg(&config)
+            .stdin(Stdio::null());
+        for name in OVERRIDES {
+            command.env_remove(name);
+        }
+        let output = command.output().expect("migrate runs");
+        let stderr = String::from_utf8(output.stderr).expect("stderr is UTF-8");
+        assert_eq!(output.status.code(), Some(0), "{stderr}");
+        let stdout = String::from_utf8(output.stdout).expect("stdout is UTF-8");
+        assert!(stdout.starts_with("applied "), "{stdout}");
+        let (warnings, _) = split_warnings(&stderr);
+        assert!(
+            !warnings.iter().any(|warning| warning["warning"]
+                .as_str()
+                .is_some_and(|warning| warning.contains("code-floor"))),
             "{stderr}"
         );
     }
