@@ -142,6 +142,10 @@ impl WorkRoot {
     /// sibling, and the root is renamed into place only when all are full, so no root is ever
     /// seen under its final name half filled. A failed clone or rename removes the temporary;
     /// when that removal fails too, [`ItemRootError::NotRemoved`] names the path left.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument is one input of the root"
+    )]
     pub fn create_for_item(
         runner_dir: &Path,
         name: &WorkName,

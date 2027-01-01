@@ -38,7 +38,7 @@ decision_tracker: issues
 ";
 
 /// `settings.yaml` with the review caps the config requires.
-const SETTINGS: &str = "pipeline:\n  plan:\n    approval:\n      mode: human\n  plan-review: { max_rounds: 3 }\n  design-review: { max_rounds: 3 }\n  decomposition-review: { max_rounds: 3 }\n  review: { max_rounds: 5 }\n  landing:\n    mode: human\n    footprint: { lines_factor: 1.5 }\n";
+pub(super) const SETTINGS: &str = "pipeline:\n  plan:\n    approval:\n      mode: human\n  plan-review: { max_rounds: 3 }\n  design-review: { max_rounds: 3 }\n  decomposition-review: { max_rounds: 3 }\n  review: { max_rounds: 5 }\n  landing:\n    mode: human\n    footprint: { lines_factor: 1.5 }\n";
 
 /// The repository files: `a` declares `runner` and `docs`, `b` declares `ui`, `c` declares `api`.
 const REPOSITORIES: [(&str, &[&str]); 3] =
@@ -380,9 +380,8 @@ fn the_root_appears_only_when_every_tree_is_full() {
                 seen.set(seen.get() || std::fs::symlink_metadata(&final_path).is_ok());
                 let text = dest.to_string_lossy();
                 let staged = Path::new(&text[..text.find("/repos/").unwrap()]);
-                definitions_first.set(
-                    definitions_first.get() && staged.join("definitions/deep.txt").is_file(),
-                );
+                definitions_first
+                    .set(definitions_first.get() && staged.join("definitions/deep.txt").is_file());
                 let in_failing = repo.is_some_and(|repo| {
                     dest.to_string_lossy().contains(&format!("/repos/{repo}/"))
                 });

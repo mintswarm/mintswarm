@@ -350,9 +350,12 @@ fn snapshots_are_kept_while_pinned_or_the_work_head() {
     );
 }
 
+/// A regular file written: its path, mode and bytes.
+type Written = (Vec<u8>, u32, Vec<u8>);
+
 /// What `write_location_tree` wrote at `dest`: each regular file's path, mode and bytes, and each
 /// directory's path and mode, the root's included under the empty path.
-fn written(dest: &Path) -> (Vec<(Vec<u8>, u32, Vec<u8>)>, Vec<(Vec<u8>, u32)>) {
+fn written(dest: &Path) -> (Vec<Written>, Vec<(Vec<u8>, u32)>) {
     let mut files = Vec::new();
     let mut dirs = vec![(Vec::new(), mode(&std::fs::symlink_metadata(dest).unwrap()))];
     for (path, meta) in walk(dest) {
@@ -372,7 +375,10 @@ fn a_location_tree_is_its_files_read_only_with_the_path_stripped() {
     let fx = Fixture::new();
     let store = fx.fetched_store("location");
     let dest = fx.dir.path().join("dir-of-side");
-    assert_eq!(write_location_tree(&store, &fx.side, "dir", &dest).unwrap(), 2);
+    assert_eq!(
+        write_location_tree(&store, &fx.side, "dir", &dest).unwrap(),
+        2
+    );
     let (files, dirs) = written(&dest);
     assert_eq!(
         files,
@@ -425,7 +431,10 @@ fn a_location_tree_is_its_files_read_only_with_the_path_stripped() {
     );
     let commit = hostile(&fx, &store, "location", &tree);
     let nested = fx.dir.path().join("loc");
-    assert_eq!(write_location_tree(&store, &commit, "loc", &nested).unwrap(), 2);
+    assert_eq!(
+        write_location_tree(&store, &commit, "loc", &nested).unwrap(),
+        2
+    );
     let (files, dirs) = written(&nested);
     assert_eq!(
         files,
