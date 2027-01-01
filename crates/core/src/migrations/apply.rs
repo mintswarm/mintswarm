@@ -9,6 +9,11 @@
 //! code floor goes into the file's ledger row. With strict mode on, a header that does not
 //! resolve refuses the run there, before any file runs.
 //!
+//! When the code floors carry the descent gate, the gate checks the ledger's code floor rows as
+//! the run read them under the lock, right after the plan and before the headers are resolved,
+//! so a binary it refuses applies nothing, and no row another run applied can slip in between
+//! the check and the files.
+//!
 //! The lock is taken by polling, so that no statement is open while a run waits: a waiting
 //! `pg_advisory_lock` would hold a snapshot that a running `CREATE INDEX CONCURRENTLY` waits
 //! for. Until the first file runs, a run writes nothing but the idempotent ledger bootstrap.
@@ -33,8 +38,9 @@ use crate::queue::LOCK_WAIT_DEFAULT;
 #[cfg(all(test, feature = "pg-tests"))]
 mod unanswered_test;
 
+use super::descent::{self, DescentRefusal};
 use super::floors::{self, CodeFloors, RecordedFloor, UnresolvedFloor};
-use super::ledger::{self, Drift, KIND_MIGRATION, lines};
+use super::ledger::{self, Drift, KIND_MIGRATION, LedgerRow, lines};
 use super::narrowing::{self, Notice, Refusal};
 use super::sql::{self, Token};
 use super::tree::{Migration, Report, TreeError, Warning, validate};
@@ -169,6 +175,10 @@ pub enum ApplyError {
         /// Every file whose header did not resolve, in version order.
         unresolved: Vec<UnresolvedFloor>,
     },
+    /// The descent gate refused this binary: it cannot show that the build commit descends from
+    /// a code floor row's commit. Before applying, nothing was applied.
+    #[error("this binary is refused by the descent gate: {0}")]
+    Descent(Box<DescentRefusal>),
     /// A pending file's schema could not be created.
     #[error("the schema {schema:?} could not be created, and no file was applied")]
     Schema {
@@ -305,8 +315,10 @@ impl fmt::Display for OutsideFailure {
 /// stops the run before anything is written. The pending files' code-floor headers are then
 /// resolved through `floors`, each change read once; with strict mode on, one that does not
 /// resolve stops the run before any file runs, and otherwise it is a warning and its row keeps
-/// no merge commit. The pending files then run in version order, and
-/// the first failure stops the run. A transactional file runs in one transaction with its
+/// no merge commit. When `floors` carry the descent gate, it runs before the headers are
+/// resolved, over the ledger as read under the lock, and a refusal stops the run there with
+/// [`ApplyError::Descent`], before any file runs. The pending files then run in version order,
+/// and the first failure stops the run. A transactional file runs in one transaction with its
 /// ledger row; a file with the no-transaction header runs statement by statement outside a
 /// transaction, and its ledger row is written after it.
 ///
@@ -439,10 +451,13 @@ async fn locked<M: MergeReads>(
     floors: &CodeFloors<M>,
     warnings: &mut Vec<ApplyWarning>,
 ) -> (Result<Vec<Applied>, ApplyError>, bool) {
-    let pending = match prepare(client, report, tree, warnings).await {
-        Ok(pending) => pending,
+    let (pending, rows) = match prepare(client, report, tree, warnings).await {
+        Ok(prepared) => prepared,
         Err(error) => return (Err(error), true),
     };
+    if let Err(error) = descent::gate_locked(client, floors, &rows).await {
+        return (Err(error), true);
+    }
     let migrations: Vec<&Migration> = pending.iter().map(|(migration, _)| *migration).collect();
     let (recorded, unresolved) = floors::resolve(floors, &migrations).await;
     if floors.strict() && !unresolved.is_empty() {
@@ -600,13 +615,14 @@ pub(super) enum FileFailure<R> {
 }
 
 /// Creates the ledger if it is missing, plans the tree against it and runs the interim rule
-/// over the pending files. Gives the pending migrations with their bytes, in version order.
+/// over the pending files. Gives the pending migrations with their bytes, in version order, and
+/// the ledger's rows as it read them.
 async fn prepare<'a>(
     client: &LimitedClient,
     report: &'a Report,
     tree: &[(&'a str, &'a [u8])],
     warnings: &mut Vec<ApplyWarning>,
-) -> Result<Vec<(&'a Migration, &'a [u8])>, ApplyError> {
+) -> Result<Prepared<'a>, ApplyError> {
     let ledger_error = |error| match error {
         StatementError::Postgres(source) => ApplyError::Ledger { source },
         StatementError::Unanswered(source) => ApplyError::Unanswered { file: None, source },
@@ -649,8 +665,11 @@ async fn prepare<'a>(
         });
     }
     warnings.extend(verdict.advisories.into_iter().map(ApplyWarning::Advisory));
-    Ok(pending)
+    Ok((pending, rows))
 }
+
+/// What [`prepare`] gives: the pending migrations with their bytes, and the ledger's rows.
+type Prepared<'a> = (Vec<(&'a Migration, &'a [u8])>, Vec<LedgerRow>);
 
 /// Creates each pending file's schema when it is missing, before the first file runs.
 async fn create_schemas(

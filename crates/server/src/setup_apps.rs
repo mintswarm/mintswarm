@@ -361,7 +361,7 @@ async fn prepare<L>(
         Err(error) => return fail(stderr, chain(&error)),
     };
     let floors = match plane_source::code_floors(config, false) {
-        Ok(floors) => floors,
+        Ok(floors) => floors.with_gate(crate::build_commit()),
         Err(error) => {
             return fail(
                 stderr,

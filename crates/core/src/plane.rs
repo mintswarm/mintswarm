@@ -383,7 +383,9 @@ fn spawn_probe(
 }
 
 /// Applies the embedded migrations to the database of `config`, resolving and recording each
-/// pending file's code-floor header through `floors`, and gives what was applied.
+/// pending file's code-floor header through `floors`, and gives what was applied. When `floors`
+/// carry the descent gate, it checks the ledger's code floor rows under the migration lock
+/// before any file runs, and a refusal applies nothing; it does not check again after applying.
 pub async fn migrate<M: MergeReads>(
     config: &Config,
     floors: &CodeFloors<M>,
@@ -532,7 +534,11 @@ pub enum StartError {
 
 /// Starts the plane on the database of `config`: waits for the leader lock as
 /// [`Leader::acquire`] does, applies the embedded migrations with the code floors `floors`
-/// resolves, as [`migrate`] does, reconciles `projects` with
+/// resolves, as [`migrate`] does, runs the descent gate of `floors` again with
+/// [`descend`](migrations::descend) over every code floor row, the ones it has just applied
+/// included, answering from the floors' memo what an earlier check of the start asked, and a
+/// refusal of either check is [`StartError::Migrate`] with [`ApplyError::Descent`]; it then
+/// reconciles `projects` with
 /// [`projects::reconcile`] on a pool of its own, and starts the readiness probe, which runs until
 /// the returned [`Leader`] is dropped.
 ///
@@ -547,9 +553,34 @@ pub async fn start<M: MergeReads>(
     intervals: Intervals,
     floors: &CodeFloors<M>,
 ) -> Result<Leader, StartError> {
+    start_tree(
+        config,
+        projects,
+        readiness,
+        intervals,
+        floors,
+        migrations::embedded(),
+    )
+    .await
+}
+
+/// [`start`] with the migration tree `tree` in place of the embedded one, for the probe too.
+pub(crate) async fn start_tree<M: MergeReads>(
+    config: &Config,
+    projects: &[ProjectRecord],
+    readiness: &watch::Sender<Readiness>,
+    intervals: Intervals,
+    floors: &CodeFloors<M>,
+    tree: &'static [(&'static str, &'static [u8])],
+) -> Result<Leader, StartError> {
     let mut leader = Leader::acquire(config, intervals.lock, readiness).await;
     let work = async {
-        migrate(config, floors).await.map_err(StartError::Migrate)?;
+        migrations::apply(config, tree, floors)
+            .await
+            .map_err(StartError::Migrate)?;
+        migrations::descend(config, floors)
+            .await
+            .map_err(StartError::Migrate)?;
         let pool = Pool::builder(Manager::new(config.clone(), NoTls))
             .max_size(POOL_SIZE)
             .wait_timeout(Some(PROBE_TIMEOUT))
@@ -567,15 +598,14 @@ pub async fn start<M: MergeReads>(
         () = leader.lost() => return Err(StartError::LeaderLost),
         done = work => done?,
     };
-    leader.tasks.push(spawn_probe(
-        pool,
-        migrations::embedded(),
-        intervals.probe,
-        readiness.clone(),
-    ));
+    leader
+        .tasks
+        .push(spawn_probe(pool, tree, intervals.probe, readiness.clone()));
     Ok(leader)
 }
 
+#[cfg(all(test, feature = "pg-tests"))]
+mod descent_test;
 #[cfg(all(test, feature = "pg-tests"))]
 mod start_test;
 #[cfg(all(test, feature = "pg-tests"))]

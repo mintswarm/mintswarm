@@ -2794,7 +2794,9 @@ fn check_migrations(tree: &std::path::Path, base: &str) -> ExitCode {
 fn apply_migrations(config: &std::path::Path, strict: bool) -> Result<(), MainError> {
     let config = load_config(config)?;
     let database = plane::database_config(&config.database)?;
-    let floors = plane_source::code_floors(&config, strict).map_err(MainError::SourceRepository)?;
+    let floors = plane_source::code_floors(&config, strict)
+        .map_err(MainError::SourceRepository)?
+        .with_gate(mintswarm_server::build_commit());
     let outcome = runtime()?.block_on(plane::migrate(&database, &floors))?;
     println!("applied {} migration(s)", outcome.applied.len());
     Ok(())

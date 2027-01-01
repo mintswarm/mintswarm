@@ -11,15 +11,19 @@
 //! a database's ledger, without writing. A file with the no-transaction header runs outside a
 //! transaction. An up file's code-floor header is resolved to its change's merge commit through
 //! [`CodeFloors`] before any file runs, and recorded in the file's ledger row; strict mode
-//! refuses a run whose header does not resolve. [`down`] reverts the migrations above a named version, newest first, under the
-//! same lock, after [`down_plan`] has refused a missing target, a code floor or baseline it
-//! would cross, or a drift, before anything runs. [`check_against_base`] checks a branch's tree
+//! refuses a run whose header does not resolve. Code floors built with
+//! [`CodeFloors::with_gate`] carry the descent gate, which [`apply`] runs under its lock before
+//! any file and [`descend`] runs on its own connection: it refuses a binary whose build commit it
+//! cannot show descends from every code floor row of the ledger. [`down`] reverts the migrations
+//! above a named version, newest first, under the same lock, after [`down_plan`] has refused a
+//! missing target, a code floor or baseline it would cross, or a drift, before anything runs. [`check_against_base`] checks a branch's tree
 //! against its merge base's without a database: append-only base files, the full validation,
 //! the pending order, the interim narrowing rule, the code floor rules, no grant or revoke, and
 //! the enum header.
 
 mod apply;
 mod check;
+mod descent;
 mod down;
 mod floors;
 mod ledger;
@@ -42,6 +46,7 @@ pub use apply::{
 pub use check::{
     BaseRefused, BranchCheck, CheckError, CheckNotice, CheckWarning, check_against_base,
 };
+pub use descent::{DescentReason, DescentRefusal, descend};
 pub use down::{DownError, DownEvent, DownOutcome, DownPlan, DownWarning, down, down_plan};
 pub use floors::{CodeFloors, UnresolvedFloor, UnresolvedReason};
 pub(crate) use ledger::plan_on;
