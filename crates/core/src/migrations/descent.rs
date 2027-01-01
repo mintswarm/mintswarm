@@ -116,6 +116,8 @@ impl fmt::Display for DescentRefusal {
         }
         match &self.build {
             Some(build) => write!(f, "; the build commit is {}", build.0)?,
+            // The reason already says that there is none.
+            None if self.reason == DescentReason::NoBuildCommit => {}
             None => f.write_str("; no build commit")?,
         }
         write!(

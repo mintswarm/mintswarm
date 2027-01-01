@@ -87,6 +87,7 @@ async fn no_build_commit_refuses_any_code_floor_row() {
     ] {
         assert!(text.contains(part), "{part} in {text}");
     }
+    assert_eq!(text.matches("no build commit").count(), 1, "{text}");
 }
 
 #[tokio::test]
