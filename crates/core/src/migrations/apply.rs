@@ -15,6 +15,7 @@
 //! an index build may rightly run for minutes: under `serve` losing the leader lock ends them, by
 //! dropping the run, and under `mintswarm-server migrate` only the operator does.
 
+use std::convert::Infallible;
 use std::fmt;
 use std::time::Duration;
 
@@ -343,7 +344,7 @@ pub(crate) async fn apply_within(
 
 /// Takes the migration lock, trying again every [`LOCK_RETRY`] while another session holds it.
 /// No statement is open between tries.
-async fn lock(client: &LimitedClient) -> Result<(), StatementError> {
+pub(super) async fn lock(client: &LimitedClient) -> Result<(), StatementError> {
     loop {
         let taken: bool = client
             .query_one("SELECT pg_try_advisory_lock($1)", &[&MIGRATION_LOCK_KEY])
@@ -356,24 +357,41 @@ async fn lock(client: &LimitedClient) -> Result<(), StatementError> {
     }
 }
 
+/// Why the migration lock could not be released.
+pub(super) enum Release {
+    /// The session did not hold the lock.
+    NotHeld,
+    /// The server refused the unlock, or the connection failed.
+    Postgres(tokio_postgres::Error),
+    /// The unlock got no answer in time.
+    Unanswered(Unanswered),
+}
+
 /// Releases the migration lock. A `false` answer means the session did not hold it.
-async fn unlock(client: &LimitedClient) -> Result<(), ApplyError> {
+pub(super) async fn release(client: &LimitedClient) -> Result<(), Release> {
     let row = client
         .query_one("SELECT pg_advisory_unlock($1)", &[&MIGRATION_LOCK_KEY])
         .await
         .map_err(|error| match error {
-            StatementError::Postgres(source) => ApplyError::Unlock {
-                source: Some(source),
-            },
-            StatementError::Unanswered(source) => ApplyError::Unanswered { file: None, source },
+            StatementError::Postgres(source) => Release::Postgres(source),
+            StatementError::Unanswered(source) => Release::Unanswered(source),
         })?;
     match row.try_get::<_, bool>(0) {
         Ok(true) => Ok(()),
-        Ok(false) => Err(ApplyError::Unlock { source: None }),
-        Err(source) => Err(ApplyError::Unlock {
-            source: Some(source),
-        }),
+        Ok(false) => Err(Release::NotHeld),
+        Err(source) => Err(Release::Postgres(source)),
     }
+}
+
+/// Releases the migration lock after an up run.
+async fn unlock(client: &LimitedClient) -> Result<(), ApplyError> {
+    release(client).await.map_err(|error| match error {
+        Release::NotHeld => ApplyError::Unlock { source: None },
+        Release::Postgres(source) => ApplyError::Unlock {
+            source: Some(source),
+        },
+        Release::Unanswered(source) => ApplyError::Unanswered { file: None, source },
+    })
 }
 
 /// The part of a run under the lock. Gives the applied files or the error, and whether the
@@ -392,13 +410,19 @@ async fn locked(
     if let Err(error) = create_schemas(client, &pending).await {
         return (Err(error), true);
     }
-    let insert = ledger::insert_statement();
     let mut applied = Vec::new();
     for (migration, bytes) in pending {
+        let write = LedgerWrite::Insert {
+            schema: &migration.schema,
+            version: &migration.version,
+            name: &migration.name,
+            sha256: ledger::digest(bytes),
+        };
+        let file = migration.up.as_str();
         let run = if migration.no_transaction {
-            run_outside(client, &insert, migration, bytes).await
+            run_outside(client, &migration.schema, bytes, &write, accept_insert).await
         } else {
-            run_file(client, &insert, migration, bytes).await
+            run_file(client, &migration.schema, bytes, &write, accept_insert).await
         };
         match run {
             Ok(()) => applied.push(Applied {
@@ -407,10 +431,108 @@ async fn locked(
                 name: migration.name.clone(),
                 file: migration.up.clone(),
             }),
-            Err((error, unlockable)) => return (Err(error), unlockable),
+            Err((failure, unlockable)) => return (Err(up_error(file, failure)), unlockable),
         }
     }
     (Ok(applied), true)
+}
+
+/// An insert is accepted whatever it counts, as before the runners were shared.
+fn accept_insert(_rows: u64) -> Result<(), Infallible> {
+    Ok(())
+}
+
+/// The error of an up file's failure, naming the up file.
+fn up_error(file: &str, failure: FileFailure<Infallible>) -> ApplyError {
+    let file = file.to_owned();
+    match failure {
+        FileFailure::Failed(source) => ApplyError::Failed { file, source },
+        FileFailure::Escaped(source) => ApplyError::Escaped { file, source },
+        FileFailure::OutcomeUnknown(source) => ApplyError::OutcomeUnknown { file, source },
+        FileFailure::Unanswered(source) => ApplyError::Unanswered {
+            file: Some(file),
+            source,
+        },
+        FileFailure::Outside { reason, source } => ApplyError::OutsideTransaction {
+            file,
+            reason,
+            source,
+        },
+        FileFailure::Refused(never) => match never {},
+    }
+}
+
+/// The migration ledger write that goes with a file: in its transaction, or after it outside
+/// one.
+pub(super) enum LedgerWrite<'a> {
+    /// Records an applied up file.
+    Insert {
+        /// The schema.
+        schema: &'a str,
+        /// The version.
+        version: &'a str,
+        /// The name.
+        name: &'a str,
+        /// The sha256 of the up file's bytes.
+        sha256: Vec<u8>,
+    },
+    /// Deletes the row of a reverted migration.
+    Delete {
+        /// The schema.
+        schema: &'a str,
+        /// The version.
+        version: &'a str,
+    },
+}
+
+impl LedgerWrite<'_> {
+    /// Sends the write, and gives how many rows it affected.
+    async fn send(&self, client: &LimitedClient) -> Result<u64, StatementError> {
+        match self {
+            Self::Insert {
+                schema,
+                version,
+                name,
+                sha256,
+            } => {
+                client
+                    .execute(
+                        &ledger::insert_statement(),
+                        &[schema, version, name, &KIND_MIGRATION, sha256],
+                    )
+                    .await
+            }
+            Self::Delete { schema, version } => {
+                client
+                    .execute(&ledger::delete_statement(), &[schema, version])
+                    .await
+            }
+        }
+    }
+}
+
+/// Why a file run with its migration ledger write stopped, whichever way it runs; each caller
+/// names its own file and words it. `R` is why the caller refuses what the write affected.
+pub(super) enum FileFailure<R> {
+    /// The file or its write failed and was rolled back.
+    Failed(tokio_postgres::Error),
+    /// The file's own transaction control may have ended the runner's transaction; the write
+    /// is not made.
+    Escaped(Option<tokio_postgres::Error>),
+    /// The `COMMIT`, or the write after a no-transaction file, got no clear answer.
+    OutcomeUnknown(Unanswered),
+    /// A statement the runner sent itself got no answer, and the connection is closed.
+    Unanswered(Unanswered),
+    /// A no-transaction file stopped; the reason says how much of it ran.
+    Outside {
+        /// Where the file stopped.
+        reason: OutsideFailure,
+        /// The client's error, when a statement failed.
+        source: Option<tokio_postgres::Error>,
+    },
+    /// The caller refused what the write affected inside the file's transaction, which was
+    /// rolled back.
+    Refused(R),
 }
 
 /// Creates the ledger if it is missing, plans the tree against it and runs the interim rule
@@ -492,159 +614,105 @@ async fn create_schemas(
     Ok(())
 }
 
-/// Runs one file and its ledger row in one transaction. On an error, gives it with whether the
+/// Runs one file and its migration ledger write in one transaction. `accept` refuses what the
+/// write affected, which rolls the transaction back. On an error, gives it with whether the
 /// session can still release the lock.
 ///
 /// The transaction's id is read before and after the file: a file whose own transaction
-/// control ended the runner's transaction gets no ledger row. The file's text waits for its
+/// control ended the runner's transaction gets no ledger write. The file's text waits for its
 /// answer with no limit; every other statement waits the client's limit.
-async fn run_file(
+pub(super) async fn run_file<R>(
     client: &LimitedClient,
-    insert: &str,
-    migration: &Migration,
+    schema: &str,
     bytes: &[u8],
-) -> Result<(), (ApplyError, bool)> {
-    let file = &migration.up;
+    write: &LedgerWrite<'_>,
+    accept: impl Fn(u64) -> Result<(), R>,
+) -> Result<(), (FileFailure<R>, bool)> {
     // The tree check refused every file that is not UTF-8.
     let text = std::str::from_utf8(bytes).unwrap_or_default();
-    let failed = |source| ApplyError::Failed {
-        file: file.clone(),
-        source,
-    };
-    let escaped = |source| ApplyError::Escaped {
-        file: file.clone(),
-        source,
-    };
-    let lost = |source| {
-        (
-            ApplyError::Unanswered {
-                file: Some(file.clone()),
-                source,
-            },
-            false,
-        )
-    };
+    let lost = |source| (FileFailure::Unanswered(source), false);
 
-    let txid = match open(client, &migration.schema).await {
+    let txid = match open(client, schema).await {
         Ok(txid) => txid,
-        Err(StatementError::Postgres(source)) => return Err(abandon(client, failed(source)).await),
+        Err(StatementError::Postgres(source)) => {
+            return Err(abandon(client, FileFailure::Failed(source)).await);
+        }
         Err(StatementError::Unanswered(source)) => return Err(lost(source)),
     };
     match client.batch_execute_unlimited(text).await {
         Ok(()) => {}
         Err(StatementError::Postgres(source)) => {
             let rolled_back = client.batch_execute("ROLLBACK").await.is_ok();
-            let error = if has_transaction_control(text) || committed(client, txid).await {
-                escaped(Some(source))
+            let failure = if has_transaction_control(text) || committed(client, txid).await {
+                FileFailure::Escaped(Some(source))
             } else {
-                failed(source)
+                FileFailure::Failed(source)
             };
-            return Err((error, rolled_back));
+            return Err((failure, rolled_back));
         }
         Err(StatementError::Unanswered(source)) => return Err(lost(source)),
     }
     match current_txid(client).await {
         Ok(now) if now == txid => {}
-        Ok(_) => return Err(abandon(client, escaped(None)).await),
+        Ok(_) => return Err(abandon(client, FileFailure::Escaped(None)).await),
         Err(StatementError::Unanswered(source)) => return Err(lost(source)),
         Err(StatementError::Postgres(source)) if has_transaction_control(text) => {
-            return Err(abandon(client, escaped(Some(source))).await);
+            return Err(abandon(client, FileFailure::Escaped(Some(source))).await);
         }
         Err(StatementError::Postgres(source)) => {
-            return Err(abandon(client, failed(source)).await);
+            return Err(abandon(client, FileFailure::Failed(source)).await);
         }
     }
-    let recorded = client
-        .execute(
-            insert,
-            &[
-                &migration.schema,
-                &migration.version,
-                &migration.name,
-                &KIND_MIGRATION,
-                &ledger::digest(bytes),
-            ],
-        )
-        .await;
-    match recorded {
-        Ok(_) => {}
+    match write.send(client).await {
+        Ok(rows) => {
+            if let Err(refusal) = accept(rows) {
+                return Err(abandon(client, FileFailure::Refused(refusal)).await);
+            }
+        }
         Err(StatementError::Postgres(source)) => {
-            return Err(abandon(client, failed(source)).await);
+            return Err(abandon(client, FileFailure::Failed(source)).await);
         }
         Err(StatementError::Unanswered(source)) => return Err(lost(source)),
     }
     match client.commit().await {
         Ok(()) => Ok(()),
         // The server answered that it rolled back.
-        Err(StatementError::Postgres(source)) => Err((
-            ApplyError::Failed {
-                file: file.clone(),
-                source,
-            },
-            true,
-        )),
-        Err(StatementError::Unanswered(source)) => Err((
-            ApplyError::OutcomeUnknown {
-                file: file.clone(),
-                source,
-            },
-            true,
-        )),
+        Err(StatementError::Postgres(source)) => Err((FileFailure::Failed(source), true)),
+        Err(StatementError::Unanswered(source)) => Err((FileFailure::OutcomeUnknown(source), true)),
     }
 }
 
 /// Runs one file with the no-transaction header: each statement on its own, outside a
-/// transaction, in the file's schema, and then its ledger row. On an error, gives it with
-/// whether the session can still release the lock, which it can unless an answer is missing.
+/// transaction, in the file's schema, and then its migration ledger write, which commits by
+/// itself. When `accept` refuses what the write affected, the file stops with
+/// [`OutsideFailure::Record`]. On an error, gives it with whether the session can still release
+/// the lock, which it can unless an answer is missing.
 ///
 /// A file holding its own transaction control is refused before any statement runs. The file's
 /// statements wait for their answer with no limit; every other statement waits the client's
 /// limit.
-async fn run_outside(
+pub(super) async fn run_outside<R>(
     client: &LimitedClient,
-    insert: &str,
-    migration: &Migration,
+    schema: &str,
     bytes: &[u8],
-) -> Result<(), (ApplyError, bool)> {
-    let file = &migration.up;
+    write: &LedgerWrite<'_>,
+    accept: impl Fn(u64) -> Result<(), R>,
+) -> Result<(), (FileFailure<R>, bool)> {
     // The tree check refused every file that is not UTF-8.
     let text = std::str::from_utf8(bytes).unwrap_or_default();
-    let outside = |reason, source| {
-        (
-            ApplyError::OutsideTransaction {
-                file: file.clone(),
-                reason,
-                source,
-            },
-            true,
-        )
-    };
-    let lost = |source| {
-        (
-            ApplyError::Unanswered {
-                file: Some(file.clone()),
-                source,
-            },
-            false,
-        )
-    };
+    let outside = |reason, source| (FileFailure::Outside { reason, source }, true);
+    let lost = |source| (FileFailure::Unanswered(source), false);
     let statements = match sql::split(text) {
         Ok(statements) if !has_transaction_control(text) => statements,
         _ => return Err(outside(OutsideFailure::TransactionControl, None)),
     };
     match client
-        .batch_execute(&format!("SET search_path TO {}", quoted(&migration.schema)))
+        .batch_execute(&format!("SET search_path TO {}", quoted(schema)))
         .await
     {
         Ok(()) => {}
         Err(StatementError::Postgres(source)) => {
-            return Err((
-                ApplyError::Failed {
-                    file: file.clone(),
-                    source,
-                },
-                true,
-            ));
+            return Err((FileFailure::Failed(source), true));
         }
         Err(StatementError::Unanswered(source)) => return Err(lost(source)),
     }
@@ -671,29 +739,11 @@ async fn run_outside(
         }
         Err(StatementError::Unanswered(source)) => return Err(lost(source)),
     }
-    let recorded = client
-        .autocommit(client.execute(
-            insert,
-            &[
-                &migration.schema,
-                &migration.version,
-                &migration.name,
-                &KIND_MIGRATION,
-                &ledger::digest(bytes),
-            ],
-        ))
-        .await;
-    match recorded {
-        Ok(_) => Ok(()),
+    match client.autocommit(write.send(client)).await {
+        Ok(rows) => accept(rows).map_err(|_| outside(OutsideFailure::Record, None)),
         // The server answered that it rolled back.
         Err(StatementError::Postgres(source)) => Err(outside(OutsideFailure::Record, Some(source))),
-        Err(StatementError::Unanswered(source)) => Err((
-            ApplyError::OutcomeUnknown {
-                file: file.clone(),
-                source,
-            },
-            true,
-        )),
+        Err(StatementError::Unanswered(source)) => Err((FileFailure::OutcomeUnknown(source), true)),
     }
 }
 
@@ -725,11 +775,11 @@ async fn committed(client: &LimitedClient, txid: i64) -> bool {
         .is_some_and(|status| status.as_deref() == Some("committed"))
 }
 
-/// Rolls the file's transaction back after `error`, and gives the error with whether the
-/// rollback succeeded, and so whether the session can still release the lock.
-async fn abandon(client: &LimitedClient, error: ApplyError) -> (ApplyError, bool) {
+/// Rolls the file's transaction back after `failure`, and gives it with whether the rollback
+/// succeeded, and so whether the session can still release the lock.
+async fn abandon<R>(client: &LimitedClient, failure: FileFailure<R>) -> (FileFailure<R>, bool) {
     let rolled_back = client.batch_execute("ROLLBACK").await.is_ok();
-    (error, rolled_back)
+    (failure, rolled_back)
 }
 
 /// Whether a file holds a top-level statement that starts or ends a transaction, through which

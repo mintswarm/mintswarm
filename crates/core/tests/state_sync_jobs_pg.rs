@@ -8,7 +8,9 @@
 //! repository, read from the queue before any executor runs; and the facts of the keeper's
 //! merges on the pull request's cause, appended in the evaluate job's completion after its row
 //! locks and before the job log's head, beside other writers without deadlock, and in the
-//! failure of an evaluation that merged and then asked for a retry, once.
+//! failure of an evaluation that merged and then asked for a retry, once; and the approvals'
+//! facts on an issue's approvals cause, the same way, with the retry asked for by state-sync or
+//! by the approvals themselves.
 //!
 //! Every wait polls with a bounded deadline; the timings are short, with margins for a loaded
 //! machine. Runs only with `--features pg-tests` and a local Postgres or container image.
@@ -3222,5 +3224,394 @@ async fn a_merge_whose_release_then_fails_stores_its_facts_once() {
             .await,
         1,
         "the release's attempt failed and was tried again"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// The approvals' facts on an issue's approvals cause.
+
+/// The plan artefact's body, which every approval package binds.
+const APPROVED_PLAN: &str = "# Plan\n";
+
+/// The settings of the approvals' evaluations: the issue's owner approves a plan, which may be
+/// `plan approved`.
+fn approvals_settings() -> Settings {
+    use mintswarm_config::{Action, ActionTable, ActionTrust, PLAN_APPROVED, People};
+    let owner = ActionTrust {
+        people: People::IssueOwner,
+        apps: Vec::new(),
+        required_checks: Vec::new(),
+    };
+    let mut settings = settings(REPO);
+    settings.state.options = REQUIRED_OPTIONS
+        .iter()
+        .chain(&[PLAN_APPROVED])
+        .map(|name| StateOption {
+            name: (*name).to_owned(),
+            status: status_of(name),
+        })
+        .collect();
+    settings.actions = ActionTable::default().with(Action::ApprovePlan, owner);
+    settings
+}
+
+/// Seeds issue `number` awaiting approval with a plan package binding its plan artefact, and
+/// the owner's `approve` after it.
+fn seed_approval(fake: &FakeTracker, number: u64) {
+    use mintswarm_config::AWAITING_APPROVAL;
+    use mintswarm_rules::binding::digest;
+    use mintswarm_rules::command::{BindingEntry, PackageKind, binding_list};
+    use mintswarm_rules::output::canonical;
+    seed(fake, number, true, AWAITING_APPROVAL, &[]);
+    fake.set_role(Login(MAINTAINER.to_owned()), RepoRole::Write);
+    fake.add_artifact(
+        &IssueNumber(number),
+        2,
+        Artifact {
+            name: "Plan".to_owned(),
+            body: APPROVED_PLAN.to_owned(),
+        },
+    );
+    let sha = digest(canonical(APPROVED_PLAN).as_bytes());
+    let kind = PackageKind::Plan;
+    let entries = [BindingEntry {
+        kind: kind.artefact_kind(),
+        sha256: sha.clone(),
+        number: 2,
+    }];
+    let comment = |id: u64, author: &str, at: &str, body: String| Comment {
+        id,
+        author: Login(author.to_owned()),
+        author_is_bot: author.ends_with("[bot]"),
+        body,
+        created_at: at.to_owned(),
+        updated_at: at.to_owned(),
+        url: format!("https://github.com/{REPO}/issues/{number}#issuecomment-{id}"),
+    };
+    fake.add_comment(
+        &IssueNumber(number),
+        comment(
+            10,
+            BOT,
+            "2026-11-29T09:00:00Z",
+            format!(
+                "{}\n{}\n{}\n",
+                kind.marker(),
+                kind.digest_line(&sha),
+                binding_list(&entries)
+            ),
+        ),
+    );
+    fake.add_comment(
+        &IssueNumber(number),
+        comment(11, MAINTAINER, "2026-11-29T09:05:00Z", "approve".to_owned()),
+    );
+}
+
+impl World {
+    /// The approvals' evaluators over `fake`, writing their facts and reading the item's facts
+    /// from the facts table, their lines in the world's.
+    fn approvals_evaluator(&self, fake: &Arc<FakeTracker>) -> Evaluator<FakeTracker, MemoryBlobs> {
+        let lines = Arc::clone(&self.lines);
+        Evaluator::new(
+            tracking_handles(Arc::clone(fake)),
+            tracker_key(),
+            Arc::new(MemoryBlobs::new()),
+            approvals_settings(),
+        )
+        .with_approvals()
+        .with_facts(fact_writer(REPO))
+        .with_item_facts(Arc::new(self.facts()))
+        .with_sink(Arc::new(move |line: &str| {
+            let line: Value = serde_json::from_str(line).expect("a line is JSON");
+            lines
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((Instant::now(), line));
+        }))
+    }
+
+    /// An executor running the `evaluate` jobs of the world's first project with the
+    /// approvals' evaluators over `fake`, on a queue of its own.
+    fn approvals_executor(&self, fake: &Arc<FakeTracker>) -> PlaneExecutor {
+        let queue = PgJobQueue::new(pool_on(&self.db));
+        let evaluate = EvaluateHandler::new(
+            queue.clone(),
+            [(self.p.project.clone(), self.approvals_evaluator(fake))],
+        )
+        .with_settle(SETTLE);
+        let mut handlers = Handlers::new();
+        handlers.insert(
+            Kind::Job(JobKind::Evaluate),
+            Arc::new(evaluate) as Arc<dyn PlaneJobHandler>,
+        );
+        PlaneExecutor::start(
+            queue,
+            self.db.config().clone(),
+            handlers,
+            Vec::new(),
+            retries(),
+            KEEPER_TIMINGS,
+            |_: &ExecutorReport<'_>| {},
+        )
+    }
+
+    /// The stored `decision_taken` facts of issue `number`.
+    async fn decisions_of(&self, number: u64) -> usize {
+        self.facts_of(number)
+            .await
+            .iter()
+            .filter(|fact| matches!(fact, Fact::DecisionTaken(_)))
+            .count()
+    }
+
+    /// The stored `state_changed` facts of issue `number` with cause `approval`.
+    async fn approval_changes_of(&self, number: u64) -> Vec<kinds::StateChanged> {
+        self.state_changed_of(number)
+            .await
+            .into_iter()
+            .filter(|fact| fact.cause == Some(StateCause::Approval))
+            .collect()
+    }
+}
+
+/// How many decision records the plane posted on issue `number`.
+fn records_on(fake: &FakeTracker, number: u64) -> usize {
+    fake.comments(&IssueNumber(number))
+        .iter()
+        .filter(|comment| {
+            matches!(
+                mintswarm_rules::render::decision::read(&comment.body),
+                Some(mintswarm_rules::render::decision::Marker::Decision { .. })
+            )
+        })
+        .count()
+}
+
+#[tokio::test]
+async fn an_approvals_facts_follow_the_row_locks_and_precede_the_job_log_head() {
+    // With `facts_head` held, the completion waits on it holding the job's row and not the job
+    // log's head.
+    let world = world().await;
+    let fake = Arc::new(FakeTracker::new(Login(BOT.to_owned())));
+    fake.set_now(FIRST);
+    seed_approval(&fake, 7);
+    let holder = hold(&world, FACTS_HEAD_ROW).await;
+    let _executor = world.approvals_executor(&fake);
+    plan_at(
+        &world,
+        7,
+        &Entry::approvals(ApprovalCause::Triggered),
+        TRIGGERED_PRIORITY,
+    )
+    .await;
+    until("the approvals line", async || {
+        world.approvals_lines_of(7).len() == 1
+    })
+    .await;
+    let line = &world.approvals_lines_of(7)[0];
+    assert_eq!(line["facts"]["decision"], "built", "{line}");
+    until_waiting(&world).await;
+    assert!(
+        held(&world.admin, EVALUATE_ROWS).await,
+        "the job's row is locked"
+    );
+    assert!(
+        !held(&world.admin, JOB_LOG_HEAD_ROW).await,
+        "the job log's head is not taken yet"
+    );
+    assert_eq!(world.decisions_of(7).await, 0);
+    holder.batch_execute("COMMIT").await.expect("the hold ends");
+    until("the approval's facts", async || {
+        world.decisions_of(7).await == 1
+    })
+    .await;
+    assert_eq!(world.approval_changes_of(7).await.len(), 1);
+
+    // With the job log's head held, the completion still commits its facts: nothing before the
+    // append takes the head.
+    let world = self::world().await;
+    let fake = Arc::new(FakeTracker::new(Login(BOT.to_owned())));
+    fake.set_now(FIRST);
+    seed_approval(&fake, 7);
+    let holder = hold(&world, JOB_LOG_HEAD_ROW).await;
+    let _executor = world.approvals_executor(&fake);
+    plan_at(
+        &world,
+        7,
+        &Entry::approvals(ApprovalCause::Triggered),
+        TRIGGERED_PRIORITY,
+    )
+    .await;
+    until("the facts while the head is held", async || {
+        world.decisions_of(7).await == 1
+    })
+    .await;
+    holder.batch_execute("COMMIT").await.expect("the hold ends");
+}
+
+#[tokio::test]
+async fn approvals_recording_facts_beside_job_log_appends_finish_without_deadlock() {
+    const ISSUES: u64 = 8;
+    const ROUNDS: usize = 20;
+    let world = world().await;
+    let fake = Arc::new(FakeTracker::new(Login(BOT.to_owned())));
+    fake.set_now(FIRST);
+    for number in 1..=ISSUES {
+        seed_approval(&fake, number);
+    }
+    let _first = world.approvals_executor(&fake);
+    let _second = world.approvals_executor(&fake);
+    for number in 1..=ISSUES {
+        plan_at(
+            &world,
+            number,
+            &Entry::approvals(ApprovalCause::Triggered),
+            TRIGGERED_PRIORITY,
+        )
+        .await;
+    }
+    let log = PgJobLog::new(pool_on(&world.db));
+    let facts = world.facts();
+    let logs = async {
+        for _ in 0..ROUNDS {
+            log.append(other_event())
+                .await
+                .expect("the job log appends");
+        }
+    };
+    let appends = async {
+        for round in 0..ROUNDS {
+            let appended = facts
+                .append(&[other_fact(100, round)])
+                .await
+                .expect("the facts append");
+            assert_eq!(appended.stored, 1);
+        }
+    };
+    let approvals = until("every approval", async || {
+        world.jobs("JOB_KIND_EVALUATE").await == 0
+    });
+    tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::join!(logs, appends, approvals)
+    })
+    .await
+    .expect("every writer ends");
+    for number in 1..=ISSUES {
+        assert_eq!(world.decisions_of(number).await, 1, "#{number}");
+        assert_eq!(
+            world.approval_changes_of(number).await.len(),
+            1,
+            "#{number}"
+        );
+    }
+    assert_eq!(
+        world
+            .attempts("JOB_KIND_EVALUATE", "ATTEMPT_OUTCOME_KIND_FAILED")
+            .await,
+        0,
+        "no attempt failed, on a deadlock or otherwise"
+    );
+    assert_eq!(world.state_changed_of(100).await.len(), ROUNDS);
+}
+
+#[tokio::test]
+async fn an_approval_whose_state_sync_then_fails_stores_its_facts_in_the_failure_once() {
+    use mintswarm_config::{AWAITING_APPROVAL, PLAN_APPROVED};
+    let world = world().await;
+    let fake = Arc::new(FakeTracker::new(Login(BOT.to_owned())));
+    fake.set_now(FIRST);
+    seed_approval(&fake, 7);
+    // State-sync's blocker read fails once: its line ends `failed` and asks for the retry, and
+    // the approvals still post their record in the same run.
+    fake.fail_blocked_by_reads(&IssueNumber(7), 1);
+    let holder = hold(&world, FACTS_HEAD_ROW).await;
+    let _executor = world.approvals_executor(&fake);
+    plan_at(&world, 7, &Entry::swept(), SWEEP_PRIORITY).await;
+    until("the first approvals line", async || {
+        world.approvals_lines_of(7).len() == 1
+    })
+    .await;
+    let sync = world.lines_of(7);
+    assert_eq!(sync[0]["outcome"], "failed", "{sync:?}");
+    assert!(
+        sync[0]["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.starts_with("blocker read")),
+        "{sync:?}"
+    );
+    let approvals = world.approvals_lines_of(7);
+    assert_eq!(approvals[0]["retry"], false, "{approvals:?}");
+    assert!(
+        approvals[0]["wrote"]
+            .as_array()
+            .is_some_and(|wrote| wrote.contains(&Value::from("record"))),
+        "{approvals:?}"
+    );
+    until_waiting(&world).await;
+    assert!(
+        held(&world.admin, EVALUATE_ROWS).await,
+        "the failing attempt holds the job's row"
+    );
+    assert_eq!(world.decisions_of(7).await, 0);
+    holder.batch_execute("COMMIT").await.expect("the hold ends");
+    until("the failure's facts", async || {
+        world.decisions_of(7).await == 1
+    })
+    .await;
+    until("the retried evaluation", async || {
+        world.approvals_lines_of(7).len() >= 2 && world.jobs("JOB_KIND_EVALUATE").await == 0
+    })
+    .await;
+    assert_eq!(records_on(&fake, 7), 1, "the retry posts no record");
+    assert_eq!(world.decisions_of(7).await, 1);
+    let changes = world.approval_changes_of(7).await;
+    assert_eq!(changes.len(), 1, "{changes:?}");
+    assert_eq!(
+        (changes[0].from.as_str(), changes[0].to.as_str()),
+        (AWAITING_APPROVAL, PLAN_APPROVED)
+    );
+    assert_eq!(
+        world
+            .attempts("JOB_KIND_EVALUATE", "ATTEMPT_OUTCOME_KIND_FAILED")
+            .await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn an_approval_whose_release_then_fails_stores_its_facts_in_the_failure_once() {
+    let world = world().await;
+    let fake = Arc::new(FakeTracker::new(Login(BOT.to_owned())));
+    fake.set_now(FIRST);
+    seed_approval(&fake, 7);
+    // The release after the record fails in a way that may clear: the approvals ask for the
+    // retry.
+    fake.fail_next_call(FakeCall::Release);
+    let _executor = world.approvals_executor(&fake);
+    plan_at(
+        &world,
+        7,
+        &Entry::approvals(ApprovalCause::Triggered),
+        TRIGGERED_PRIORITY,
+    )
+    .await;
+    until("the retried evaluation", async || {
+        world.approvals_lines_of(7).len() >= 2 && world.jobs("JOB_KIND_EVALUATE").await == 0
+    })
+    .await;
+    let lines = world.approvals_lines_of(7);
+    assert_eq!(lines[0]["retry"], true, "{lines:?}");
+    assert_eq!(lines[0]["facts"]["decision"], "built", "{lines:?}");
+    // The retry's completion pass finds the decision stored by the failure and adds none.
+    assert_eq!(lines[1]["facts"]["decision"], "stored", "{lines:?}");
+    assert_eq!(records_on(&fake, 7), 1);
+    assert_eq!(world.decisions_of(7).await, 1);
+    assert_eq!(world.approval_changes_of(7).await.len(), 1);
+    assert_eq!(
+        world
+            .attempts("JOB_KIND_EVALUATE", "ATTEMPT_OUTCOME_KIND_FAILED")
+            .await,
+        1
     );
 }

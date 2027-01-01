@@ -32,6 +32,9 @@ pub use bindings::{
 pub enum Command {
     /// Approve what the latest approval package binds.
     Approve,
+    /// Ask for changes to the item in the latest approval package: the item goes back to its
+    /// stage, with the comment's other lines saying what to change.
+    Changes,
     /// Reject what the latest approval package binds.
     Reject,
     /// Ask for the commands valid on the issue now.
@@ -40,12 +43,18 @@ pub enum Command {
 
 impl Command {
     /// Every command, in the order the Commands section lists them.
-    pub const ALL: [Command; 3] = [Command::Approve, Command::Reject, Command::Help];
+    pub const ALL: [Command; 4] = [
+        Command::Approve,
+        Command::Changes,
+        Command::Reject,
+        Command::Help,
+    ];
 
     /// The word that gives the command, in lower case.
     pub const fn word(self) -> &'static str {
         match self {
             Command::Approve => "approve",
+            Command::Changes => "changes",
             Command::Reject => "reject",
             Command::Help => "help",
         }

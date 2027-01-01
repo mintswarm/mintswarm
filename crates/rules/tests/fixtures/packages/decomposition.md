@@ -67,5 +67,6 @@ Re-classified from Task to Plan: the store and the editor are two changes.
 <details><summary>Commands</summary>
 
 - `approve`: approve the decomposition in the latest approval package; the comment's other lines are a note.
+- `changes`: ask for changes to the decomposition in the latest approval package; the comment's other lines say what to change.
 
 </details>
