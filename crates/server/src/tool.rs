@@ -10,10 +10,17 @@
 //!   replaced it, on the keeper's Q&A record of that decision.
 //! - [`settle_threads`]: `tool settle-threads` resolves a pull request's settled review threads
 //!   before approval is asked, and says which others are open.
+//! - [`tag_release`]: `tool tag-release`, the keeper's release tag: the annotated tag
+//!   `vX.Y.Z[-pre]` on a commit of the work branch whose workspace version it names, on the
+//!   keeper's Q&A record of the maintainer's request.
+//!
+//! [`work_branch`] reads a repository's work branch from a project setup file for the keeper
+//! tools that take `--setup`.
 
 pub mod close_issue;
 pub mod file_tickets;
 pub mod settle_threads;
+pub mod tag_release;
 
 use std::path::{Path, PathBuf};
 
