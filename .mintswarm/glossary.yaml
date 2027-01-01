@@ -5472,3 +5472,14 @@ terms:
     kind: "project"
     see: ["approval package", "artefact review", "review round"]
     refs: [".mintswarm/dogfood/plan-approval/README.md", ".mintswarm/dogfood/design-approval/README.md"]
+
+  - term: "creation step"
+    definition: >-
+      One step of creating or recovering a GitHub App through the manifest flow, from the
+      manifest check before the page to the settings write, which reports done, waiting, or
+      failed with its reason, what already exists on GitHub and locally, and the next safe
+      action.
+    kind: "project"
+    see: ["manifest flow"]
+    not: ["setup step"]
+    refs: ["docs/architecture/authentication.md"]
