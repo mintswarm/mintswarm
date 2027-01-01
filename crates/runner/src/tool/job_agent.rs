@@ -17,14 +17,18 @@
 //!   with absolute paths. A rendering that would grant any `mcp__mintswarm-session` tool, or any
 //!   `mcp__plugin_mintswarm-session_` tool of the session plugin, is refused. An identical
 //!   `DIR/.claude/agents/msw-job-JOB--STAGE.md` is kept and a different one refused, both before
-//!   the daemon is called. It then calls `BindStage`, writes the file
-//!   atomically and prints `pin <pin>` and then `wrote <path>` or `kept <path>`, exit 0.
+//!   the daemon is called. It then calls `BindStage`; when `DIR` is in a git work tree, it lists
+//!   the file in the tree's exclude file ([`exclude`]), for a kept file too; it then writes the
+//!   file atomically and prints `pin <pin>` and then `wrote <path>` or `kept <path>`, exit 0. A
+//!   failed exclude update writes no agent, and a later bind repeats both.
 //! - `--remove` calls `EndJob`, then deletes every `msw-job-JOB--<step>.md` in
-//!   `DIR/.claude/agents/`, printing `removed <path>` for each. When `EndJob` fails, the files
-//!   are still deleted, and it then exits 2 with the failure.
+//!   `DIR/.claude/agents/`, printing `removed <path>` for each, and stops at the first that
+//!   cannot be deleted. The lines of the files it deleted are then dropped from the exclude file
+//!   ([`unexclude`]), even when a deletion or `EndJob` failed. It reports the first of a failed
+//!   deletion, a failed exclude update and a failed `EndJob`, exit 2.
 //!
 //! A refused argument, stage or rendering, a socket that is absent or answers with an
-//! error, and a file that cannot be read, written or deleted are one `job-agent: ` line on
+//! error, and a file that cannot be read, written, deleted or updated are one `job-agent: ` line on
 //! stderr and exit 2; a refusal before the daemon is called makes no call and writes nothing.
 //! Paths on stdout are relative to `DIR`.
 
@@ -45,6 +49,7 @@ use crate::harness::claude::{
     JOB_AGENT_PREFIX, JOB_SERVER, JOB_STEP_SEPARATOR, McpServer, claude_job_agent, job_agent_name,
     job_agent_tools,
 };
+use crate::harness::exclude::{exclude, unexclude};
 use crate::runner_dir::TOOLS_SOCKET;
 
 /// The usage line.
@@ -242,6 +247,7 @@ fn bind(
             .map(|response| response.into_inner().pin)
             .map_err(|status| format!("BindStage failed: {}: {}", status.code(), status.message()))
     })?;
+    exclude(worktree, &[&path]).map_err(|error| Unusable::new(error.to_string()))?;
     if !kept {
         atomic_write::write(&worktree.join(&path), text.as_bytes()).map_err(|error| {
             Unusable::new(format!(
@@ -256,7 +262,8 @@ fn bind(
     Ok(Verdict::Clean)
 }
 
-/// Ends `job` and deletes its agents, even when ending it fails.
+/// Ends `job` and deletes its agents, even when ending it fails, and drops the exclude lines of
+/// those it deleted.
 fn remove(
     worktree: &Path,
     socket: &Path,
@@ -293,17 +300,31 @@ fn remove(
         })
         .collect();
     names.sort();
+    let mut deleted = Vec::new();
+    let mut failed = None;
     for name in names {
         let path = dir.join(name);
-        std::fs::remove_file(worktree.join(&path)).map_err(|error| {
-            Unusable::new(format!(
+        if let Err(error) = std::fs::remove_file(worktree.join(&path)) {
+            failed = Some(Unusable::new(format!(
                 "cannot remove {}: {}",
                 path.display(),
                 write_phrase(error.kind())
-            ))
-        })?;
+            )));
+            break;
+        }
         let _ = writeln!(stdout, "removed {}", path.display());
+        deleted.push(path);
     }
+    let unexcluded = if deleted.is_empty() {
+        Ok(None)
+    } else {
+        let paths: Vec<&Path> = deleted.iter().map(PathBuf::as_path).collect();
+        unexclude(worktree, &paths)
+    };
+    if let Some(failed) = failed {
+        return Err(failed);
+    }
+    unexcluded.map_err(|error| Unusable::new(error.to_string()))?;
     ended.map(|()| Verdict::Clean)
 }
 
