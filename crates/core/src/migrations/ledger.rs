@@ -66,6 +66,17 @@ pub(crate) fn insert_statement() -> String {
     )
 }
 
+/// The statement that fills in a code floor row's commit once the descent gate has re-resolved
+/// its change, with the parameters schema, version, commit and change. It runs only under the
+/// migration lock, and fills a row only once: a row whose commit is set, or whose change is
+/// another, is left as it is.
+pub(crate) fn update_floor_statement() -> String {
+    format!(
+        "UPDATE {LEDGER_SCHEMA}.{LEDGER_TABLE} SET floor_commit = $3 \
+         WHERE schema = $1 AND version = $2 AND floor_change = $4 AND floor_commit IS NULL"
+    )
+}
+
 /// The statement that deletes a reverted file's row, with the parameters schema and version.
 pub(crate) fn delete_statement() -> String {
     format!("DELETE FROM {LEDGER_SCHEMA}.{LEDGER_TABLE} WHERE schema = $1 AND version = $2")

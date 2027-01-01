@@ -14,29 +14,72 @@ use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::fmt;
 
-use mintswarm_domain::hosting::{MergeCommit, MergeReads, RepoReadError};
-use mintswarm_domain::ids::PrNumber;
+use mintswarm_domain::hosting::{Ancestry, MergeCommit, MergeReads, RepoReadError};
+use mintswarm_domain::ids::{PrNumber, RevId};
 
 use super::tree::Migration;
 
 /// What apply resolves code-floor headers with: the plane source repository's reader, the
-/// repository as `owner/name`, and whether strict mode is on.
+/// repository as `owner/name`, and whether strict mode is on; and, once
+/// [`with_gate`](Self::with_gate) turns it on, the descent gate's build commit and its memo.
+///
+/// The memo keeps every answer of the reader the gate asked for as long as the value lives,
+/// which is one start: every caller builds its floors once per start, so each check of that
+/// start asks only what no earlier check answered.
 #[derive(Debug)]
 pub struct CodeFloors<M> {
     reads: M,
     repository: String,
     strict: bool,
+    /// `Some` once the gate is on, with the build commit, `None` in it when there is none.
+    gate: Option<Option<RevId>>,
+    /// The gate's answers for this start.
+    pub(crate) memo: tokio::sync::Mutex<Memo>,
+}
+
+/// The descent gate's answers for one start: each re-resolved change's merge commit read and
+/// each `floor_commit`'s ancestry read, kept whatever they gave.
+#[derive(Debug, Default)]
+pub(crate) struct Memo {
+    /// Keyed by the change.
+    pub(crate) merges: BTreeMap<i64, Result<MergeCommit, RepoReadError>>,
+    /// Keyed by the `floor_commit`, asked against the build commit.
+    pub(crate) ancestry: BTreeMap<String, Result<Ancestry, RepoReadError>>,
 }
 
 impl<M: MergeReads> CodeFloors<M> {
     /// The code floors read through `reads` on `repository`, `owner/name`, refusing an
-    /// unresolved header when `strict` is set.
+    /// unresolved header when `strict` is set, with the descent gate off: apply then checks no
+    /// code floor row, so a caller that serves or migrates a database turns the gate on with
+    /// [`with_gate`](Self::with_gate).
     pub fn new(reads: M, repository: String, strict: bool) -> Self {
         Self {
             reads,
             repository,
             strict,
+            gate: None,
+            memo: tokio::sync::Mutex::default(),
         }
+    }
+
+    /// These floors with the descent gate on, for a binary built from `build`, `None` for a
+    /// binary without a build commit: every apply through them, and every
+    /// [`descend`](super::descend), refuses a binary it cannot show descends from every code
+    /// floor row of the migration ledger.
+    #[must_use]
+    pub fn with_gate(mut self, build: Option<RevId>) -> Self {
+        self.gate = Some(build);
+        self
+    }
+
+    /// Whether the descent gate is on.
+    pub fn gated(&self) -> bool {
+        self.gate.is_some()
+    }
+
+    /// The build commit the gate checks, `None` when the gate is off or the binary has none.
+    pub fn build(&self) -> Option<&RevId> {
+        self.gate.as_ref().and_then(Option::as_ref)
     }
 
     /// The reader.
