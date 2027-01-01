@@ -18,13 +18,13 @@
 //!   `mcp__plugin_mintswarm-session_` tool of the session plugin, is refused. An identical
 //!   `DIR/.claude/agents/msw-job-JOB--STAGE.md` is kept and a different one refused, both before
 //!   the daemon is called. It then calls `BindStage`; when `DIR` is in a git work tree, it lists
-//!   the file in the tree's exclude file ([`exclude`]), for a kept file too; it then writes the
+//!   the file in the tree's exclude file ([`exclude`](crate::harness::exclude)), for a kept file too; it then writes the
 //!   file atomically and prints `pin <pin>` and then `wrote <path>` or `kept <path>`, exit 0. A
 //!   failed exclude update writes no agent, and a later bind repeats both.
 //! - `--remove` calls `EndJob`, then deletes every `msw-job-JOB--<step>.md` in
 //!   `DIR/.claude/agents/`, printing `removed <path>` for each, and stops at the first that
 //!   cannot be deleted. The lines of the files it deleted are then dropped from the exclude file
-//!   ([`unexclude`]), even when a deletion or `EndJob` failed. It reports the first of a failed
+//!   ([`harness::exclude`](crate::harness::exclude)), even when a deletion or `EndJob` failed. It reports the first of a failed
 //!   deletion, a failed exclude update and a failed `EndJob`, exit 2.
 //!
 //! A refused argument, stage or rendering, a socket that is absent or answers with an

@@ -4,17 +4,17 @@
 //! The work tree and its exclude file are the ones git finds from the directory the file is
 //! rendered under: `git rev-parse --is-inside-work-tree --show-prefix` and `--git-path
 //! info/exclude`, run there with the variables that name another repository removed
-//! ([`remove_dropped_env`]). In a linked worktree the file is the common directory's, shared by
+//! (`remove_dropped_env`). In a linked worktree the file is the common directory's, shared by
 //! every worktree. A directory outside a git work tree has no exclude file, and nothing is done.
 //!
 //! Each path is one line, `/` followed by the directory's prefix in the work tree and the path,
 //! anchored at the top of the work tree, with every `\`, `*`, `?` and `[` and each trailing space
-//! escaped by a backslash, so the line matches that one path literally ([`line_for`]). A path that
+//! escaped by a backslash, so the line matches that one path literally (`line_for`). A path that
 //! holds a line end cannot be a line, and is refused.
 //!
-//! [`exclude`] adds the lines the file lacks, once each, appending them in place so that the
+//! `exclude` adds the lines the file lacks, once each, appending them in place so that the
 //! file keeps its mode and inode, and creating the file and its directory when they are missing.
-//! [`unexclude`] drops exactly those lines and renames the rest into place, keeping the file's
+//! `unexclude` drops exactly those lines and renames the rest into place, keeping the file's
 //! mode. Both hold an exclusive lock on the file while they read and change it, and check after
 //! taking it that the path still names the locked file, so a removal that renames a new file into
 //! place never loses an addition made meanwhile. Every other line is kept, and committed files are
