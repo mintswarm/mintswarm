@@ -455,13 +455,45 @@ mintswarm-server setup apps --config mintswarm.yaml --base-name mintswarm-acme [
 
 It creates the installation's sign-in App, named `--base-name` (the sign-in App takes no suffix), through GitHub's manifest flow, owned by the organisation `--owner` or else by the person who confirms it, and on `github.web` and `github.api` of the settings. The whole file must load, with the same overrides as `serve`, `MINTSWARM_SECRET_STORE_KEY` among them.
 
-1. **The store check.** Before anything is created it opens the SecretStore from `secret_store`, applies the embedded migrations as [`migrate`](#applying-the-migrations) does, after the [descent gate](#the-descent-gate) as `migrate`'s do, printing how many it applied, and writes a probe version of each of the App's three entries in a transaction it rolls back. A refusal there, settings that do not load, a name that is not letters, digits and `-`, or a page listener that cannot bind, exits 2 and says no App was created.
-2. **The page.** It prints the page URL on `--page-listen`, which posts the manifest to GitHub, and writes the same page to `setup-apps-page.html`, mode 0600, in the settings file's directory, with an `ssh -L` hint for a browser on another machine. The page file is removed once the code is in, and on every exit, a SIGINT or SIGTERM among them, which stops the command with exit 2 before anything is created and 1 after, the rerun's Device Flow walk-through included. After the conversion, its line gives the advice end of input gives at the same point: to delete the App at its settings URL while the secrets are not stored, and to run `setup apps` again to finish Device Flow once `apps.sign-in` is written. Without the envoy's `installation.webhook_url` on a loopback origin, the manifest has no webhook, the App is created with its webhook inactive, and it prints the warning naming `installation.webhook_url`.
-3. **The code.** GitHub redirects to `http://127.0.0.1:<port>/callback`. When that cannot load, paste the redirect address, or the code alone, at the prompt. The first valid code is converted once; the code, the state and the secrets are never printed.
-4. **The writes.** It stores the private key, the client secret and the webhook secret, a random one when GitHub sends none, as `<slug>-private-key`, `<slug>-client-secret` and `<slug>-webhook-secret`, retrying a failed write three times and then on each Enter, and then adds `apps.sign-in` with the slug, the id, the client id and those three references to the settings file, every other line kept. A flow-style `apps` is refused with the block to add by hand.
-5. **Device Flow.** It prints the steps that tick **Expire user authorization tokens** and **Enable Device Flow** on the App's settings page, and on each Enter makes a device-code request with the App's client id until one succeeds.
+Every step prints its report, from the step-report model in `mintswarm_github::app_creation` that [`setup app-report`](#printing-a-step-report-with-setup-app-report) prints too: `STEP: done: …` or `STEP: waiting: …` on stdout, and a failure on stderr as four lines, `STEP: failed: REASON`, `on GitHub: …`, `here: …` and `next: …`, the next safe action. Each line follows `mintswarm-server setup apps: `.
+
+1. **The checks before the page.** Each refusal exits 2 with nothing created:
+   - `manifest`: the fields of the built manifest that GitHub's form would refuse;
+   - `key-store`: it opens the SecretStore from `secret_store`, applies the embedded migrations as [`migrate`](#applying-the-migrations) does, after the [descent gate](#the-descent-gate) as `migrate`'s do, and writes a probe version of each of the App's three entries in a transaction it rolls back. Its done report counts the migrations it applied;
+   - `settings`: the settings file can take an `apps.sign-in` block;
+   - `name`: `GET /apps/NAME`, with no credential, answered 200 means a public App holds the name. Any other answer reports waiting, since GitHub's form shows whether a private App, or a renamed App's held slug, holds it.
+   Settings that do not load, and a bad `--owner`, are refused with exit 2 before them.
+2. **The page.** It binds `--page-listen` (`page not-served` when it cannot) and prints the page URL, which posts the manifest to GitHub. It also writes the same page to `setup-apps-page.html`, mode 0600, in the settings file's directory. The `form` report says to open it, with an `ssh -L` hint for a browser on another machine. The page file is removed once the code is in, and on every exit. A SIGINT or SIGTERM stops the command with the `stopped` report of the step it is at, exiting 2 before anything is created and 1 after; in the rerun's Device Flow walk-through it says to run `setup apps` again. Without the envoy's `installation.webhook_url` on a loopback origin, the manifest has no webhook, the App is created with its webhook inactive, and it prints the warning naming `installation.webhook_url`.
+3. **The code.** GitHub redirects to `http://127.0.0.1:<port>/callback`. When that cannot load, paste the redirect address, or the code alone, at the prompt. A code with the right state that is not of GitHub's form is reported as `code malformed` and never sent, and the command keeps waiting. After end of input it keeps waiting for the redirect, and a stop before a code is `redirect no-redirect`. The first valid code is converted once, whatever the answer: `conversion spent` for a 404, `refused` with GitHub's status, `unreachable` or `malformed-answer`, each naming the recovery. The code, the state and the secrets are never printed.
+4. **The writes.** It stores the private key, the client secret and the webhook secret (a random one when GitHub sends none) as `<slug>-private-key`, `<slug>-client-secret` and `<slug>-webhook-secret`. It then adds `apps.sign-in` with the slug, the id, the client id and those three references to the settings file, read again for each try, every other line kept. Each write is retried three times a second apart and then on each Enter, with a waiting report giving the reason. At end of input, `settings write-failed` names the `--recover` command that finishes the App from the stored entries, and `key-store write-failed` names the recovery with a new private key.
+5. **The permissions.** What GitHub created is compared with the role's permissions and events. A difference is `permissions differ`, naming each field and the App's settings page; the command goes on.
+6. **Device Flow.** It prints the steps that tick **Expire user authorization tokens** and **Enable Device Flow** on the App's settings page, and on each Enter makes a device-code request with the App's client id until one succeeds.
 
 It exits 0 once Device Flow is confirmed, 2 for a refusal before anything is created and 1 after. End of input during the walk-through exits 1 with the App stored; running `setup apps` again with `apps.sign-in` and its `client_id` set creates nothing and runs only the Device Flow check. Under [compose](#running-it-with-compose), the `setup` service runs it with `--page-listen 0.0.0.0:8765` published on the host's `127.0.0.1:8765`, the settings directory mounted read-write, and the database and SecretStore key of `serve`.
+
+### Finishing a half-stored App with `--recover`
+
+```sh
+mintswarm-server setup apps --config mintswarm.yaml --base-name mintswarm-acme [--owner acme] --recover --client-id Iv23li... [--key mintswarm-acme.private-key.pem]
+```
+
+It finishes an App that exists on GitHub without stored credentials or settings, the `--client-id` copied from its settings page, and never sends a code again. It refuses while `apps.sign-in` is set, then runs the `key-store` check and:
+
+1. **The key** (`app-key`). It reads `--key`, a private key generated and downloaded on the App's settings page, once, and never prints it; without `--key` it takes the stored `<slug>-private-key`. With neither it reports `app-key no-key`.
+2. **The App check.** `GET /app` under a JWT the client id issues must answer the App's name as slug, the given client id, and `--owner` when given, compared ignoring case. A refused key is `app-key refused`, with GitHub's status, and another App is `app-key other-app`; either stores nothing.
+3. **The client secret.** It takes the stored one, or else asks for one generated under **Client secrets** on the App's settings page, pasted at the prompt.
+4. **The webhook secret** (`webhook-secret`). It takes the stored one, or else stores a generated one and sets it with `PATCH /app/hook/config`, the secret only, when `installation.webhook_url` is set.
+5. **The writes, the permissions and Device Flow**, as a created App has them.
+
+It exits 2 while nothing was stored and nothing changed on GitHub, and 1 after. Under compose, put the `--key` file in the mounted settings directory and name it by its path in the container. When no key can be had, delete the App at its settings page and create it again.
+
+### Printing a step report with `setup app-report`
+
+```sh
+mintswarm-server setup app-report conversion spent --name mintswarm-acme --owner acme
+```
+
+It prints one step's report, as `setup apps` renders it, for tools that drive the manifest flow themselves, such as the dogfood `store-credentials.sh create`. The positional arguments are the step and its state: `done`, `waiting`, or a failure outcome of that step. The facts are `--name` (required), `--owner`, `--web` (default `https://github.com`), `--id`, `--status`, `--field` (repeatable), `--page-file`, `--page-url`, `--rerun`, `--recover`, `--cleanup` and `--detail`; none is a secret. It reads no stdin, environment or file. It exits 0 with the report on stdout, and 2 with one `mintswarm-server setup app-report: ` line for an unknown step or state, a state the step does not have, or a fact the outcome needs that is missing.
 
 ## Choosing the ownership policy with `setup ownership`
 
