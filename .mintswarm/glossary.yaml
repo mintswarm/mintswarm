@@ -5291,3 +5291,31 @@ terms:
     see: ["stage run", "fact"]
     refs: ["crates/rules/src/decision_facts.rs"]
     symbols: ["placeholder", "PLACEHOLDER_PREFIX", "RUN_UNRECORDED"]
+
+  - term: "narrowing change"
+    aliases: ["narrowing"]
+    definition: >-
+      A schema change in a migration that old code running against the new schema may break on,
+      such as a drop, a rename, a type change, a new not-null column without a default or a new
+      unique constraint or index.
+    kind: "project"
+    see: ["interim narrowing rule", "code floor"]
+    refs: ["crates/core/src/migrations/narrowing.rs"]
+    symbols: ["Narrowing"]
+
+  - term: "interim narrowing rule"
+    definition: >-
+      The rule that holds until code floors exist: over an ordered list of migration files, a
+      narrowing change is allowed only on an object an earlier statement of the list creates, so
+      a narrowing of an object merged earlier waits for code floors.
+    kind: "project"
+    see: ["narrowing change", "code floor"]
+    refs: ["crates/core/src/migrations/narrowing.rs"]
+    symbols: ["narrowing::check", "Verdict", "Refusal"]
+
+  - term: "merge base"
+    definition: >-
+      The best common ancestor of two commits, as git merge-base gives it: the commit a branch
+      and its base branch last shared.
+    kind: "domain"
+    refs: ["https://git-scm.com/docs/git-merge-base"]
