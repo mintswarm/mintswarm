@@ -114,10 +114,11 @@ pub use pipelines::{
 pub use plane::{
     APP_ROLE_SUFFIXES, AppSettings, ApprovalsSettings, DATABASE_PASSWORD_ENV, DATABASE_URL_ENV,
     DEFAULT_ASSIGNMENT_TIMEOUT, DEFAULT_GITHUB_STATUS_ENDPOINT, DEFAULT_GITHUB_STATUS_INTERVAL,
-    DEFAULT_PHASE2_GUARD, DEFAULT_PRIORITY_KNEE, DatabaseSettings, DevelopmentRunner, FILE_SUFFIX,
-    GithubStatusSettings, Host, KeyEntry, KeySource, LISTEN_ENV, MAX_ASSIGNMENT_TIMEOUT,
-    MAX_GITHUB_STATUS_INTERVAL, MAX_PHASE2_GUARD, MAX_PRIORITY_KNEE, PlaneConfig, PrioritySettings,
-    QueueSettings, SECRET_STORE_KEY_ENV, Secret, SecretStoreSettings, app_name, load_plane_config,
+    DEFAULT_PHASE2_GUARD, DEFAULT_PRIORITY_KNEE, DEFAULT_SOURCE_REPOSITORY, DatabaseSettings,
+    DevelopmentRunner, FILE_SUFFIX, GithubStatusSettings, Host, KeyEntry, KeySource, LISTEN_ENV,
+    MAX_ASSIGNMENT_TIMEOUT, MAX_GITHUB_STATUS_INTERVAL, MAX_PHASE2_GUARD, MAX_PRIORITY_KNEE,
+    PlaneConfig, PlaneSourceRepository, PrioritySettings, QueueSettings, SECRET_STORE_KEY_ENV,
+    SOURCE_TOKEN_ENV, Secret, SecretStoreSettings, app_name, load_plane_config,
 };
 pub use probes::{
     DEFAULT_PROBE_TIMEOUT, DetectMethod, ProbeDefinition, ProbeOrigin, load_probe_definition,
