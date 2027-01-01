@@ -314,12 +314,14 @@ enum Tool {
     /// Screen the packages a plan declares, from the registries, for the plan approval (plan),
     /// or the packages prefetch fetched, from their registry metadata, for the review stage's
     /// dependency verdict (review), each with the OSV advisories and the typosquat rule: the port
-    /// of `dependencies/screen.py`
+    /// of `dependencies/screen.py`; or print the packages of a plan-mode screen record as the
+    /// plan floor reads it (packages)
     #[command(
         name = "screen",
         disable_help_flag = true,
         override_usage = "mintswarm-runner tool screen plan --plan PATH --root DIR --out FILE\n       \
-                          mintswarm-runner tool screen review --dir DIR"
+                          mintswarm-runner tool screen review --dir DIR\n       \
+                          mintswarm-runner tool screen packages --record FILE"
     )]
     Screen {
         /// The arguments of `screen.py`, checked by the tool itself

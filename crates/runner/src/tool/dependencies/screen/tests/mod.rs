@@ -798,13 +798,16 @@ fn bad_arguments_exit_2() {
     let root = tempfile::tempdir().unwrap();
     let review = "usage: mintswarm-runner tool screen review --dir DIR";
     let plan = "usage: mintswarm-runner tool screen plan --plan PATH --root DIR --out FILE";
+    let packages = "usage: mintswarm-runner tool screen packages --record FILE";
     for (args, usages) in [
-        (&[][..], &[plan, review][..]),
+        (&[][..], &[plan, review, packages][..]),
+        (&["packages"][..], &[packages][..]),
+        (&["packages", "--dir", "."][..], &[packages][..]),
         (&["review"][..], &[review][..]),
         (&["review", "--dir"][..], &[review][..]),
         (&["review", "--out", "x"][..], &[review][..]),
         (&["plan", "--dir", "."][..], &[plan][..]),
-        (&["check", "--dir", "."][..], &[plan, review][..]),
+        (&["check", "--dir", "."][..], &[plan, review, packages][..]),
     ] {
         let ran = run_with(args, root.path(), &Osv::default());
         assert!(!ran.ok, "{args:?}");
@@ -923,4 +926,33 @@ fn the_live_transport_reaches_osv_only() {
         matches!(result, Err(TransportError::Refused(Refusal::Host))),
         "{result:?}"
     );
+}
+
+#[test]
+fn packages_prints_a_records_packages_and_makes_no_request() {
+    let root = tempfile::tempdir().unwrap();
+    let record = json!({
+        "tool": "dependency-screen",
+        "version": 1,
+        "mode": "plan",
+        "packages": [{
+            "name": "demo",
+            "manifest": "Cargo.toml",
+            "status": "screened",
+            "reason": "",
+            "disqualifiers": [],
+            "version": "1.2.3",
+        }],
+    });
+    fs::write(root.path().join("screen.json"), record.to_string()).unwrap();
+    let osv = Osv::default();
+    let ran = run_with(&["packages", "--record", "screen.json"], root.path(), &osv);
+    assert!(ran.ok, "{}", ran.stderr);
+    let printed: Value = serde_json::from_str(&ran.stdout).unwrap();
+    assert_eq!(printed, record["packages"]);
+    fs::write(root.path().join("bad.json"), "{").unwrap();
+    let ran = run_with(&["packages", "--record", "bad.json"], root.path(), &osv);
+    assert!(!ran.ok);
+    assert!(ran.stderr.starts_with("screen: "), "{}", ran.stderr);
+    assert!(osv.calls().is_empty());
 }
