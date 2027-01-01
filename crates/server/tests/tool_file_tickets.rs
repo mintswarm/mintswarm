@@ -1,31 +1,54 @@
-//! `mintswarm-server tool file-tickets` against a stateful fake GitHub: the config and its kinds
-//! come from the `.mintswarm/config.yaml` GitHub serves at the base commit; the decomposition
-//! artefact is read from the parent and held to the approval record's digest; the children are
-//! created with their type and labels, linked as sub-issues and given their blocked-by links,
-//! every write with the token the keeper minted in process for issues write; a re-run creates
-//! nothing; a parent of another type, a digest mismatch and a digest-only record without
-//! `--artefact` write nothing; a write failing part-way ends `partial` with exit 3 and a second
-//! run completes it; and no secret leaks on any path.
+//! `mintswarm-server tool file-tickets` against a stateful fake GitHub and a migrated Postgres,
+//! the plane settings at `--config` naming it: the config and its kinds come from the
+//! `.mintswarm/config.yaml` GitHub serves at the base commit; the decomposition artefact is read
+//! from the parent and held to the approval record's digest; the children are created with their
+//! type and labels, linked as sub-issues and given their blocked-by links, every write with the
+//! token the keeper minted in process for issues write; each link added stores one plane
+//! `link_changed` fact on the parent or the blocked issue, appended in one transaction of its
+//! own after the tracker writes, taking no lock but `facts_head`, and finishing beside job-log
+//! appends without deadlock; a re-run creates nothing and stores nothing; a parent of another
+//! type, a digest mismatch and a digest-only record without `--artefact` write nothing; a write
+//! failing part-way ends `partial` with exit 3 and a second run completes it; a failed append
+//! exits 4 and keeps the links; and no secret leaks on any path.
+//!
+//! Runs only with `--features pg-tests` and a local Postgres or container image.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
+#![cfg(feature = "pg-tests")]
 
 mod support;
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mintswarm_config::test_fixtures::REPO_CONFIG;
+use mintswarm_core::facts::{DEFAULT_LOCK_WAIT, PgFacts};
+use mintswarm_core::job_log::{NewEvent, PgJobLog, Source};
+use mintswarm_core::migrations;
 use mintswarm_core::mint::MintSource;
+use mintswarm_core::plane;
+use mintswarm_core::queue::JOB_QUEUE_LOCK_KEY;
+use mintswarm_core::testing::pg::{self, TestDatabase};
+use mintswarm_domain::facts::Fact;
+use mintswarm_domain::facts::catalogue::{LinkKind, LinkOp, ProvenanceKind, ProvenanceSource};
+use mintswarm_domain::facts::ids::ItemKey;
 use mintswarm_github::RetryPolicy;
 use mintswarm_server::records::RecordArgs;
-use mintswarm_server::tool::file_tickets::{self, FAILED, PARTIAL, REFUSED, Request};
+use mintswarm_server::tool::file_tickets::{
+    self, FACT_NOT_RECORDED, FAILED, PARTIAL, REFUSED, Request,
+};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use support::{Home, KEEPER_SLUG, assert_no_leak, pem_body, private_key, windows};
+use support::{
+    Home, KEEPER_SLUG, assert_no_leak, pem_body, private_key, put_plane_config, windows,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tokio_postgres::error::SqlState;
+use tokio_postgres::{Client, NoTls};
 
 const KEEPER_TOKEN: &str = "ghs_KeeperMintedT0ken0123456789abcdef";
 const REPO: &str = "octo/widgets";
@@ -64,12 +87,13 @@ fn section(key: &str) -> String {
     )
 }
 
-/// Two children: `a` on core, and `b` on docs after `a` and #100.
+/// Two children: `a` on core, and `b` on docs after `a`; a round adds two sub-issue links and
+/// one blocked-by link.
 fn decomposition() -> String {
     format!(
         "---\nstatus: complete\nartefact: decomposition\nquestions: []\nreason: \"\"\nchildren:\n  \
          - {{key: a, kind: implementation, title: \"feat(core): A\", components: [core], depends_on: []}}\n  \
-         - {{key: b, kind: implementation, title: \"docs: B\", components: [docs], depends_on: [a], external_waits: [{WAIT}]}}\n\
+         - {{key: b, kind: implementation, title: \"docs: B\", components: [docs], depends_on: [a]}}\n\
          related: []\n---\n# Decomposition: An example\n\n## Children\n\n{}{}## Coverage\n\nNone.\n",
         section("a"),
         section("b")
@@ -480,24 +504,105 @@ struct Outcome {
     stderr: String,
 }
 
-fn request(home: &Home, artefact: Option<u64>) -> Request {
-    let setup = home.path().join("project-setup.yaml");
-    std::fs::write(&setup, setup_text()).unwrap();
-    Request {
-        repo: REPO.to_owned(),
-        records: RecordArgs {
-            config: None,
-            project_setup: Some(setup.clone()),
-        },
-        setup,
-        base: BASE.to_owned(),
-        issue: PARENT,
-        record_url: record_url(),
-        artefact,
+/// `config` as a libpq key-value connection string.
+fn connection_string(config: &tokio_postgres::Config) -> String {
+    use tokio_postgres::config::Host;
+    let quote = |value: &str| format!("'{}'", value.replace('\\', "\\\\").replace('\'', "\\'"));
+    let mut parts = Vec::new();
+    for host in config.get_hosts() {
+        let host = match host {
+            Host::Tcp(name) => name.clone(),
+            Host::Unix(path) => path.display().to_string(),
+        };
+        parts.push(format!("host={}", quote(&host)));
+    }
+    for port in config.get_ports() {
+        parts.push(format!("port={port}"));
+    }
+    if let Some(user) = config.get_user() {
+        parts.push(format!("user={}", quote(user)));
+    }
+    if let Some(password) = config.get_password() {
+        let password = std::str::from_utf8(password).expect("a UTF-8 password");
+        parts.push(format!("password={}", quote(password)));
+    }
+    if let Some(dbname) = config.get_dbname() {
+        parts.push(format!("dbname={}", quote(dbname)));
+    }
+    parts.join(" ")
+}
+
+/// A case's world: the keeper's home, the fake GitHub, a migrated database and the plane
+/// settings naming it.
+struct World {
+    home: Home,
+    github: FakeGitHub,
+    db: TestDatabase,
+    settings: PathBuf,
+}
+
+impl World {
+    async fn new(state: State) -> Self {
+        let (db, _) = pg::migrated_database(migrations::embedded())
+            .await
+            .expect("the test database is migrated");
+        let home = Home::new();
+        home.put_keeper();
+        let url = format!("{:?}", connection_string(db.config()));
+        let settings = put_plane_config(home.path(), REPO, &url);
+        let github = FakeGitHub::start(state).await;
+        Self {
+            home,
+            github,
+            db,
+            settings,
+        }
+    }
+
+    /// A connection of the test's own to the database.
+    async fn client(&self) -> Client {
+        let (client, connection) = self
+            .db
+            .config()
+            .connect(NoTls)
+            .await
+            .expect("the test database accepts connections");
+        tokio::spawn(connection);
+        client
+    }
+
+    fn request(&self, artefact: Option<u64>, lock_wait: Duration) -> Request {
+        let setup = self.home.path().join("project-setup.yaml");
+        std::fs::write(&setup, setup_text()).unwrap();
+        Request {
+            repo: REPO.to_owned(),
+            records: RecordArgs {
+                config: Some(self.settings.clone()),
+                project_setup: None,
+            },
+            setup,
+            base: BASE.to_owned(),
+            issue: PARENT,
+            record_url: record_url(),
+            artefact,
+            fact_lock_wait: lock_wait,
+        }
+    }
+
+    async fn run(&self, artefact: Option<u64>, lock_wait: Duration) -> Outcome {
+        run_on(&self.home, &self.github, &self.request(artefact, lock_wait)).await
+    }
+
+    /// The stored facts of issue `number`.
+    async fn facts(&self, number: u64) -> Vec<Fact> {
+        let pool = plane::open_pool(self.db.config()).expect("a pool");
+        let (owner, name) = REPO.split_once('/').unwrap();
+        let key = ItemKey::new("github.com", owner, name, number).unwrap();
+        PgFacts::new(pool).item(&key).await.expect("the facts read")
     }
 }
 
-async fn run(home: &Home, github: &FakeGitHub, artefact: Option<u64>) -> Outcome {
+async fn run_on(home: &Home, github: &FakeGitHub, request: &Request) -> Outcome {
     let source = MintSource {
         api_base: github.base.clone(),
         retry: RetryPolicy {
@@ -510,7 +615,7 @@ async fn run(home: &Home, github: &FakeGitHub, artefact: Option<u64>) -> Outcome
     };
     let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
     let code = file_tickets::run(
-        &request(home, artefact),
+        request,
         &source,
         |_: &str| None::<OsString>,
         home.key_env(),
@@ -530,43 +635,81 @@ async fn run(home: &Home, github: &FakeGitHub, artefact: Option<u64>) -> Outcome
     for (what, text) in [("stdout", &outcome.stdout), ("stderr", &outcome.stderr)] {
         assert_no_leak(what, text, &needles);
     }
+    assert!(
+        !outcome.stdout.lines().any(|line| line.starts_with("fact ")),
+        "{}",
+        outcome.stdout
+    );
     outcome
 }
 
-async fn ready(state: State) -> (Home, FakeGitHub) {
-    let home = Home::new();
-    home.put_keeper();
-    (home, FakeGitHub::start(state).await)
-}
-
-/// The `fact` lines of `stdout`: the issue, the link kind and its target.
-fn facts(stdout: &str) -> Vec<(u64, String, String)> {
-    stdout
-        .lines()
-        .filter_map(|line| line.strip_prefix("fact "))
-        .map(|rest| {
-            let (issue, text) = rest.split_once(' ').unwrap();
-            let fact: Value = serde_json::from_str(text).unwrap();
-            assert_eq!(fact["kind"], "link_changed");
-            assert!(fact["time"].as_u64().unwrap() > 0);
-            let attributes = &fact["attributes"];
-            assert_eq!(attributes["mintswarm.provenance"], "live");
-            assert_eq!(attributes["mintswarm.provenance.source"], "tool");
-            assert_eq!(attributes["mintswarm.link.op"], "added");
-            (
-                issue.parse().unwrap(),
-                attributes["mintswarm.link.kind"]
-                    .as_str()
-                    .unwrap()
-                    .to_owned(),
-                attributes["mintswarm.link.target"]
-                    .as_str()
-                    .unwrap()
-                    .to_owned(),
-            )
+/// The link kind, target and op of each `link_changed` in `facts`, checking each is `live`
+/// from the `plane`.
+fn links(facts: &[Fact]) -> Vec<(LinkKind, String, LinkOp)> {
+    facts
+        .iter()
+        .map(|fact| match fact {
+            Fact::LinkChanged(log) => {
+                let provenance = &log.attributes.provenance;
+                assert_eq!(provenance.kind, ProvenanceKind::Live);
+                assert_eq!(provenance.source, ProvenanceSource::Plane);
+                (
+                    log.attributes.linked.kind,
+                    log.attributes.target.to_string(),
+                    log.attributes.op,
+                )
+            }
+            other => panic!("not a link_changed: {other:?}"),
         })
         .collect()
 }
+
+async fn scalar(client: &Client, query: &str) -> i64 {
+    client
+        .query_one(query, &[])
+        .await
+        .expect("the test database answers")
+        .get(0)
+}
+
+async fn fact_rows(client: &Client) -> i64 {
+    scalar(client, "SELECT count(*) FROM mintswarm.facts").await
+}
+
+/// The number of transactions that wrote the stored facts.
+async fn fact_transactions(client: &Client) -> i64 {
+    scalar(
+        client,
+        "SELECT count(DISTINCT xmin::text) FROM mintswarm.facts",
+    )
+    .await
+}
+
+/// Opens a transaction on `holder` that takes `lock`.
+async fn hold(holder: &Client, lock: &str) {
+    holder.batch_execute("BEGIN").await.expect("a transaction");
+    holder.batch_execute(lock).await.expect("the lock is taken");
+}
+
+/// Whether the row `select` reads is locked, probed with NOWAIT from `prober`.
+async fn held(prober: &Client, select: &str) -> bool {
+    prober.batch_execute("BEGIN").await.expect("a transaction");
+    let probed = prober
+        .query(&format!("{select} FOR UPDATE NOWAIT"), &[])
+        .await;
+    prober
+        .batch_execute("ROLLBACK")
+        .await
+        .expect("the probe rolls back");
+    match probed {
+        Ok(_) => false,
+        Err(error) if error.code() == Some(&SqlState::LOCK_NOT_AVAILABLE) => true,
+        Err(error) => panic!("the probe failed: {error}"),
+    }
+}
+
+const FACTS_HEAD_ROW: &str = "SELECT feed_id FROM mintswarm.facts_head";
+const JOB_LOG_HEAD_ROW: &str = "SELECT item_seq FROM mintswarm.job_log_head";
 
 fn assert_failed(outcome: &Outcome, code: u8) {
     assert_eq!(outcome.code, code, "stderr {:?}", outcome.stderr);
@@ -578,12 +721,7 @@ fn assert_failed(outcome: &Outcome, code: u8) {
     );
 }
 
-#[tokio::test]
-async fn files_tickets_from_artefact_and_record() {
-    let (home, github) = ready(approved()).await;
-    let outcome = run(&home, &github, None).await;
-    assert_eq!(outcome.code, 0, "stderr {:?}", outcome.stderr);
-    assert_eq!(outcome.stderr, "");
+fn assert_filed(outcome: &Outcome, state: &str) {
     let tickets: Vec<&str> = outcome
         .stdout
         .lines()
@@ -592,8 +730,8 @@ async fn files_tickets_from_artefact_and_record() {
     assert_eq!(
         tickets,
         [
-            "ticket a #101 https://github.com/octo/widgets/issues/101 filed",
-            "ticket b #102 https://github.com/octo/widgets/issues/102 filed",
+            format!("ticket a #101 https://github.com/octo/widgets/issues/101 {state}"),
+            format!("ticket b #102 https://github.com/octo/widgets/issues/102 {state}"),
         ]
     );
     assert!(
@@ -601,16 +739,38 @@ async fn files_tickets_from_artefact_and_record() {
         "{}",
         outcome.stdout
     );
+}
+
+/// Asserts that the fake holds the round's two sub-issues and one blocked-by link.
+fn assert_links_in_place(github: &FakeGitHub) {
+    let state = github.state.lock().unwrap();
+    assert_eq!(state.subs.get(&PARENT), Some(&vec![101, 102]));
+    assert_eq!(state.blockers.get(&102), Some(&vec![101]));
+    assert!(state.seen.iter().all(|seen| seen.method != "DELETE"));
+}
+
+#[tokio::test]
+async fn files_tickets_stores_three_plane_link_facts() {
+    let world = World::new(approved()).await;
+    let outcome = world.run(None, DEFAULT_LOCK_WAIT).await;
+    assert_eq!(outcome.code, 0, "stderr {:?}", outcome.stderr);
+    assert_eq!(outcome.stderr, "");
+    assert_filed(&outcome, "filed");
+    let admin = world.client().await;
+    assert_eq!(fact_rows(&admin).await, 3);
     let target = |n: u64| format!("github.com/{REPO}#{n}");
     assert_eq!(
-        facts(&outcome.stdout),
+        links(&world.facts(PARENT).await),
         [
-            (PARENT, "sub_issue".to_owned(), target(101)),
-            (PARENT, "sub_issue".to_owned(), target(102)),
-            (102, "blocked_by".to_owned(), target(101)),
-            (102, "blocked_by".to_owned(), target(WAIT)),
+            (LinkKind::SubIssue, target(101), LinkOp::Added),
+            (LinkKind::SubIssue, target(102), LinkOp::Added),
         ]
     );
+    assert_eq!(
+        links(&world.facts(102).await),
+        [(LinkKind::BlockedBy, target(101), LinkOp::Added)]
+    );
+    let github = &world.github;
     let creates = github.posts("/issues");
     assert_eq!(creates.len(), 2);
     let first: Value = serde_json::from_str(&creates[0].body).unwrap();
@@ -627,14 +787,14 @@ async fn files_tickets_from_artefact_and_record() {
         "{body}"
     );
     assert_eq!(github.posts("/sub_issues").len(), 2);
-    assert_eq!(github.posts("/dependencies/blocked_by").len(), 2);
+    assert_eq!(github.posts("/dependencies/blocked_by").len(), 1);
 }
 
 #[tokio::test]
 async fn every_write_carries_the_keepers_minted_token() {
-    let (home, github) = ready(approved()).await;
-    assert_eq!(run(&home, &github, None).await.code, 0);
-    let seen = github.seen();
+    let world = World::new(approved()).await;
+    assert_eq!(world.run(None, DEFAULT_LOCK_WAIT).await.code, 0);
+    let seen = world.github.seen();
     let mints: Vec<&Seen> = seen
         .iter()
         .filter(|s| s.path.ends_with("/access_tokens"))
@@ -646,7 +806,7 @@ async fn every_write_carries_the_keepers_minted_token() {
         .iter()
         .filter(|s| s.method == "POST" && !s.path.ends_with("/access_tokens"))
         .collect();
-    assert_eq!(writes.len(), 6);
+    assert_eq!(writes.len(), 5);
     for write in writes {
         assert!(
             write.authorization.contains(KEEPER_TOKEN),
@@ -658,64 +818,64 @@ async fn every_write_carries_the_keepers_minted_token() {
 }
 
 #[tokio::test]
-async fn a_rerun_creates_nothing() {
-    let (home, github) = ready(approved()).await;
-    assert_eq!(run(&home, &github, None).await.code, 0);
-    github.clear();
-    let again = run(&home, &github, None).await;
+async fn a_rerun_creates_nothing_and_stores_no_fact() {
+    let world = World::new(approved()).await;
+    assert_eq!(world.run(None, DEFAULT_LOCK_WAIT).await.code, 0);
+    let admin = world.client().await;
+    assert_eq!(fact_rows(&admin).await, 3);
+    world.github.clear();
+    let again = world.run(None, DEFAULT_LOCK_WAIT).await;
     assert_eq!(again.code, 0, "stderr {:?}", again.stderr);
-    assert!(
-        again
-            .stdout
-            .contains("ticket a #101 https://github.com/octo/widgets/issues/101 found\n")
-    );
-    assert!(facts(&again.stdout).is_empty());
-    let writes: Vec<Seen> = github
+    assert_filed(&again, "found");
+    let writes: Vec<Seen> = world
+        .github
         .seen()
         .into_iter()
         .filter(|s| s.method == "POST" && !s.path.ends_with("/access_tokens"))
         .collect();
     assert!(writes.is_empty(), "{writes:?}");
+    assert_eq!(fact_rows(&admin).await, 3);
 }
 
 #[tokio::test]
 async fn a_task_parent_is_refused_before_any_write() {
     let text = decomposition();
-    let (home, github) = ready(state("Task", &text, &record_body(&sha256(&text), true))).await;
-    let outcome = run(&home, &github, None).await;
+    let world = World::new(state("Task", &text, &record_body(&sha256(&text), true))).await;
+    let outcome = world.run(None, DEFAULT_LOCK_WAIT).await;
     assert_failed(&outcome, FAILED);
-    assert!(github.posts("/issues").is_empty());
-    assert!(github.posts("/sub_issues").is_empty());
+    assert!(world.github.posts("/issues").is_empty());
+    assert!(world.github.posts("/sub_issues").is_empty());
+    assert_eq!(fact_rows(&world.client().await).await, 0);
 }
 
 #[tokio::test]
 async fn a_digest_mismatch_is_refused_before_any_write() {
     let text = decomposition();
     let changed = text.replace("It is needed.", "It is wanted.");
-    let (home, github) = ready(state("Plan", &changed, &record_body(&sha256(&text), true))).await;
-    let outcome = run(&home, &github, None).await;
+    let world = World::new(state("Plan", &changed, &record_body(&sha256(&text), true))).await;
+    let outcome = world.run(None, DEFAULT_LOCK_WAIT).await;
     assert_failed(&outcome, REFUSED);
-    assert!(github.posts("/issues").is_empty());
+    assert!(world.github.posts("/issues").is_empty());
 }
 
 #[tokio::test]
 async fn a_digest_only_record_needs_the_artefact_number() {
     let text = decomposition();
-    let (home, github) = ready(state("Plan", &text, &record_body(&sha256(&text), false))).await;
-    let without = run(&home, &github, None).await;
+    let world = World::new(state("Plan", &text, &record_body(&sha256(&text), false))).await;
+    let without = world.run(None, DEFAULT_LOCK_WAIT).await;
     assert_failed(&without, REFUSED);
-    assert!(github.posts("/issues").is_empty());
-    let with = run(&home, &github, Some(ARTEFACT)).await;
+    assert!(world.github.posts("/issues").is_empty());
+    let with = world.run(Some(ARTEFACT), DEFAULT_LOCK_WAIT).await;
     assert_eq!(with.code, 0, "stderr {:?}", with.stderr);
-    assert_eq!(github.posts("/issues").len(), 2);
+    assert_eq!(world.github.posts("/issues").len(), 2);
 }
 
 #[tokio::test]
 async fn a_write_failing_part_way_ends_partial_and_a_second_run_completes() {
     let mut refused = approved();
     refused.refuse_create = Some(2);
-    let (home, github) = ready(refused).await;
-    let first = run(&home, &github, None).await;
+    let world = World::new(refused).await;
+    let first = world.run(None, DEFAULT_LOCK_WAIT).await;
     assert_eq!(first.code, PARTIAL, "stderr {:?}", first.stderr);
     assert!(first.stdout.contains("ticket a #101 "));
     assert!(!first.stdout.contains("ticket b "));
@@ -729,8 +889,11 @@ async fn a_write_failing_part_way_ends_partial_and_a_second_run_completes() {
         "{:?}",
         first.stderr
     );
-    github.clear();
-    let second = run(&home, &github, None).await;
+    // The link the partial round added is recorded.
+    let admin = world.client().await;
+    assert_eq!(fact_rows(&admin).await, 1);
+    world.github.clear();
+    let second = world.run(None, DEFAULT_LOCK_WAIT).await;
     assert_eq!(second.code, 0, "stderr {:?}", second.stderr);
     assert!(
         second
@@ -738,28 +901,29 @@ async fn a_write_failing_part_way_ends_partial_and_a_second_run_completes() {
             .contains("ticket a #101 https://github.com/octo/widgets/issues/101 found\n")
     );
     assert!(second.stdout.ends_with("outcome: done\n"));
-    let creates = github.posts("/issues");
+    let creates = world.github.posts("/issues");
     assert_eq!(creates.len(), 1);
     let sent: Value = serde_json::from_str(&creates[0].body).unwrap();
     assert_eq!(sent["title"], "docs: B");
+    assert_eq!(fact_rows(&admin).await, 3);
 }
 
 #[tokio::test]
 async fn a_bad_record_url_is_refused_before_any_request() {
-    let (home, github) = ready(approved()).await;
-    let mut bad = request(&home, None);
+    let world = World::new(approved()).await;
+    let mut bad = world.request(None, DEFAULT_LOCK_WAIT);
     bad.record_url = format!("https://github.com/{REPO}/issues/8#issuecomment-{RECORD_ID}");
     let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
     let source = MintSource {
-        api_base: github.base.clone(),
+        api_base: world.github.base.clone(),
         retry: RetryPolicy::default(),
-        tools: home.tools.clone(),
+        tools: world.home.tools.clone(),
     };
     let code = file_tickets::run(
         &bad,
         &source,
         |_: &str| None::<OsString>,
-        home.key_env(),
+        world.home.key_env(),
         |_| std::future::ready(()),
         &mut stdout,
         &mut stderr,
@@ -767,5 +931,238 @@ async fn a_bad_record_url_is_refused_before_any_request() {
     .await;
     assert_eq!(code, REFUSED);
     assert!(stdout.is_empty());
-    assert!(github.seen().is_empty());
+    assert!(world.github.seen().is_empty());
+}
+
+/// The pid of the one other backend of the test database waiting on a lock, polled for at most
+/// 10 seconds.
+async fn waiting_backend(prober: &Client) -> i32 {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let rows = prober
+            .query(
+                "SELECT pid FROM pg_stat_activity WHERE datname = current_database() \
+                 AND wait_event_type = 'Lock' AND pid <> pg_backend_pid()",
+                &[],
+            )
+            .await
+            .expect("the test database answers");
+        if let [row] = rows.as_slice() {
+            return row.get(0);
+        }
+        if Instant::now() >= deadline {
+            let activity: Vec<String> = prober
+                .query(
+                    "SELECT format('%s %s %s %s %s', pid, datname, state, wait_event_type, \
+                     wait_event) FROM pg_stat_activity",
+                    &[],
+                )
+                .await
+                .expect("the test database answers")
+                .iter()
+                .map(|row| row.get(0))
+                .collect();
+            panic!("no backend waited on a lock within 10 s: {activity:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn the_append_runs_alone_after_the_tracker_writes() {
+    let world = World::new(approved()).await;
+    let holder = world.client().await;
+    let prober = world.client().await;
+    hold(&holder, &format!("{FACTS_HEAD_ROW} FOR UPDATE")).await;
+    // Longer than the whole hold, so the append waits until the lock is released.
+    let tool = world.run(None, Duration::from_secs(30));
+    let probe = async {
+        let pid = waiting_backend(&prober).await;
+        // Every tracker write was made before the append began.
+        assert_eq!(world.github.posts("/issues").len(), 2);
+        assert_eq!(world.github.posts("/sub_issues").len(), 2);
+        assert_eq!(world.github.posts("/dependencies/blocked_by").len(), 1);
+        let advisory: i64 = prober
+            .query_one(
+                "SELECT count(*) FROM pg_locks WHERE pid = $1 AND locktype = 'advisory'",
+                &[&pid],
+            )
+            .await
+            .expect("the test database answers")
+            .get(0);
+        assert_eq!(advisory, 0);
+        let others: Vec<String> = prober
+            .query(
+                "SELECT c.relname::text FROM pg_locks l \
+                 JOIN pg_class c ON c.oid = l.relation \
+                 LEFT JOIN pg_index i ON i.indexrelid = c.oid \
+                 WHERE l.pid = $1 AND l.locktype = 'relation' AND l.granted \
+                 AND c.relnamespace <> 'pg_catalog'::regnamespace \
+                 AND COALESCE(i.indrelid, c.oid) NOT IN \
+                 ('mintswarm.facts'::regclass, 'mintswarm.facts_head'::regclass)",
+                &[&pid],
+            )
+            .await
+            .expect("the test database answers")
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        assert!(others.is_empty(), "other relation locks: {others:?}");
+        assert!(!held(&prober, JOB_LOG_HEAD_ROW).await);
+        holder.batch_execute("COMMIT").await.expect("the hold ends");
+    };
+    let (outcome, ()) = tokio::join!(tool, probe);
+    assert_eq!(outcome.code, 0, "stderr {:?}", outcome.stderr);
+    assert_eq!(fact_rows(&prober).await, 3);
+    assert_eq!(fact_transactions(&prober).await, 1);
+}
+
+#[tokio::test]
+async fn the_append_needs_neither_the_queue_lock_nor_the_job_log_head() {
+    let world = World::new(approved()).await;
+    let holder = world.client().await;
+    hold(
+        &holder,
+        &format!(
+            "SELECT pg_advisory_xact_lock({JOB_QUEUE_LOCK_KEY}); {JOB_LOG_HEAD_ROW} FOR UPDATE"
+        ),
+    )
+    .await;
+    let outcome = tokio::time::timeout(Duration::from_secs(60), world.run(None, DEFAULT_LOCK_WAIT))
+        .await
+        .expect("the tool ends while both locks are held");
+    assert_eq!(outcome.code, 0, "stderr {:?}", outcome.stderr);
+    let prober = world.client().await;
+    assert!(held(&prober, JOB_LOG_HEAD_ROW).await);
+    assert_eq!(fact_rows(&prober).await, 3);
+    assert_eq!(fact_transactions(&prober).await, 1);
+    holder
+        .batch_execute("ROLLBACK")
+        .await
+        .expect("the hold ends");
+}
+
+/// A job-log event of a plane job that the queue does not hold.
+fn plane_event(round: usize) -> NewEvent {
+    NewEvent {
+        job_id: Some(i64::try_from(round).unwrap() + 1),
+        project_id: None,
+        issue: None,
+        attempt: None,
+        lease_epoch: None,
+        source: Source::Plane { runner: None },
+        at: None,
+        kind: "k".into(),
+        body: Vec::new(),
+        runner_job: None,
+    }
+}
+
+#[tokio::test]
+async fn the_append_runs_with_job_log_appends_without_deadlock() {
+    const RUNS: usize = 5;
+    const ROUNDS: usize = 20;
+    let world = World::new(approved()).await;
+    let mut fakes = Vec::new();
+    for _ in 0..RUNS {
+        fakes.push(FakeGitHub::start(approved()).await);
+    }
+    let log = PgJobLog::new(plane::open_pool(world.db.config()).expect("a pool"));
+    let locker = world.client().await;
+    let admin = world.client().await;
+    let logged_before = scalar(&admin, "SELECT count(*) FROM mintswarm.job_log").await;
+    let request = world.request(None, DEFAULT_LOCK_WAIT);
+    let tools = async {
+        for github in &fakes {
+            let outcome = run_on(&world.home, github, &request).await;
+            assert_eq!(outcome.code, 0, "stderr {:?}", outcome.stderr);
+        }
+    };
+    let logs = async {
+        for round in 0..ROUNDS {
+            log.append(plane_event(round))
+                .await
+                .expect("the job log appends");
+        }
+    };
+    // Both heads in the contract's order: facts_head, then job_log_head.
+    let both = async {
+        for _ in 0..ROUNDS {
+            locker
+                .batch_execute(&format!(
+                    "BEGIN; {FACTS_HEAD_ROW} FOR UPDATE; SELECT pg_sleep(0.005); \
+                     {JOB_LOG_HEAD_ROW} FOR UPDATE; COMMIT"
+                ))
+                .await
+                .expect("both heads are locked and released");
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(120), async {
+        tokio::join!(tools, logs, both)
+    })
+    .await
+    .expect("every shape ends");
+    assert_eq!(fact_rows(&admin).await, i64::try_from(3 * RUNS).unwrap());
+    let logged = scalar(&admin, "SELECT count(*) FROM mintswarm.job_log").await;
+    assert_eq!(logged - logged_before, i64::try_from(ROUNDS).unwrap());
+}
+
+#[tokio::test]
+async fn a_failed_append_exits_fact_not_recorded_and_keeps_the_links() {
+    let world = World::new(approved()).await;
+    let holder = world.client().await;
+    hold(&holder, &format!("{FACTS_HEAD_ROW} FOR UPDATE")).await;
+    let outcome = world.run(None, Duration::from_millis(100)).await;
+    assert_eq!(
+        outcome.code, FACT_NOT_RECORDED,
+        "stderr {:?}",
+        outcome.stderr
+    );
+    assert!(
+        outcome.stderr.starts_with(PREFIX)
+            && outcome.stderr.matches('\n').count() == 1
+            && outcome
+                .stderr
+                .contains("3 of 3 link_changed facts were not recorded"),
+        "stderr {:?}",
+        outcome.stderr
+    );
+    assert_filed(&outcome, "filed");
+    assert_links_in_place(&world.github);
+    holder
+        .batch_execute("ROLLBACK")
+        .await
+        .expect("the hold ends");
+    assert_eq!(fact_rows(&holder).await, 0);
+}
+
+#[tokio::test]
+async fn a_partial_round_with_a_failed_append_exits_partial() {
+    let mut refused = approved();
+    refused.refuse_create = Some(2);
+    let world = World::new(refused).await;
+    let holder = world.client().await;
+    hold(&holder, &format!("{FACTS_HEAD_ROW} FOR UPDATE")).await;
+    let outcome = world.run(None, Duration::from_millis(100)).await;
+    assert_eq!(outcome.code, PARTIAL, "stderr {:?}", outcome.stderr);
+    assert!(
+        outcome.stderr.starts_with(PREFIX)
+            && outcome.stderr.matches('\n').count() == 1
+            && outcome.stderr.contains("run it again")
+            && outcome
+                .stderr
+                .contains("1 of 1 link_changed facts were not recorded"),
+        "stderr {:?}",
+        outcome.stderr
+    );
+    assert!(
+        outcome.stdout.ends_with("outcome: partial\n"),
+        "{}",
+        outcome.stdout
+    );
+    holder
+        .batch_execute("ROLLBACK")
+        .await
+        .expect("the hold ends");
+    assert_eq!(fact_rows(&holder).await, 0);
 }

@@ -360,11 +360,14 @@ enum ToolAction {
     /// Run the file_tickets built-in for parent N as the keeper, with the config MSW_KEEPER_CONFIG
     /// names: file the children of the decomposition the approval record at --record-url binds,
     /// each with its type and labels, as a sub-issue of N, with the blocked-by links it names,
-    /// and print a `ticket` line per child, a `fact` line per link added and `outcome: done` or
-    /// `outcome: partial`. Exit 0 for done, 3 for partial (run it again), 1 for a parent that is
-    /// neither a plan nor a design issue or a failure reaching GitHub before any write, 2 for a
-    /// bad argument, setup, config, artefact, record or decomposition, or a refusal before GitHub
-    /// is reached
+    /// append one link_changed plane fact per link added to the facts table of the database the
+    /// plane's settings at --config name, and print a `ticket` line per child and
+    /// `outcome: done` or `outcome: partial`, with no `fact` line. It takes --config, never
+    /// --project-setup. Exit 0 for done, 3 for partial (run it again), 4 for done with a fact not
+    /// recorded (the filing stands), 1 for a parent that is neither a plan nor a design issue or
+    /// a failure reaching GitHub before any write, 2 for a bad argument, a missing --config,
+    /// settings, setup, config, artefact, record or decomposition, or a refusal before GitHub is
+    /// reached
     FileTickets(FileTicketsArgs),
     /// Land pull request PR as the keeper, with the config MSW_KEEPER_CONFIG names, through the
     /// keeper's land operation: at the head --sha the maintainer approved, on its approval steer,
@@ -1694,9 +1697,10 @@ fn run_project_fields(action: FieldsAction) -> ExitCode {
     ExitCode::from(code)
 }
 
-/// Runs `tool file-tickets` against GitHub's API with the process's environment and a real
-/// pause: exit 0 for done and 3 for partial, with its lines on stdout, or one line on stderr and
-/// exit 2 or 1 as the subcommand's help says.
+/// Runs `tool file-tickets` against GitHub's API with the process's environment, a real pause
+/// and the store's default lock wait for the facts' append: exit 0 for done, 3 for partial and 4
+/// for a fact not recorded, with its lines on stdout, or one line on stderr and exit 2 or 1 as
+/// the subcommand's help says.
 fn run_file_tickets(args: FileTicketsArgs) -> ExitCode {
     let Ok(runtime) = runtime() else {
         eprintln!("mintswarm-server tool file-tickets: cannot start the runtime");
@@ -1710,6 +1714,7 @@ fn run_file_tickets(args: FileTicketsArgs) -> ExitCode {
         record_url: args.record_url,
         artefact: args.artefact,
         records: args.records,
+        fact_lock_wait: mintswarm_core::facts::DEFAULT_LOCK_WAIT,
     };
     let source = MintSource {
         api_base: GITHUB_API.to_owned(),
