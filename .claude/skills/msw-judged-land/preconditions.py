@@ -29,11 +29,11 @@ the analysis or the plan (its result record, else its frontmatter), never the fl
 A protected path or a waived trigger the judge lists needs a safe verdict in the judge's `safety_verdicts`: a `safe` entry names it and no
 `unsafe` entry does. A path is protected when a glob of `pipeline.landing.protected_paths` in the base
 config, which the caller writes to the `--protected` file one per line, matches it case-insensitively
-with `matching` of `.mintswarm/dogfood/plan-approval/floor.py`; those are the files the judged
+by the plan floor's glob, read through `tool verdict-subjects protected`; those are the files the judged
 paths run or trust. A gate change of a plan needs a safe verdict in the same way: each entry of the
 footprint's `gate_changes`, and, with or without an entry, each declared path that is the config or that
-a command of `pipeline.gates.run` names, read by `gate_words` of the same `floor.py` from the base
-config's `pipeline.gates`, which the caller writes to the `--gates` file as JSON. Any `unsafe` entry refuses `unsafe-verdict`, before an uncovered subject refuses
+a command of `pipeline.gates.run` names, read as the plan floor's gate words through `tool verdict-subjects
+gate-words` from the base config's `pipeline.gates`, which the caller writes to the `--gates` file as JSON. Any `unsafe` entry refuses `unsafe-verdict`, before an uncovered subject refuses
 `missing-verdict`. An unusable judgement gives no verdict and lists no trigger.
 A landing document also holds the judge's `steer_verdicts`, one on each steer the landing record lists under
 `inputs.steers`, and its codes come in this order: `missing-verdict` when a `not_followed` names a steer that is
@@ -71,24 +71,27 @@ lists has a safe one, then the decomposition's related list, the assessment's en
 `envelope` of its frontmatter read through `tool frontmatter show` (an absent or null `hard_triggers` read as empty), and the decomposition
 floor's exit. A related list is read from the document's frontmatter through `tool frontmatter
 show`; a frontmatter the tool refuses, or a list it cannot read, refuses `unreadable-input`. `identities` prints
-the bee's login, the keeper's login and the bee cut-over, loaded from the github scripts of the
-checkout this file sits in.
+the bee's login, the keeper's login and the bee cut-over, as `tool identities` prints them.
+
+Every `mintswarm-runner tool` this file runs goes through one helper, `runner`: `$MSW_RUST_BIN tool ...` when
+MSW_RUST_BIN is set, else runner-at-base.sh of this checkout with `--head origin/<work branch>`, so the binary
+is built at the work branch's tip, whatever a job's fork point; the work branch is MSW_WORK_BRANCH, or what
+`project-setup.py work-branch` beside runner-at-base.sh prints when it is unset. A tool that cannot run or
+fails, and a work branch that cannot be read, refuse `unreadable-input`.
 """
 
 import hashlib
-import importlib.util
 import json
 import os
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import NamedTuple
 
 ROOT = Path(__file__).resolve().parents[3]
-ASSIGN_APPROVERS = ROOT / ".mintswarm/dogfood/github/assign-approvers.py"
-ANCESTOR_DECISIONS = ROOT / ".mintswarm/dogfood/github/ancestor-decisions.py"
-PLAN_FLOOR = ROOT / ".mintswarm/dogfood/plan-approval/floor.py"
+DOGFOOD = ROOT / ".mintswarm/dogfood"
 
 CODES = (
     # record and binding
@@ -289,13 +292,24 @@ def check_protected(
     of `others`, every other subject: the waived triggers the judge lists and the gate changes of a
     plan. When `exempt` by the experimental exemption, only the protected paths and the safety verdicts
     that name one count, beside `steers`."""
-    sys.dont_write_bytecode = True  # leave no __pycache__ next to the plan floor
-    matching = load("msw_plan_floor", PLAN_FLOOR).matching
-    hits = [p for p in dict.fromkeys(paths) if matching(globs, p, ci=True)]
+    hits = protected_hits(globs, paths)
     if exempt:
         others = []
         verdicts = [entry for entry in verdicts if set(entry["subjects"]) & set(hits)]
     check_verdicts(list(dict.fromkeys(hits + others)), verdicts, what, steers)
+
+
+def protected_hits(globs: list, paths: list) -> list:
+    """The `paths` a glob of `globs` matches, each once, as `tool verdict-subjects protected` reads them."""
+    with tempfile.TemporaryDirectory(prefix="msw-preconditions-") as scratch:
+        globs_file, paths_file = Path(scratch, "globs"), Path(scratch, "paths.json")
+        globs_file.write_text("".join(f"{glob}\n" for glob in globs), encoding="utf-8")
+        paths_file.write_text(json.dumps(paths), encoding="utf-8")
+        hits = run_tool("verdict-subjects", "protected", "--globs", str(globs_file), "--paths", str(paths_file))
+    hits = json.loads(hits)
+    if not isinstance(hits, list) or not all(isinstance(hit, str) for hit in hits):
+        raise ValueError("tool verdict-subjects protected printed no list of paths")
+    return hits
 
 
 def entry_subject(entry: str, declared: list) -> str:
@@ -311,9 +325,10 @@ def entry_subject(entry: str, declared: list) -> str:
 def gate_changes(footprint: dict, path: str) -> list:
     """The subjects of the footprint's gate changes: each `gate_changes` entry's, and each declared path
     that is the config or a word of the gate commands in PATH, compared without regard to case."""
-    sys.dont_write_bytecode = True  # leave no __pycache__ next to the plan floor
-    floor = load("msw_plan_floor", PLAN_FLOOR)
-    named = {word.casefold() for word in [floor.CONFIG, *floor.gate_words(strict_json(path))]}
+    words = json.loads(run_tool("verdict-subjects", "gate-words", "--gates", str(Path(path).resolve())))
+    if not isinstance(words, list) or not all(isinstance(word, str) for word in words):
+        raise ValueError("tool verdict-subjects gate-words printed no list of words")
+    named = {word.casefold() for word in words}
     declared = declared_paths(footprint)
     entries = [entry_subject(entry, declared) for entry in footprint.get("gate_changes") or []]
     return entries + [p for p in declared if p.casefold() in named]
@@ -451,12 +466,36 @@ def flat(text: str) -> str:
     return " ".join(text.split())
 
 
-def frontmatter_command(path: str) -> list:
-    """`tool frontmatter show PATH`: $MSW_RUST_BIN when set, else runner-at-base.sh of this checkout."""
+def work_branch() -> str:
+    """MSW_WORK_BRANCH, or the work branch `project-setup.py work-branch` prints when it is unset; ValueError
+    when it gives none, which refuses `unreadable-input`."""
+    branch = os.environ.get("MSW_WORK_BRANCH", "")
+    if branch:
+        return branch
+    shown = subprocess.run(
+        [sys.executable, "-I", str(DOGFOOD / "project-setup.py"), "work-branch"], capture_output=True, cwd=ROOT
+    )
+    branch = shown.stdout.decode("utf-8", "replace").strip()
+    if shown.returncode != 0 or not branch or "\n" in branch:
+        raise ValueError("project-setup.py work-branch gives no work branch")
+    return branch
+
+
+def runner(*args: str) -> list:
+    """The command line of `mintswarm-runner tool ARGS`: $MSW_RUST_BIN when set, else runner-at-base.sh of
+    this checkout, built at the work branch's tip."""
     binary = os.environ.get("MSW_RUST_BIN", "")
     if binary:
-        return [binary, "tool", "frontmatter", "show", path]
-    return ["bash", str(ROOT / ".mintswarm/dogfood/runner-at-base.sh"), "frontmatter", "show", path]
+        return [binary, "tool", *args]
+    return ["bash", str(DOGFOOD / "runner-at-base.sh"), "--head", f"origin/{work_branch()}", *args]
+
+
+def run_tool(*args: str) -> str:
+    """The stdout of `mintswarm-runner tool ARGS`; ValueError when it fails, which refuses `unreadable-input`."""
+    shown = subprocess.run(runner(*args), capture_output=True)
+    if shown.returncode != 0:
+        raise ValueError(f"tool {args[0]} exited {shown.returncode}: {shown.stderr.decode('utf-8', 'replace').strip()}")
+    return shown.stdout.decode("utf-8")
 
 
 def document_questions(path: str) -> list:
@@ -469,8 +508,8 @@ def document_questions(path: str) -> list:
         data = strict_json(str(record))
     else:
         try:
-            shown = subprocess.run(frontmatter_command(path), capture_output=True)
-        except OSError:
+            shown = subprocess.run(runner("frontmatter", "show", path), capture_output=True)
+        except (OSError, ValueError):
             refuse("unanswered-question", f"cannot read the questions of {path}")
         if shown.returncode != 0:
             refuse("unanswered-question", f"the frontmatter of {path} is not usable")
@@ -488,7 +527,7 @@ def shown_frontmatter(path: str) -> dict:
     """The document's frontmatter, read through `tool frontmatter show`; one the tool refuses or that is not
     a mapping raises ValueError, which refuses `unreadable-input`."""
     try:
-        shown = subprocess.run(frontmatter_command(path), capture_output=True)
+        shown = subprocess.run(runner("frontmatter", "show", path), capture_output=True)
     except OSError as exc:
         raise ValueError(f"cannot read the frontmatter of {path}") from exc
     if shown.returncode != 0:
@@ -646,18 +685,14 @@ def decomposition(args: dict) -> str:
     return ""
 
 
-def load(name: str, path: Path):
-    spec = importlib.util.spec_from_file_location(name, path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
 def identities(args: dict) -> str:
-    bee = load("msw_assign_approvers", ASSIGN_APPROVERS).bee_login()
-    decisions = load("msw_ancestor_decisions", ANCESTOR_DECISIONS)
-    keeper, cutover = decisions.keeper_login(), decisions.BEE_CUTOVER
-    return f"{bee}\n{keeper}\n{cutover}\n"
+    """`tool identities`' three lines: the bee's login, the keeper's login and the bee cut-over."""
+    lines = run_tool("identities").split("\n")
+    if lines[-1:] == [""]:
+        lines.pop()
+    if len(lines) != 3 or not all(line.strip() for line in lines):
+        raise ValueError("tool identities did not print three lines")
+    return "".join(f"{line}\n" for line in lines)
 
 
 class Usage(Exception):
