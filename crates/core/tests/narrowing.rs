@@ -1,10 +1,11 @@
-//! The lexical SQL reading, the narrowing detector and the interim rule, on in-memory SQL.
+//! The lexical SQL reading, the narrowing detector, the code floor narrowing detector and the
+//! reading of a list of files, on in-memory SQL.
 
 #![cfg(test)]
 
 use mintswarm_core::migrations::narrowing::{
-    Advisory, CodeFloorNarrowing, Name, Narrowing, Object, Places, Reading, Refusal, check,
-    code_floor_reading, covers, pending_places, read, read_files, stored,
+    Advisory, CodeFloorNarrowing, Name, Narrowing, Object, Places, Reading, code_floor_reading,
+    covers, pending_places, read, read_files, stored,
 };
 use mintswarm_core::migrations::sql::{Kind, LexError, Statement, Token, classify, split};
 
@@ -487,12 +488,12 @@ fn check_and_foreign_key_are_advisory() {
         let found = reading(text);
         assert_eq!(found.narrowings, [], "{text}");
         assert_eq!(found.advisories, [(advisory, relation("jobs"))], "{text}");
-        let verdict = check(&[(FIRST, text)]);
-        assert!(verdict.is_accepted(), "{text}");
-        assert_eq!(verdict.advisories.len(), 1, "{text}");
-        assert_eq!(verdict.advisories[0].advisory, advisory);
-        assert_eq!(verdict.advisories[0].object, relation("jobs"));
-        assert_eq!(verdict.advisories[0].file, FIRST);
+        let found = code_floor_reading(&[], &[(FIRST, text)]);
+        assert!(found.narrowings.is_empty(), "{text}");
+        assert_eq!(found.advisories.len(), 1, "{text}");
+        assert_eq!(found.advisories[0].advisory, advisory);
+        assert_eq!(found.advisories[0].object, relation("jobs"));
+        assert_eq!(found.advisories[0].file, FIRST);
     }
 }
 
@@ -546,151 +547,134 @@ fn creations_are_reported_and_conditional_creates_create_nothing() {
     }
 }
 
-// The interim rule.
+// Reading a list of files.
+
+/// Whether the order-free rule refuses a file on its own over a base holding the table `jobs`:
+/// it cannot be split, or it holds a code floor narrowing.
+fn refused(text: &str) -> bool {
+    let files = [(FIRST, text)];
+    !read_files(&files).unsplit.is_empty()
+        || !code_floor_reading(&[(BASE, "CREATE TABLE jobs (x int);")], &files)
+            .narrowings
+            .is_empty()
+}
 
 #[test]
-fn a_narrowing_on_an_existing_object_is_refused() {
-    let verdict = check(&[(FIRST, "SELECT 1;\n\nALTER TABLE jobs\n  DROP COLUMN x;")]);
-    assert!(!verdict.is_accepted());
-    let [refusal] = verdict.refusals.as_slice() else {
-        panic!("one refusal: {:?}", verdict.refusals);
-    };
+fn a_narrowing_of_a_base_object_is_found_with_its_file_and_line() {
+    let found = code_floor_reading(
+        &[(BASE, "CREATE TABLE jobs (x int);")],
+        &[(FIRST, "SELECT 1;\n\nALTER TABLE jobs\n  DROP COLUMN x;")],
+    );
     assert_eq!(
-        refusal,
-        &Refusal::Narrowing {
+        found.narrowings,
+        [CodeFloorNarrowing {
             file: FIRST.to_owned(),
             line: 3,
             statement: "ALTER TABLE jobs DROP COLUMN x".to_owned(),
             narrowing: Narrowing::Drop,
             object: column("jobs", "x"),
-        }
+        }]
     );
-    let shown = refusal.to_string();
-    assert!(shown.contains(FIRST), "{shown}");
-    assert!(shown.contains("ALTER TABLE jobs DROP COLUMN x"), "{shown}");
-    assert!(shown.contains("narrowing waits for floors"), "{shown}");
-}
-
-#[test]
-fn a_creation_only_in_a_later_file_or_statement_does_not_exempt() {
-    let verdict = check(&[
-        (FIRST, "DROP TABLE jobs"),
-        (SECOND, "CREATE TABLE jobs (x int)"),
-    ]);
-    assert_eq!(verdict.refusals.len(), 1);
-    let verdict = check(&[(FIRST, "DROP TABLE jobs; CREATE TABLE jobs (x int)")]);
-    assert_eq!(verdict.refusals.len(), 1);
 }
 
 #[test]
 fn a_conditional_create_does_not_exempt() {
-    let verdict = check(&[
-        (FIRST, "CREATE TABLE IF NOT EXISTS jobs (x int)"),
-        (SECOND, "ALTER TABLE jobs ALTER COLUMN x SET NOT NULL"),
-    ]);
+    let found = code_floor_reading(
+        &[],
+        &[
+            (FIRST, "CREATE TABLE IF NOT EXISTS jobs (x int)"),
+            (SECOND, "ALTER TABLE jobs ALTER COLUMN x SET NOT NULL"),
+        ],
+    );
     assert!(matches!(
-        verdict.refusals.as_slice(),
-        [Refusal::Narrowing { file, narrowing: Narrowing::SetNotNull, .. }] if file == SECOND
+        found.narrowings.as_slice(),
+        [CodeFloorNarrowing { file, narrowing: Narrowing::SetNotNull, .. }] if file == SECOND
     ));
 }
 
 #[test]
-fn a_statement_does_not_exempt_its_own_later_actions() {
-    let verdict = check(&[(
-        FIRST,
-        "ALTER TABLE jobs ADD COLUMN y int, ALTER COLUMN y SET NOT NULL",
-    )]);
-    assert_eq!(verdict.refusals.len(), 1);
+fn a_new_not_null_column_without_default_on_a_base_table_is_found() {
+    let found = floor_objects(
+        "CREATE TABLE jobs (x int);",
+        &[(FIRST, "ALTER TABLE jobs ADD COLUMN y int NOT NULL")],
+    );
+    assert_eq!(
+        found,
+        [(Narrowing::NotNullColumnWithoutDefault, column("jobs", "y"))]
+    );
 }
 
 #[test]
-fn a_new_not_null_column_without_default_is_refused_on_an_existing_table() {
-    let verdict = check(&[(FIRST, "ALTER TABLE jobs ADD COLUMN y int NOT NULL")]);
-    assert!(matches!(
-        verdict.refusals.as_slice(),
-        [Refusal::Narrowing {
-            narrowing: Narrowing::NotNullColumnWithoutDefault,
-            ..
-        }]
-    ));
-}
-
-#[test]
-fn unique_index_and_set_not_null_on_a_table_an_earlier_file_creates_are_accepted() {
-    let verdict = check(&[
-        (FIRST, "CREATE TABLE jobs (x int, y int)"),
+fn set_not_null_on_a_column_the_change_adds_is_exempt_only_off_a_base_table() {
+    let change = [
+        (FIRST, "ALTER TABLE jobs ADD COLUMN y int"),
         (
             SECOND,
-            "CREATE UNIQUE INDEX jobs_x ON jobs (x);\n\
-             ALTER TABLE mintswarm.jobs ALTER COLUMN y SET NOT NULL;\n\
-             ALTER TABLE jobs ADD CONSTRAINT u UNIQUE (y), ADD CHECK (y > 0);\n\
-             ALTER TABLE jobs ADD COLUMN z int NOT NULL",
+            "ALTER TABLE jobs ALTER COLUMN y SET NOT NULL; ALTER TABLE jobs ALTER COLUMN z SET NOT NULL",
         ),
-    ]);
-    assert_eq!(verdict.refusals, []);
-    assert!(verdict.is_accepted());
-    assert_eq!(verdict.advisories, []);
-}
-
-#[test]
-fn set_not_null_on_a_column_an_earlier_file_adds_is_accepted() {
-    let verdict = check(&[
-        (FIRST, "ALTER TABLE jobs ADD COLUMN y int"),
-        (SECOND, "ALTER TABLE jobs ALTER COLUMN y SET NOT NULL"),
-    ]);
-    assert!(verdict.is_accepted(), "{:?}", verdict.refusals);
-    let verdict = check(&[(
-        FIRST,
-        "ALTER TABLE jobs ADD COLUMN y int;\nALTER TABLE jobs ALTER COLUMN y SET NOT NULL",
-    )]);
-    assert!(verdict.is_accepted(), "{:?}", verdict.refusals);
-    let verdict = check(&[
-        (FIRST, "ALTER TABLE jobs ADD COLUMN y int"),
-        (SECOND, "ALTER TABLE jobs ALTER COLUMN z SET NOT NULL"),
-    ]);
-    assert_eq!(verdict.refusals.len(), 1);
+    ];
+    let found = code_floor_reading(&[], &change);
+    assert_eq!(
+        found
+            .narrowings
+            .iter()
+            .map(|floor| floor.object.clone())
+            .collect::<Vec<_>>(),
+        [column("jobs", "z")]
+    );
+    assert_eq!(
+        floor_objects("CREATE TABLE jobs (x int);", &change),
+        [
+            (Narrowing::SetNotNull, column("jobs", "y")),
+            (Narrowing::SetNotNull, column("jobs", "z")),
+        ]
+    );
 }
 
 #[test]
 fn a_rename_does_not_carry_the_exemption() {
-    let verdict = check(&[
-        (FIRST, "CREATE TABLE jobs (x int)"),
-        (SECOND, "ALTER TABLE jobs RENAME TO tasks; DROP TABLE tasks"),
-    ]);
-    assert!(matches!(
-        verdict.refusals.as_slice(),
-        [Refusal::Narrowing { narrowing: Narrowing::Drop, object, .. }] if *object == relation("tasks")
-    ));
+    let found = floor_objects(
+        "CREATE TABLE jobs (x int);",
+        &[(SECOND, "ALTER TABLE jobs RENAME TO tasks; DROP TABLE tasks")],
+    );
+    assert_eq!(
+        found,
+        [
+            (Narrowing::Rename, relation("jobs")),
+            (Narrowing::Drop, relation("tasks")),
+        ]
+    );
 }
 
 #[test]
 fn a_constraint_on_a_created_domain_is_exempt() {
-    let verdict = check(&[
-        (FIRST, "CREATE DOMAIN d AS int"),
-        (
-            SECOND,
-            "ALTER DOMAIN d ADD CONSTRAINT p CHECK (VALUE > 0); ALTER DOMAIN d RENAME CONSTRAINT p TO q",
-        ),
-    ]);
-    assert!(verdict.is_accepted(), "{:?}", verdict.refusals);
+    let found = code_floor_reading(
+        &[],
+        &[
+            (FIRST, "CREATE DOMAIN d AS int"),
+            (
+                SECOND,
+                "ALTER DOMAIN d ADD CONSTRAINT p CHECK (VALUE > 0); ALTER DOMAIN d RENAME CONSTRAINT p TO q",
+            ),
+        ],
+    );
+    assert!(found.narrowings.is_empty(), "{:?}", found.narrowings);
 }
 
 #[test]
-fn a_file_that_cannot_be_split_is_refused_and_creates_nothing() {
-    let verdict = check(&[
+fn a_file_that_cannot_be_split_is_reported_and_creates_nothing() {
+    let files = [
         (FIRST, "CREATE TABLE jobs (x int); SELECT 'open"),
         (SECOND, "DROP TABLE jobs"),
-    ]);
-    assert_eq!(verdict.refusals.len(), 2);
+    ];
     assert_eq!(
-        verdict.refusals[0],
-        Refusal::Lex {
-            file: FIRST.to_owned(),
-            error: LexError::UnterminatedLiteral { line: 1 },
-        }
+        read_files(&files).unsplit,
+        [(FIRST.to_owned(), LexError::UnterminatedLiteral { line: 1 })]
     );
-    assert!(verdict.refusals[0].to_string().contains(FIRST));
-    assert!(matches!(&verdict.refusals[1], Refusal::Narrowing { file, .. } if file == SECOND));
+    assert!(matches!(
+        code_floor_reading(&[], &files).narrowings.as_slice(),
+        [CodeFloorNarrowing { file, .. }] if file == SECOND
+    ));
 }
 
 // Review round 1.
@@ -704,7 +688,7 @@ fn a_set_default_referential_action_is_not_a_column_default() {
             [(Narrowing::NotNullColumnWithoutDefault, column("jobs", "y"))],
             "{text}"
         );
-        assert!(!check(&[(FIRST, &text)]).is_accepted(), "{text}");
+        assert!(refused(&text), "{text}");
     }
     for text in [
         "ALTER TABLE jobs ADD COLUMN y int NOT NULL DEFAULT 0 REFERENCES runs ON DELETE SET DEFAULT",
@@ -816,13 +800,9 @@ fn routines_aggregates_and_foreign_tables_are_read() {
         reading("CREATE AGGREGATE total(int) (SFUNC = int4pl, STYPE = int)").creates,
         [function("total")]
     );
-    assert!(
-        check(&[(
-            FIRST,
-            "CREATE FOREIGN TABLE f (x int) SERVER s; DROP FOREIGN TABLE f"
-        )])
-        .is_accepted()
-    );
+    assert!(!refused(
+        "CREATE FOREIGN TABLE f (x int) SERVER s; DROP FOREIGN TABLE f"
+    ));
 }
 
 #[test]
@@ -833,16 +813,14 @@ fn a_semicolon_inside_parentheses_is_refused() {
         ),
         LexError::SemicolonInParentheses { line: 2 }
     );
-    let refused = check(&[(
+    let unsplit = read_files(&[(
         FIRST,
         "CREATE RULE r AS ON INSERT TO t DO ALSO (DELETE FROM u; DROP TABLE v)",
-    )]);
+    )])
+    .unsplit;
     assert!(matches!(
-        refused.refusals.as_slice(),
-        [Refusal::Lex {
-            error: LexError::SemicolonInParentheses { .. },
-            ..
-        }]
+        unsplit.as_slice(),
+        [(_, LexError::SemicolonInParentheses { .. })]
     ));
     assert_eq!(
         statements("CREATE TABLE a (x text DEFAULT ';'); SELECT (1)").len(),
@@ -1037,24 +1015,31 @@ fn drops_that_reach_unnamed_objects_are_narrowings() {
             .is_empty()
     );
     assert!(
-        check(&[
-            (FIRST, "CREATE EXTENSION pgcrypto"),
-            (
-                SECOND,
-                "ALTER EXTENSION pgcrypto SET SCHEMA s; DROP EXTENSION pgcrypto"
-            ),
-        ])
-        .is_accepted()
+        code_floor_reading(
+            &[],
+            &[
+                (FIRST, "CREATE EXTENSION pgcrypto"),
+                (
+                    SECOND,
+                    "ALTER EXTENSION pgcrypto SET SCHEMA s; DROP EXTENSION pgcrypto"
+                ),
+            ]
+        )
+        .narrowings
+        .is_empty()
     );
-    let refused = check(&[(
-        FIRST,
-        "CREATE SERVER s FOREIGN DATA WRAPPER w; DROP OWNED BY app; DROP SERVER s CASCADE",
-    )]);
-    assert_eq!(refused.refusals.len(), 2);
-    assert!(
-        refused.refusals[0]
-            .to_string()
-            .contains("the objects DROP OWNED reaches")
+    let found = code_floor_reading(
+        &[],
+        &[(
+            FIRST,
+            "CREATE SERVER s FOREIGN DATA WRAPPER w; DROP OWNED BY app; DROP SERVER s CASCADE",
+        )],
+    )
+    .narrowings;
+    assert_eq!(found.len(), 2);
+    assert_eq!(
+        found[0].object.to_string(),
+        "the objects DROP OWNED reaches"
     );
 }
 
@@ -1078,10 +1063,10 @@ fn forms_that_could_hide_a_narrowing_are_refused() {
         "ALTER TABLE jobs ADD NOT NULL email",
         "UPDATE pg_catalog.pg_attribute SET attnotnull = true WHERE attname = 'email'",
     ] {
-        assert!(!check(&[(FIRST, text)]).is_accepted(), "{text}");
+        assert!(refused(text), "{text}");
     }
     let accepted = "CREATE INDEX i ON jobs (x); ALTER INDEX i RENAME TO j; SET LOCAL lock_timeout = 0; CREATE FUNCTION f() RETURNS int SET search_path = x AS $$ SELECT 1 $$";
-    assert!(check(&[(FIRST, accepted)]).is_accepted());
+    assert!(!refused(accepted));
     let lone_cr = statements("SELECT 1; -- c\rSELECT 2;\r\nSELECT 3");
     assert_eq!(lone_cr[2].line, 3);
     let catalog = one("UPDATE pg_attribute SET attnotnull = true");
@@ -1100,7 +1085,7 @@ fn catalog_writes_and_temporary_names_in_any_form_are_refused() {
         "SELECT 1 AS id INTO TEMP t; CREATE VIEW v AS SELECT * FROM t; ALTER VIEW mintswarm.v RENAME TO w",
         "CREATE TABLE \"pg_temp\".t (id int); CREATE VIEW v AS SELECT * FROM t; ALTER VIEW mintswarm.v RENAME TO w",
     ] {
-        assert!(!check(&[(FIRST, text)]).is_accepted(), "{text}");
+        assert!(refused(text), "{text}");
     }
     let explain = one("EXPLAIN ANALYZE UPDATE pg_attribute SET attnotnull = true");
     assert_eq!(classify(&explain), Kind::Ddl);
@@ -1109,7 +1094,7 @@ fn catalog_writes_and_temporary_names_in_any_form_are_refused() {
         "CREATE EXTENSION IF NOT EXISTS pg_stat_statements; SELECT * FROM pg_class",
         "CREATE VIEW v AS SELECT 1; ALTER VIEW v RENAME TO w",
     ] {
-        assert!(check(&[(FIRST, text)]).is_accepted(), "{text}");
+        assert!(!refused(text), "{text}");
     }
 }
 

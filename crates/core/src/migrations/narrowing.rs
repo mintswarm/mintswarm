@@ -1,4 +1,5 @@
-//! Narrowing changes found lexically in migration SQL, and the interim rule over them.
+//! Narrowing changes found lexically in migration SQL, and the readings of lists of files the
+//! code floor rules take.
 //!
 //! [`read`] reports, for one statement, each narrowing with the object it narrows, each check or
 //! foreign key it adds as an advisory, each object it creates, and each enum value it adds with
@@ -7,12 +8,13 @@
 //! `ALTER TABLE` is read one action at a time. Names fold as Postgres folds them: unquoted
 //! words to lower case, quoted ones kept, and an unqualified name is in [`SCHEMA`].
 //!
-//! [`check`] is the rule that holds until floors exist: over an ordered list of files, a
-//! narrowing is allowed only on an object that an earlier statement creates, in the same file or
-//! an earlier one. `CREATE … IF NOT EXISTS` and `CREATE OR REPLACE` create nothing for it, and a
-//! statement's own creations count only for later statements.
+//! [`read_files`] splits each file of a list once and reads each statement, the one reading of
+//! migration SQL that migrate check and apply share; a file that cannot be split is reported.
+//! [`pending_places`] gathers, from the reading of a run's pending files, what they bring into
+//! place without creating it, what they create, and whether they may bring objects they do not
+//! name, all by the names Postgres stores, which [`stored`] cuts to 63 bytes.
 //!
-//! [`code_floor_narrowings`] finds the code floor narrowings of a change: the narrowings, in the
+//! [`code_floor_reading`] finds the code floor narrowings of a change: the narrowings, in the
 //! change's new up files, of an object that existed at the merge base. It is order-free: a
 //! narrowing is exempt only when a statement of the change, earlier or later, creates its object
 //! or the relation or type holding it, and no statement of the base's up files brings either
@@ -24,7 +26,6 @@
 //! nothing exempt.
 
 use std::collections::BTreeSet;
-use std::error::Error;
 use std::fmt;
 
 use super::SCHEMA;
@@ -147,8 +148,8 @@ impl fmt::Display for Narrowing {
     }
 }
 
-/// A change that is advisory, not narrowing: old writers may break on it, but it does not wait
-/// for floors.
+/// A change that is advisory, not narrowing: old writers may break on it, but it needs no
+/// code-floor header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Advisory {
     /// An added check constraint.
@@ -978,7 +979,8 @@ impl<'a> Cursor<'a> {
     }
 }
 
-/// An advisory the interim rule found on a table no earlier statement creates.
+/// An advisory on a table that existed before: at the merge base in migrate check, before the
+/// pending set at apply.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Notice {
     /// The file, relative to the tree root.
@@ -1007,120 +1009,6 @@ impl fmt::Display for Notice {
             "{file}:{line}: {statement}: adds a {advisory} to {object}, which old writers may break; advisory, not narrowing"
         )
     }
-}
-
-/// Why the interim rule refuses a list of files.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Refusal {
-    /// A narrowing on an object no earlier statement of the list creates.
-    Narrowing {
-        /// The file, relative to the tree root.
-        file: String,
-        /// The statement's first line, counted from 1.
-        line: usize,
-        /// The statement's text, comments removed and whitespace collapsed.
-        statement: String,
-        /// The narrowing.
-        narrowing: Narrowing,
-        /// The object it narrows.
-        object: Object,
-    },
-    /// A file whose text cannot be split safely, so nothing of it is read.
-    Lex {
-        /// The file, relative to the tree root.
-        file: String,
-        /// Why.
-        error: LexError,
-    },
-}
-
-impl fmt::Display for Refusal {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Narrowing {
-                file,
-                line,
-                statement,
-                narrowing,
-                object,
-            } => write!(
-                f,
-                "{file}:{line}: {statement}: narrows {object} ({narrowing}), which no earlier statement creates; narrowing waits for floors"
-            ),
-            Self::Lex { file, error } => write!(f, "{file}: {error}"),
-        }
-    }
-}
-
-impl Error for Refusal {}
-
-/// The interim rule's verdict on a list of files.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Verdict {
-    /// The advisories, in list order.
-    pub advisories: Vec<Notice>,
-    /// The refusals, in list order.
-    pub refusals: Vec<Refusal>,
-}
-
-impl Verdict {
-    /// Whether the list is accepted: nothing is refused.
-    pub fn is_accepted(&self) -> bool {
-        self.refusals.is_empty()
-    }
-}
-
-/// Runs the interim rule over `(path relative to the tree root, text)` pairs in list order.
-///
-/// A narrowing is exempt when its object, or for a column or constraint the table or type that
-/// holds it, is created by an earlier statement of the list. A file that cannot be split is
-/// refused, and creates nothing for later files. After a temporary statement, nothing counts as
-/// created, since an unqualified name, an index's or a view's included, may then be temporary.
-pub fn check(files: &[(&str, &str)]) -> Verdict {
-    let mut verdict = Verdict::default();
-    let (mut created, mut shadowed) = (BTreeSet::new(), false);
-    for (file, text) in files {
-        let statements = match split(text) {
-            Ok(statements) => statements,
-            Err(error) => {
-                verdict.refusals.push(Refusal::Lex {
-                    file: (*file).to_owned(),
-                    error,
-                });
-                continue;
-            }
-        };
-        for statement in &statements {
-            let reading = read(statement);
-            for (narrowing, object) in reading.narrowings {
-                if !covers(&created, &object) {
-                    verdict.refusals.push(Refusal::Narrowing {
-                        file: (*file).to_owned(),
-                        line: statement.line,
-                        statement: statement.text.clone(),
-                        narrowing,
-                        object,
-                    });
-                }
-            }
-            for (advisory, object) in reading.advisories {
-                if !covers(&created, &object) {
-                    verdict.advisories.push(Notice {
-                        file: (*file).to_owned(),
-                        line: statement.line,
-                        statement: statement.text.clone(),
-                        advisory,
-                        object,
-                    });
-                }
-            }
-            shadowed |= reading.temporary;
-            if !shadowed {
-                created.extend(reading.creates);
-            }
-        }
-    }
-    verdict
 }
 
 /// A statement of a list of files, with its file and what [`read`] gives for it.
