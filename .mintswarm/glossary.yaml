@@ -4005,10 +4005,11 @@ terms:
     definition: >-
       The directory worktrees/<work>/ in the runner directory that holds everything one work
       item makes: a writable tree under repos/<repo-key>/ for each repository the item's
-      components belong to, which is one repository for an implementation item, and inputs/,
+      components belong to, which is one repository for an implementation item, the item's
+      pinned factory definitions read-only under definitions/, beside repos/, and inputs/,
       outputs/, scratch/, harness/ and tools/. Removing it removes all of that.
     kind: "project"
-    see: ["runner directory", "repo key", "work item", "snapshot"]
+    see: ["runner directory", "repo key", "work item", "snapshot", "definitions commit"]
     refs: ["docs/architecture/runner-layout.md", "crates/runner/src/exec/store/mod.rs"]
 
   - term: "snapshot"
@@ -5401,3 +5402,13 @@ terms:
     see: ["code floor rule", "code-floor header"]
     refs: ["crates/core/src/migrations/apply.rs"]
     symbols: ["CODE_FLOOR_CUT_OVER"]
+
+  - term: "definitions commit"
+    definition: >-
+      The commit of the project's factory definitions location that a work item pins and every
+      job of the item reads its factory definitions at. In the repository whose tree holds the
+      definitions it is the job's base commit. Otherwise it is the head of the location's ref
+      when the item is assigned.
+    kind: "project"
+    see: ["pin", "factory definitions", "location"]
+    refs: ["docs/architecture/projects.md#pins"]
