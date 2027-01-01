@@ -921,12 +921,11 @@ impl KeeperClient {
     }
 }
 
-/// A git data error as a keeper error: a name or commit refused before any request as the read
+/// A git data error as a keeper error: a branch name refused before any request as the read
 /// refusal it is, a read as a pull request read's, and a write as a pull request write's.
 fn git_data(error: GitDataError) -> KeeperError {
     match error {
         GitDataError::InvalidBranch => KeeperError::Read(RepoReadError::InvalidBranch),
-        GitDataError::InvalidCommit => KeeperError::Read(RepoReadError::InvalidRev),
         GitDataError::Read(error) => KeeperError::PullRead(error),
         GitDataError::Write(error) => KeeperError::PullWrite(error),
     }

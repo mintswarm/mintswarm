@@ -49,9 +49,6 @@ pub enum GitDataError {
     /// The branch name is not one git accepts, refused before any request.
     #[error("not a valid branch name")]
     InvalidBranch,
-    /// The commit is not a full commit id, refused before any request.
-    #[error("not a full commit id")]
-    InvalidCommit,
     /// Reading the ref failed.
     #[error(transparent)]
     Read(#[from] ReadError),
@@ -163,8 +160,7 @@ impl GitDataWrites {
     /// `tagger`, so GitHub records the token's App or person, then the ref `refs/tags/{tag}`
     /// pointing at it. Returns the tag object.
     ///
-    /// A `commit` that is not a full commit id is [`GitDataError::InvalidCommit`] before any
-    /// request. Repeating the tag object's POST leaves only an unreferenced object, so it is sent
+    /// `commit` must be a full commit id, as the caller has checked it. Repeating the tag object's POST leaves only an unreferenced object, so it is sent
     /// as an idempotent POST. A ref create whose attempt may have landed is answered by reading
     /// the ref back: the new tag object there means it landed, and an absent ref or another
     /// object means it did not, so the resend's refusal of a tag that already exists comes back
@@ -176,9 +172,6 @@ impl GitDataWrites {
         commit: &RevId,
         message: &str,
     ) -> Result<RevId, GitDataError> {
-        if !is_commit_id(&commit.0) {
-            return Err(GitDataError::InvalidCommit);
-        }
         let ref_path = self.tag_ref_path(tag);
         let tags_path = format!("{}/git/tags", self.reads.repo_path());
         let object = serde_json::json!({

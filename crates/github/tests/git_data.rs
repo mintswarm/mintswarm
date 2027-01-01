@@ -407,12 +407,11 @@ async fn a_502_on_the_tag_ref_is_found_landed_by_reading_the_ref_back() {
 }
 
 #[tokio::test]
-async fn an_existing_tag_ref_is_unprocessable_and_a_short_commit_sends_nothing() {
+async fn an_existing_tag_ref_is_unprocessable() {
     let responder = Responder::start().await;
     responder.reply(201, tag_object_reply("commit", COMMIT));
     responder.reply(422, REF_EXISTS);
-    let calls = client(&responder);
-    let created = calls
+    let created = client(&responder)
         .create_annotated_tag(&token(), &tag(), &RevId(COMMIT.to_owned()), TAG)
         .await;
     assert!(
@@ -422,10 +421,5 @@ async fn an_existing_tag_ref_is_unprocessable_and_a_short_commit_sends_nothing()
         ),
         "{created:?}"
     );
-    assert_eq!(responder.requests().len(), 2);
-    let short = calls
-        .create_annotated_tag(&token(), &tag(), &RevId("5555".to_owned()), TAG)
-        .await;
-    assert_eq!(short, Err(GitDataError::InvalidCommit));
     assert_eq!(responder.requests().len(), 2);
 }
