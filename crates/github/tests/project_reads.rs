@@ -314,11 +314,14 @@ fn the_fork_parent_read_asks_for_metadata_only() {
     );
 }
 
+/// `metadata` is the repository permission that makes the repository-scoped mint's reply name
+/// the repository; `issue_types` alone is an organisation permission, and the reply to it
+/// carries no `repositories` list.
 #[test]
-fn the_issue_type_read_asks_for_issue_types() {
+fn the_issue_type_read_asks_for_issue_types_and_metadata() {
     assert_eq!(
         GitHubReads::issue_type_permissions(),
-        Permissions::read(["issue_types"])
+        Permissions::read(["issue_types", "metadata"])
     );
     assert!(GitHubReads::issue_type_permissions().is_read_only());
     assert_eq!(
