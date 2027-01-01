@@ -5378,3 +5378,14 @@ terms:
     kind: "project"
     see: ["narrowing change", "code-floor header", "merge base", "interim narrowing rule"]
     refs: ["crates/core/src/migrations/narrowing.rs"]
+
+  - term: "descent gate"
+    aliases: ["deploy gate"]
+    definition: >-
+      The fail-closed check of mintswarm-server, before it applies migrations and before serve
+      ingests or serves, that refuses a binary whose build commit it cannot show descends, on
+      the plane source repository, from the floor_commit of every code floor row in the
+      migration ledger.
+    kind: "project"
+    see: ["code floor", "build commit", "plane source repository", "migration ledger"]
+    refs: ["crates/server/README.md"]
