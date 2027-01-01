@@ -1309,8 +1309,9 @@ FAKE_RUNNER = r'''
 - `verdict-subjects gate-words --gates FILE`: the config, then each shell-split word of every command and
   its part after `=`, resolved from the root, exit 2 for a run, gate or command the floor refuses;
 - `glossary --worktree DIR changes ...`: the canned listing of no change;
-- `screen packages --record FILE`: the record's packages when it is a plan-mode dependency-screen record
-  of version 1 whose packages are a list, else exit 2.
+- `screen packages --record FILE`: `{"status": "usable", "packages": [...]}` when the record is a plan-mode
+  dependency-screen record of version 1 whose packages are a list, `{"status": "unusable-record", "reason": ...}`
+  for any other JSON or text, and exit 2 for a record it cannot read.
 """
 
 import json
@@ -1410,13 +1411,18 @@ def identities():
 
 def screen_packages(args):
     try:
-        record = json.loads(Path(flag(args, "--record")).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        fail("screen: the screen record is not strict JSON")
+        text = Path(flag(args, "--record")).read_bytes()
+    except OSError as exc:
+        fail(f"screen: {exc}")
+    try:
+        record = json.loads(text.decode("utf-8"))
+    except ValueError:
+        record = None
     usable = isinstance(record, dict) and isinstance(record.get("packages"), list)
     if not usable or (record.get("tool"), record.get("version"), record.get("mode")) != ("dependency-screen", 1, "plan"):
-        fail("screen: the screen record is not one the floor reads")
-    print(json.dumps(record["packages"]))
+        print(json.dumps({"status": "unusable-record", "reason": "the screen record is not one the floor reads"}))
+    else:
+        print(json.dumps({"status": "usable", "packages": record["packages"]}))
 
 
 args = sys.argv[2:]
@@ -4934,13 +4940,13 @@ class DataCase:
         shutil.copy(self.stub / "decision.json", self.job / "outputs" / "decision.json")
         self.package = self.repo / ".claude" / "skills" / "msw-plan-package" / "package.py"
 
-    def run(self, body: str = "", **frontmatter) -> subprocess.CompletedProcess:
+    def run(self, body: str = "", binary: str = "", **frontmatter) -> subprocess.CompletedProcess:
         head = json.loads(plan_text().split("\n")[1]) | frontmatter
         plan = self.job / "inputs" / "artefacts" / "plan.md"
         plan.write_text(f"---\n{json.dumps(head)}\n---\n# Plan: x\n\nOne line.\n\n{body}")
         values = {"urls": {}, "mode_line": "m", "commands": "c", "size": None, "remark": {"text": "", "file": ""}}
         argv = [sys.executable, "-I", str(self.package), "plan", str(self.job), self.base, write(self.tmp, "v.json", values)]  # fmt: skip
-        return subprocess.run(argv, capture_output=True, text=True, env=dict(HERMETIC, MSW_RUST_BIN=show_binary(self.tmp)))  # fmt: skip
+        return subprocess.run(argv, capture_output=True, text=True, env=dict(HERMETIC, MSW_RUST_BIN=binary or show_binary(self.tmp)))  # fmt: skip
 
     def data(self, body: str = "", **frontmatter) -> dict:
         done = self.run(body, **frontmatter)
@@ -5000,6 +5006,19 @@ def test_package_glossary_screen(tmp: Path):
         if status == "screened":
             ok = ok and (data[0]["version"], data[0]["advisories"], data[0]["publisher_changed"], data[0]["age_days"]) == ("1.2.3", ["A-1"], "yes", None)  # fmt: skip
         check(f"package data for {name}", ok, str(data))
+    # A runner that fails, as runner-at-base.sh does when its build fails, is no verdict on the record.
+    failing = tmp / "failing-runner"
+    failing.write_text(
+        "#!/usr/bin/env bash\n"
+        'if [ "$2" = screen ]; then echo "runner-at-base.sh: the build failed" >&2; exit 1; fi\n'
+        f'exec "{show_binary(tmp)}" "$@"\n'
+    )
+    failing.chmod(0o755)
+    for name, text in (("a usable screen record", json.dumps(record | {"packages": [row]})), ("an unusable one", "{}")):
+        screen.write_text(text)
+        done = case.run(footprint=declared, binary=str(failing))
+        check(f"package data refuses when the runner fails on {name}, naming no record status",
+              done.returncode == 2 and not done.stdout and "the build failed" in done.stderr, done.stderr[-300:])  # fmt: skip
 
 
 def test_package_data(tmp: Path):

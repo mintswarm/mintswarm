@@ -48,12 +48,15 @@
 //! ## packages
 //!
 //! It reads a plan-mode record, as `plan` writes it, the way the plan floor's dependency-screen
-//! rule reads it ([`parse_screen`]), and prints its `packages` as one JSON array on one line,
-//! each object as the record holds it, for the plan approval package's Package rows. A record
-//! that is missing, unreadable, not UTF-8, not strict JSON or not one the rule reads (another
-//! `tool`, `version` or `mode`, a package without a string `name`, `manifest` or `reason`, a
-//! status other than `screened` or `unscreened`, or disqualifiers that are not unique known
-//! values) exits 2. It makes no request and writes nothing.
+//! rule reads it ([`parse_screen`]), and prints one JSON object on one line, for the plan
+//! approval package's Package rows: `{"status": "usable", "packages": [...]}`, each package
+//! object as the record holds it, or `{"status": "unusable-record", "reason": "..."}` for a
+//! record that is not UTF-8, not strict JSON or not one the rule reads (another `tool`,
+//! `version` or `mode`, a package without a string `name`, `manifest` or `reason`, a status
+//! other than `screened` or `unscreened`, or disqualifiers that are not unique known values),
+//! both exiting 0. A record that is missing or unreadable exits 2, as bad arguments do, so a
+//! caller tells a failed run apart from a record the rule refuses. It makes no request and
+//! writes nothing.
 //!
 //! ## review
 //!
@@ -177,19 +180,34 @@ fn usage() -> Unusable {
     Unusable::new(format!("{PLAN_USAGE}; {REVIEW_USAGE}; {PACKAGES_USAGE}"))
 }
 
-/// The `packages` of the plan-mode screen record at `path`, as one JSON array on one line.
+/// The plan-mode screen record at `path` as one JSON object on one line: its `packages` when the
+/// plan floor reads it, else the `unusable-record` status and the reason; an unreadable file is
+/// the error.
 fn packages(path: &Path, shown: &str) -> Result<String, Unusable> {
-    let unusable = |why: &str| Unusable::new(format!("{shown}: {why}"));
-    let bytes = std::fs::read(path).map_err(|error| unusable(&error.to_string()))?;
-    let text = String::from_utf8(bytes).map_err(|_| unusable("it is not UTF-8"))?;
-    let record = mintswarm_rules::json::read(&text)
-        .map_err(|_| unusable("the screen record is not strict JSON"))?;
-    let packages = parse_screen(&record).map_err(unusable)?;
+    let bytes = std::fs::read(path).map_err(|error| Unusable::new(format!("{shown}: {error}")))?;
+    let status = |name: &str, key: &str, value: Json| {
+        let object = vec![
+            ("status".to_owned(), Json::String(name.to_owned())),
+            (key.to_owned(), value),
+        ];
+        dumps(&Json::Object(object), Style::LINE)
+    };
+    let refused = |why: &str| status("unusable-record", "reason", Json::String(why.to_owned()));
+    let Ok(text) = String::from_utf8(bytes) else {
+        return Ok(refused("it is not UTF-8"));
+    };
+    let Ok(record) = mintswarm_rules::json::read(&text) else {
+        return Ok(refused("the screen record is not strict JSON"));
+    };
+    let packages = match parse_screen(&record) {
+        Ok(packages) => packages,
+        Err(why) => return Ok(refused(why)),
+    };
     let objects = packages
         .iter()
         .map(|package| Json::Object(package.fields.to_vec()))
         .collect();
-    Ok(dumps(&Json::Array(objects), Style::LINE))
+    Ok(status("usable", "packages", Json::Array(objects)))
 }
 
 /// Run the tool with `argv`, the arguments after `screen`, in `cwd`, asking the registries and

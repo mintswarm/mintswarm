@@ -1,6 +1,7 @@
 //! `mintswarm-runner tool screen packages`, run as the built binary in temporary directories: a
-//! plan-mode screen record's packages as the plan floor reads them, and the records it refuses.
-//! Failures are checked by exit code and the `screen: ` prefix, never by a reason's wording. The
+//! plan-mode screen record's packages as the plan floor reads them, the records it answers
+//! `unusable-record`, and the runs it refuses. Refusals are checked by exit code and the `screen: `
+//! prefix, and `unusable-record` by its status, never by a reason's wording. The
 //! tool's unit tests check, over a recording transport, that it makes no request.
 
 use std::fs;
@@ -59,6 +60,21 @@ fn with_record(text: &str) -> TempDir {
     dir
 }
 
+/// That `output` answers `unusable-record`: exit 0, one line with that status and a reason.
+fn unusable_record(output: &Output) {
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(text.lines().count(), 1, "{output:?}");
+    let printed: Value = serde_json::from_str(&text).expect("JSON");
+    assert_eq!(printed["status"], "unusable-record", "{printed}");
+    assert!(
+        printed["reason"].as_str().is_some_and(|r| !r.is_empty()),
+        "{printed}"
+    );
+    assert_eq!(printed.as_object().map(|o| o.len()), Some(2), "{printed}");
+}
+
 /// That `output` is a refusal: exit 2, nothing on stdout, one `screen: ` line.
 fn refused(output: &Output) {
     assert_eq!(output.status.code(), Some(2), "{output:?}");
@@ -77,7 +93,10 @@ fn a_valid_record_prints_its_packages_as_it_holds_them() {
     let text = String::from_utf8(output.stdout).expect("UTF-8");
     assert_eq!(text.lines().count(), 1, "{text}");
     let printed: Value = serde_json::from_str(&text).expect("JSON");
-    assert_eq!(printed, record()["packages"]);
+    assert_eq!(
+        printed,
+        json!({"status": "usable", "packages": record()["packages"]})
+    );
 }
 
 #[test]
@@ -87,17 +106,22 @@ fn a_record_with_no_packages_prints_an_empty_array() {
     let dir = with_record(&value.to_string());
     let output = packages(dir.path(), &["--record", "screen.json"]);
     assert_eq!(output.status.code(), Some(0), "{output:?}");
-    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "[]");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        r#"{"status": "usable", "packages": []}"#
+    );
 }
 
 #[test]
-fn a_missing_record_exits_2() {
+fn a_missing_or_unreadable_record_exits_2() {
     let dir = TempDir::new().expect("a temporary directory");
     refused(&packages(dir.path(), &["--record", "screen.json"]));
+    fs::create_dir(dir.path().join("a-directory")).expect("made");
+    refused(&packages(dir.path(), &["--record", "a-directory"]));
 }
 
 #[test]
-fn json_that_is_not_strict_exits_2() {
+fn json_that_is_not_strict_is_an_unusable_record() {
     let text = record().to_string();
     for bad in [
         "{".to_owned(),
@@ -106,15 +130,15 @@ fn json_that_is_not_strict_exits_2() {
         "[1, NaN]".to_owned(),
     ] {
         let dir = with_record(&bad);
-        refused(&packages(dir.path(), &["--record", "screen.json"]));
+        unusable_record(&packages(dir.path(), &["--record", "screen.json"]));
     }
     let dir = TempDir::new().expect("a temporary directory");
     fs::write(dir.path().join("screen.json"), [0xff, 0xfe]).expect("written");
-    refused(&packages(dir.path(), &["--record", "screen.json"]));
+    unusable_record(&packages(dir.path(), &["--record", "screen.json"]));
 }
 
 #[test]
-fn a_record_the_floor_does_not_read_exits_2() {
+fn a_record_the_floor_does_not_read_is_an_unusable_record() {
     let changed = |edit: &dyn Fn(&mut Value)| {
         let mut value = record();
         edit(&mut value);
@@ -133,7 +157,7 @@ fn a_record_the_floor_does_not_read_exits_2() {
         json!([]),
     ] {
         let dir = with_record(&bad.to_string());
-        refused(&packages(dir.path(), &["--record", "screen.json"]));
+        unusable_record(&packages(dir.path(), &["--record", "screen.json"]));
     }
 }
 

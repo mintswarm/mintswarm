@@ -949,9 +949,16 @@ fn packages_prints_a_records_packages_and_makes_no_request() {
     let ran = run_with(&["packages", "--record", "screen.json"], root.path(), &osv);
     assert!(ran.ok, "{}", ran.stderr);
     let printed: Value = serde_json::from_str(&ran.stdout).unwrap();
-    assert_eq!(printed, record["packages"]);
+    assert_eq!(
+        printed,
+        json!({"status": "usable", "packages": record["packages"]})
+    );
     fs::write(root.path().join("bad.json"), "{").unwrap();
     let ran = run_with(&["packages", "--record", "bad.json"], root.path(), &osv);
+    assert!(ran.ok, "{}", ran.stderr);
+    let printed: Value = serde_json::from_str(&ran.stdout).unwrap();
+    assert_eq!(printed["status"], "unusable-record");
+    let ran = run_with(&["packages", "--record", "missing.json"], root.path(), &osv);
     assert!(!ran.ok);
     assert!(ran.stderr.starts_with("screen: "), "{}", ran.stderr);
     assert!(osv.calls().is_empty());

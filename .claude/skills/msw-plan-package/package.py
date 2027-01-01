@@ -560,6 +560,24 @@ def fact(record, *keys):
     return None if record is None else plain(record)
 
 
+def screened(path: Path):
+    """The packages of the screen record at path as `tool screen packages` prints them, or None for a record it
+    answers `unusable-record`; a run that fails or prints neither raises DataError, since it says nothing of the
+    record."""
+    shown = subprocess.run(runner("screen", "packages", "--record", str(path.resolve())), capture_output=True)
+    if shown.returncode != 0:
+        raise DataError(f"tool screen packages refused {path}: {shown.stderr.decode('utf-8', 'replace').strip()}")
+    try:
+        listed = json.loads(shown.stdout.decode("utf-8"))
+        if listed["status"] == "unusable-record":
+            return None
+        if listed["status"] == "usable" and isinstance(listed["packages"], list):
+            return listed["packages"]
+    except (ValueError, TypeError, KeyError):
+        pass
+    raise DataError(f"tool screen packages printed no listing for {path}")
+
+
 def screen_data(declared, path: Path) -> list:
     """One row per package the plan declares, its `status` `screened`, `unscreened`, `not-listed`,
     `no-record` or `unusable-record`."""
@@ -569,12 +587,8 @@ def screen_data(declared, path: Path) -> list:
     if not path.is_file():
         missing = "no-record"
     else:
-        shown = subprocess.run(runner("screen", "packages", "--record", str(path.resolve())), capture_output=True)
-        try:
-            listed = json.loads(shown.stdout.decode("utf-8")) if shown.returncode == 0 else None
-        except ValueError:
-            listed = None
-        if not isinstance(listed, list):
+        listed = screened(path)
+        if listed is None:
             listed, missing = [], "unusable-record"
     rows = []
     for dependency in declared:
