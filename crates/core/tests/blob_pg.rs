@@ -13,6 +13,7 @@ use deadpool_postgres::{Manager, Pool, Runtime};
 use mintswarm_core::blob::{BlobStore, PgBlobs, PutError, Refusal};
 use mintswarm_core::migrations;
 use mintswarm_core::testing::blob as spec;
+use mintswarm_core::testing::merge_reads::unscripted_floors;
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_rules::binding::digest;
 use tokio_postgres::error::SqlState;
@@ -142,7 +143,7 @@ async fn the_embedded_tree_creates_the_blob_table() {
         .expect_err("an upper-case digest is refused");
     assert_eq!(refused.code(), Some(&SqlState::CHECK_VIOLATION));
 
-    let again = migrations::apply(db.config(), migrations::embedded())
+    let again = migrations::apply(db.config(), migrations::embedded(), &unscripted_floors())
         .await
         .unwrap();
     assert!(again.applied.is_empty(), "{:?}", again.applied);

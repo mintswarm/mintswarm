@@ -35,6 +35,9 @@ const NO_TRANSACTION: &str = "no-transaction";
 /// The key that declares the one enum value an up file adds, which a down cannot drop.
 const IRREVERSIBLE_ENUM: &str = "irreversible-enum";
 
+/// The key that names the merged change that is an up file's code floor.
+const CODE_FLOOR: &str = "code-floor";
+
 /// A header key and where it may be used for now.
 struct Key {
     name: &'static str,
@@ -62,7 +65,7 @@ const KEYS: &[Key] = &[
     key(NO_TRANSACTION, true, true, false),
     key("depends-on", false, false, true),
     key(IRREVERSIBLE_ENUM, true, false, true),
-    key("code-floor", false, false, true),
+    key(CODE_FLOOR, true, false, true),
     key("replaces", false, false, true),
     key("pile-hash", false, false, true),
     key("pile-commit", false, false, true),
@@ -124,6 +127,9 @@ pub struct Migration {
     pub no_transaction: bool,
     /// The enum value the up file declares it adds, which a down reverts only in part.
     pub irreversible_enum: Option<IrreversibleEnum>,
+    /// The change number the up file's code-floor header names, positive and at most
+    /// `i64::MAX`, as the migration ledger's `floor_change` stores it.
+    pub code_floor: Option<i64>,
     /// The down file, if there is one.
     pub down: Option<Down>,
 }
@@ -258,6 +264,14 @@ pub enum TreeError {
         /// The line, counted from 1.
         line: usize,
     },
+    /// A code-floor header does not name exactly one change, as `#<N>` with `N` a positive
+    /// number without leading zeros that fits a signed 64-bit integer.
+    BadCodeFloor {
+        /// The file.
+        file: String,
+        /// The line, counted from 1.
+        line: usize,
+    },
     /// The file or folder cannot be read.
     Unreadable {
         /// The file or folder.
@@ -314,6 +328,10 @@ impl fmt::Display for TreeError {
                 f,
                 "{file}:{line}: the {IRREVERSIBLE_ENUM:?} header must name exactly one schema, type and value, as `{PREFIX} {IRREVERSIBLE_ENUM} <schema>.<type>.<value>`"
             ),
+            Self::BadCodeFloor { file, line } => write!(
+                f,
+                "{file}:{line}: the {CODE_FLOOR:?} header must name exactly one merged change, as `{PREFIX} {CODE_FLOOR} #<N>` with N a positive number"
+            ),
             Self::Unreadable { file } => write!(f, "{file}: cannot be read"),
         }
     }
@@ -343,6 +361,8 @@ struct Headers {
     no_transaction: bool,
     /// The enum value an up file adds.
     irreversible_enum: Option<IrreversibleEnum>,
+    /// The change an up file's code-floor header names.
+    code_floor: Option<i64>,
 }
 
 /// Checks a tree given as `(path relative to the root, bytes)` pairs, with `/` separators.
@@ -395,6 +415,7 @@ pub fn validate(files: &[(&str, &[u8])]) -> Result<Report, Vec<TreeError>> {
                 up: entry.file.to_owned(),
                 no_transaction: entry.headers.no_transaction,
                 irreversible_enum: entry.headers.irreversible_enum.clone(),
+                code_floor: entry.headers.code_floor,
                 down: None,
             },
         );
@@ -474,6 +495,7 @@ fn check_headers(
     let mut in_header = true;
     let mut seen: Vec<&str> = Vec::new();
     let mut irreversible_enum = None;
+    let mut code_floor = None;
     for (index, line) in text.lines().enumerate() {
         let trimmed = line.trim_start();
         if in_header && !(trimmed.is_empty() || trimmed.starts_with("--")) {
@@ -536,11 +558,22 @@ fn check_headers(
             };
             irreversible_enum = Some(declared);
         }
+        if key == CODE_FLOOR {
+            let Some(change) = parse_code_floor(&values) else {
+                errors.push(TreeError::BadCodeFloor {
+                    file: file.to_owned(),
+                    line: index + 1,
+                });
+                continue;
+            };
+            code_floor = Some(change);
+        }
         seen.push(key);
     }
     (errors.len() == before).then(|| Headers {
         no_transaction: seen.contains(&NO_TRANSACTION),
         irreversible_enum,
+        code_floor,
     })
 }
 
@@ -565,6 +598,22 @@ fn parse_irreversible_enum(values: &[&str]) -> Option<IrreversibleEnum> {
         type_name: (*type_name).to_owned(),
         value: (*value).to_owned(),
     })
+}
+
+/// The code-floor header's value: exactly one word, `#` then ASCII digits without a leading
+/// zero, whose number is in `1..=i64::MAX`.
+fn parse_code_floor(values: &[&str]) -> Option<i64> {
+    let [word] = values else {
+        return None;
+    };
+    let digits = word.strip_prefix('#')?;
+    if digits.is_empty()
+        || digits.starts_with('0')
+        || !digits.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    digits.parse::<i64>().ok()
 }
 
 /// The text after `migrate:` when a trimmed line is a header line, including the misspelt

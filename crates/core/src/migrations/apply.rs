@@ -4,6 +4,11 @@
 //! statement by statement outside a transaction, and its ledger row is written after its last
 //! statement succeeded.
 //!
+//! Each pending file's code-floor header is resolved through the hosting integration under the
+//! lock, after the plan and the interim narrowing rule and before the first file runs, and the
+//! code floor goes into the file's ledger row. With strict mode on, a header that does not
+//! resolve refuses the run there, before any file runs.
+//!
 //! The lock is taken by polling, so that no statement is open while a run waits: a waiting
 //! `pg_advisory_lock` would hold a snapshot that a running `CREATE INDEX CONCURRENTLY` waits
 //! for. Until the first file runs, a run writes nothing but the idempotent ledger bootstrap.
@@ -19,6 +24,7 @@ use std::convert::Infallible;
 use std::fmt;
 use std::time::Duration;
 
+use mintswarm_domain::hosting::MergeReads;
 use tokio_postgres::{Client, Config};
 
 use crate::limited::{AnswerLimit, LimitedClient, StatementError, Unanswered, answer_limit};
@@ -27,6 +33,7 @@ use crate::queue::LOCK_WAIT_DEFAULT;
 #[cfg(all(test, feature = "pg-tests"))]
 mod unanswered_test;
 
+use super::floors::{self, CodeFloors, RecordedFloor, UnresolvedFloor};
 use super::ledger::{self, Drift, KIND_MIGRATION, lines};
 use super::narrowing::{self, Notice, Refusal};
 use super::sql::{self, Token};
@@ -68,6 +75,9 @@ pub enum ApplyWarning {
     },
     /// The interim narrowing rule's advisory on a pending file.
     Advisory(Notice),
+    /// A pending file's code-floor header did not resolve without strict mode; the file is
+    /// recorded with its change and repository and no merge commit.
+    CodeFloor(UnresolvedFloor),
 }
 
 impl fmt::Display for ApplyWarning {
@@ -83,6 +93,10 @@ impl fmt::Display for ApplyWarning {
                 "{schema} {version}_{name}: the ledger records this migration but no file has its version; its row is kept"
             ),
             Self::Advisory(notice) => write!(f, "{notice}"),
+            Self::CodeFloor(floor) => write!(
+                f,
+                "{floor}; the migration is recorded with the change and no merge commit"
+            ),
         }
     }
 }
@@ -141,6 +155,19 @@ pub enum ApplyError {
     Narrowing {
         /// Every refusal, in chain order.
         refusals: Vec<Refusal>,
+    },
+    /// With strict mode on, pending files' code-floor headers did not resolve to a merge
+    /// commit.
+    #[error(
+        "the code-floor headers of the pending migrations cannot be resolved on {repository}, \
+         and nothing was applied:{}",
+        lines(.unresolved)
+    )]
+    CodeFloors {
+        /// The plane source repository, `owner/name`.
+        repository: String,
+        /// Every file whose header did not resolve, in version order.
+        unresolved: Vec<UnresolvedFloor>,
     },
     /// A pending file's schema could not be created.
     #[error("the schema {schema:?} could not be created, and no file was applied")]
@@ -275,23 +302,31 @@ impl fmt::Display for OutsideFailure {
 /// The tree is checked first. A dedicated connection then takes the migration lock, polling
 /// every 100 ms while another run holds it, creates the ledger if it is missing, and plans the
 /// tree against it: an edited or renamed applied file, or a narrowing the interim rule refuses,
-/// stops the run before anything is written. The pending files then run in version order, and
+/// stops the run before anything is written. The pending files' code-floor headers are then
+/// resolved through `floors`, each change read once; with strict mode on, one that does not
+/// resolve stops the run before any file runs, and otherwise it is a warning and its row keeps
+/// no merge commit. The pending files then run in version order, and
 /// the first failure stops the run. A transactional file runs in one transaction with its
 /// ledger row; a file with the no-transaction header runs statement by statement outside a
 /// transaction, and its ledger row is written after it.
 ///
 /// The connect and every statement but those of a file wait for their answer no longer than
 /// 30 s; a file's own statements wait with no limit.
-pub async fn apply(config: &Config, tree: &[(&str, &[u8])]) -> Result<Outcome, ApplyError> {
+pub async fn apply<M: MergeReads>(
+    config: &Config,
+    tree: &[(&str, &[u8])],
+    floors: &CodeFloors<M>,
+) -> Result<Outcome, ApplyError> {
     let limit = AnswerLimit::new(answer_limit(LOCK_WAIT_DEFAULT));
-    apply_within(config, tree, limit).await
+    apply_within(config, tree, limit, floors).await
 }
 
 /// [`apply`], with the connect and every statement but those of a file waiting at most `limit`.
-pub(crate) async fn apply_within(
+pub(crate) async fn apply_within<M: MergeReads>(
     config: &Config,
     tree: &[(&str, &[u8])],
     limit: AnswerLimit,
+    floors: &CodeFloors<M>,
 ) -> Result<Outcome, ApplyError> {
     let report = validate(tree).map_err(|errors| ApplyError::Tree { errors })?;
     let mut warnings: Vec<ApplyWarning> = report
@@ -314,7 +349,7 @@ pub(crate) async fn apply_within(
             Err(ApplyError::Unanswered { file: None, source })
         }
         Ok(()) => {
-            let (run, unlockable) = locked(&client, &report, tree, &mut warnings).await;
+            let (run, unlockable) = locked(&client, &report, tree, floors, &mut warnings).await;
             // A lost client sends nothing more, so no unlock is tried on it.
             let unlock = if unlockable && !client.is_lost() {
                 Some(unlock(&client).await)
@@ -397,26 +432,40 @@ async fn unlock(client: &LimitedClient) -> Result<(), ApplyError> {
 /// The part of a run under the lock. Gives the applied files or the error, and whether the
 /// session can still release the lock: not after a failed `ROLLBACK`, which may leave the
 /// transaction open, nor after a missing answer.
-async fn locked(
+async fn locked<M: MergeReads>(
     client: &LimitedClient,
     report: &Report,
     tree: &[(&str, &[u8])],
+    floors: &CodeFloors<M>,
     warnings: &mut Vec<ApplyWarning>,
 ) -> (Result<Vec<Applied>, ApplyError>, bool) {
     let pending = match prepare(client, report, tree, warnings).await {
         Ok(pending) => pending,
         Err(error) => return (Err(error), true),
     };
+    let migrations: Vec<&Migration> = pending.iter().map(|(migration, _)| *migration).collect();
+    let (recorded, unresolved) = floors::resolve(floors, &migrations).await;
+    if floors.strict() && !unresolved.is_empty() {
+        return (
+            Err(ApplyError::CodeFloors {
+                repository: floors.repository().to_owned(),
+                unresolved,
+            }),
+            true,
+        );
+    }
+    warnings.extend(unresolved.into_iter().map(ApplyWarning::CodeFloor));
     if let Err(error) = create_schemas(client, &pending).await {
         return (Err(error), true);
     }
     let mut applied = Vec::new();
-    for (migration, bytes) in pending {
+    for ((migration, bytes), floor) in pending.into_iter().zip(&recorded) {
         let write = LedgerWrite::Insert {
             schema: &migration.schema,
             version: &migration.version,
             name: &migration.name,
             sha256: ledger::digest(bytes),
+            floor: floor.as_ref(),
         };
         let file = migration.up.as_str();
         let run = if migration.no_transaction {
@@ -475,6 +524,8 @@ pub(super) enum LedgerWrite<'a> {
         name: &'a str,
         /// The sha256 of the up file's bytes.
         sha256: Vec<u8>,
+        /// The code floor the row records, when the file has a code-floor header.
+        floor: Option<&'a RecordedFloor>,
     },
     /// Deletes the row of a reverted migration.
     Delete {
@@ -494,11 +545,24 @@ impl LedgerWrite<'_> {
                 version,
                 name,
                 sha256,
+                floor,
             } => {
+                let change = floor.map(|floor| floor.change);
+                let commit = floor.and_then(|floor| floor.commit.as_deref());
+                let source = floor.map(|floor| floor.repository.as_str());
                 client
                     .execute(
                         &ledger::insert_statement(),
-                        &[schema, version, name, &KIND_MIGRATION, sha256],
+                        &[
+                            schema,
+                            version,
+                            name,
+                            &KIND_MIGRATION,
+                            sha256,
+                            &change,
+                            &commit,
+                            &source,
+                        ],
                     )
                     .await
             }

@@ -233,7 +233,6 @@ fn keys_not_implemented_yet_are_refused_on_an_up_file() {
             "depends-on",
             "-- migrate: depends-on mintswarm/20250101000000_b",
         ),
-        ("code-floor", "-- migrate: code-floor 450"),
         ("replaces", "-- migrate: replaces 20250101000000"),
         ("pile-hash", "-- migrate: pile-hash abc"),
         ("pile-commit", "-- migrate: pile-commit abc"),
@@ -334,6 +333,98 @@ fn an_irreversible_enum_header_on_a_down_file_is_refused() {
             key: "irreversible-enum".to_owned()
         }]
     );
+}
+
+#[test]
+fn a_code_floor_header_on_an_up_file_is_accepted_with_its_change() {
+    let file = path("20260101000000_a.up.sql");
+    let text = "-- A table.\n-- migrate: code-floor #450\nCREATE TABLE a ();\n";
+    let report = check(&[(&file, text)]).expect("the tree is valid");
+    let [migration] = report.migrations.as_slice() else {
+        panic!("one migration: {:?}", report.migrations);
+    };
+    assert_eq!(migration.code_floor, Some(450));
+}
+
+#[test]
+fn an_up_file_without_the_header_has_no_code_floor() {
+    let file = path("20260101000000_a.up.sql");
+    let report = check(&[(&file, "CREATE TABLE a ();\n")]).expect("the tree is valid");
+    assert_eq!(report.migrations[0].code_floor, None);
+}
+
+#[test]
+fn a_malformed_code_floor_value_is_a_tree_error_naming_the_file_and_line() {
+    let file = path("20260101000000_a.up.sql");
+    for value in [
+        "450",
+        "#0",
+        "#007",
+        "#",
+        "#1 2",
+        "#-3",
+        "#x",
+        "#9223372036854775808",
+    ] {
+        let text = format!("-- A table.\n-- migrate: code-floor {value}\nCREATE TABLE a ();\n");
+        let refused = errors(&[(&file, &text)]);
+        assert_eq!(
+            refused,
+            vec![TreeError::BadCodeFloor {
+                file: file.clone(),
+                line: 2
+            }],
+            "{value:?}"
+        );
+        assert!(
+            refused[0].to_string().starts_with(&format!("{file}:2: ")),
+            "{value:?}: {}",
+            refused[0]
+        );
+    }
+}
+
+#[test]
+fn the_largest_code_floor_is_accepted() {
+    let file = path("20260101000000_a.up.sql");
+    let text = "-- migrate: code-floor #9223372036854775807\nSELECT 1;\n";
+    let report = check(&[(&file, text)]).expect("the tree is valid");
+    assert_eq!(report.migrations[0].code_floor, Some(i64::MAX));
+}
+
+#[test]
+fn a_code_floor_header_on_a_down_file_is_refused() {
+    let up = path("20260101000000_a.up.sql");
+    let down = path("20260101000000_a.down.sql");
+    let text = "-- migrate: code-floor #450\nSELECT 1;\n";
+    assert_eq!(
+        errors(&[(&up, ""), (&down, text)]),
+        vec![TreeError::NotOnDown {
+            file: down,
+            key: "code-floor".to_owned()
+        }]
+    );
+}
+
+#[test]
+fn a_repeated_code_floor_header_is_malformed() {
+    let file = path("20260101000000_a.up.sql");
+    for (text, line) in [
+        ("-- migrate: code-floor\nSELECT 1;\n", 1),
+        (
+            "-- migrate: code-floor #1\n-- migrate: code-floor #2\nSELECT 1;\n",
+            2,
+        ),
+    ] {
+        assert_eq!(
+            errors(&[(&file, text)]),
+            vec![TreeError::MalformedHeader {
+                file: file.clone(),
+                line
+            }],
+            "{text:?}"
+        );
+    }
 }
 
 #[test]

@@ -913,6 +913,22 @@ fn migrate_help_lists_down() {
 }
 
 #[test]
+fn serve_and_migrate_help_list_strict_code_floors() {
+    for command in ["serve", "migrate"] {
+        let help = stdout_of(&[command, "--help"]);
+        assert!(
+            help.contains("--strict-code-floors"),
+            "{command} --help lists --strict-code-floors: {help}"
+        );
+    }
+    let migrate = stdout_of(&["migrate", "--help"]);
+    assert!(
+        migrate.contains("source_repository"),
+        "migrate --help says bare migrate uses source_repository: {migrate}"
+    );
+}
+
+#[test]
 fn migrate_down_without_a_target_is_a_usage_error() {
     let output = Command::new(BIN)
         .args(["migrate", "down"])

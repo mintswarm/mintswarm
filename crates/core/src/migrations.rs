@@ -9,7 +9,9 @@
 //! [`apply`] takes a tree as a parameter, so tests apply trees of their own through the same
 //! path. [`plan`] gives the pending files from a set of applied rows, and [`plan_database`] from
 //! a database's ledger, without writing. A file with the no-transaction header runs outside a
-//! transaction. [`down`] reverts the migrations above a named version, newest first, under the
+//! transaction. An up file's code-floor header is resolved to its change's merge commit through
+//! [`CodeFloors`] before any file runs, and recorded in the file's ledger row; strict mode
+//! refuses a run whose header does not resolve. [`down`] reverts the migrations above a named version, newest first, under the
 //! same lock, after [`down_plan`] has refused a missing target, a code floor or baseline it
 //! would cross, or a drift, before anything runs. [`check_against_base`] checks a branch's tree
 //! against its merge base's without a database: append-only base files, the full validation,
@@ -18,6 +20,7 @@
 mod apply;
 mod check;
 mod down;
+mod floors;
 mod ledger;
 pub mod narrowing;
 pub mod sql;
@@ -39,6 +42,7 @@ pub use check::{
     BaseRefused, BranchCheck, CheckError, CheckNotice, CheckWarning, check_against_base,
 };
 pub use down::{DownError, DownEvent, DownOutcome, DownPlan, DownWarning, down, down_plan};
+pub use floors::{CodeFloors, UnresolvedFloor, UnresolvedReason};
 pub(crate) use ledger::plan_on;
 pub use ledger::{
     Drift, LEDGER_SCHEMA, LEDGER_TABLE, LedgerRow, Plan, PlanError, plan, plan_database, recorded,

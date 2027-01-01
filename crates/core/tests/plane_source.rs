@@ -100,3 +100,61 @@ async fn the_variable_wins_over_the_key() {
         Some(format!("Bearer {ENV_TOKEN}"))
     );
 }
+
+/// What bare `migrate` records, with the code floors it builds from the settings alone.
+#[cfg(feature = "pg-tests")]
+mod pg_tests {
+    use mintswarm_core::migrations::{self, LEDGER_SCHEMA, LEDGER_TABLE};
+    use mintswarm_core::plane_source::code_floors;
+    use mintswarm_core::testing::pg;
+    use tokio_postgres::NoTls;
+
+    use super::{PULL_MERGED, Responder, config_text, lookup};
+
+    #[tokio::test]
+    async fn bare_migrate_code_floors_record_a_code_floor() {
+        let responder = Responder::start().await;
+        responder.reply(200, PULL_MERGED);
+        let config =
+            mintswarm_config::load_plane_config(&config_text(&responder.base, ""), lookup(&[]))
+                .expect(
+                    "the config loads with only listen, database, github and source_repository",
+                );
+        assert!(config.apps.is_empty());
+        let floors = code_floors(&config, true).expect("the code floors are built");
+
+        let db = pg::database().await.expect("a test database");
+        let file = "mintswarm/migrations/20260101000000_floored.up.sql";
+        let text = b"-- migrate: code-floor #7\nCREATE TABLE floored (id int);\n";
+        let outcome = migrations::apply(db.config(), &[(file, text.as_slice())], &floors)
+            .await
+            .expect("the file is applied");
+        assert_eq!(outcome.applied.len(), 1);
+
+        let (client, connection) = db.config().connect(NoTls).await.expect("connects");
+        tokio::spawn(connection);
+        let row = client
+            .query_one(
+                &format!(
+                    "SELECT floor_change, floor_commit, floor_source \
+                     FROM {LEDGER_SCHEMA}.{LEDGER_TABLE}"
+                ),
+                &[],
+            )
+            .await
+            .expect("the row is readable");
+        let sha =
+            serde_json::from_str::<serde_json::Value>(PULL_MERGED).unwrap()["merge_commit_sha"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+        let recorded: (Option<i64>, Option<String>, Option<String>) =
+            (row.get(0), row.get(1), row.get(2));
+        assert_eq!(recorded, (Some(7), Some(sha), Some("acme/fork".to_owned())));
+
+        let requests = responder.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "GET");
+        assert_eq!(requests[0].path, "/repos/acme/fork/pulls/7");
+    }
+}

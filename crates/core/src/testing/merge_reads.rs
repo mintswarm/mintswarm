@@ -4,6 +4,10 @@
 //! An unscripted change or pair is [`RepoReadError::Inaccessible`], as a change or commit the
 //! host does not show is, so a test never reads a missing script as "not merged" or
 //! "descends".
+//!
+//! [`FakeMergeReads::floors`] wraps the reads as the [`CodeFloors`] apply takes, on
+//! [`FAKE_SOURCE`], and [`unscripted_floors`] gives the code floors of a tree without a
+//! code-floor header: nothing scripted and strict mode off.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -11,6 +15,16 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use mintswarm_domain::hosting::{Ancestry, MergeCommit, MergeReads, RepoReadError};
 use mintswarm_domain::ids::{PrNumber, RevId};
+
+use crate::migrations::CodeFloors;
+
+/// The repository, `owner/name`, that [`FakeMergeReads::floors`] records code floors on.
+pub const FAKE_SOURCE: &str = "acme/fork";
+
+/// The code floors of a tree without a code-floor header: nothing scripted, strict mode off.
+pub fn unscripted_floors() -> CodeFloors<FakeMergeReads> {
+    FakeMergeReads::default().floors(false)
+}
 
 /// The scripted reads. Build one with [`FakeMergeReads::default`] and the builder methods.
 #[derive(Debug, Default)]
@@ -58,6 +72,12 @@ impl FakeMergeReads {
     pub fn failing_ancestry(mut self, error: RepoReadError) -> Self {
         self.ancestry_error = Some(error);
         self
+    }
+
+    /// The code floors read through these reads on [`FAKE_SOURCE`], strict when `strict` is
+    /// set.
+    pub fn floors(self, strict: bool) -> CodeFloors<Self> {
+        CodeFloors::new(self, FAKE_SOURCE.to_owned(), strict)
     }
 
     /// How many merge commit reads were made.
