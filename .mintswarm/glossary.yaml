@@ -5319,3 +5319,12 @@ terms:
       and its base branch last shared.
     kind: "domain"
     refs: ["https://git-scm.com/docs/git-merge-base"]
+
+  - term: "held approval"
+    definition: >-
+      An approving answer to a human call that cannot end the call yet, because an overrule that
+      the approval covers is still pending.
+    kind: "project"
+    see: ["human call", "approving outcome"]
+    not: ["held interaction"]
+    refs: ["docs/architecture/control-api.md#writes"]
