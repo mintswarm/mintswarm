@@ -196,11 +196,13 @@ enum Tool {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         operands: Vec<OsString>,
     },
-    /// Propose changes to the project's glossary as a labelled PR
+    /// Propose changes to the project's glossary as a labelled PR (propose), or list a stage
+    /// artefact's glossary changes against the glossary at a base commit as JSON (changes)
     #[command(
         name = "glossary",
         disable_help_flag = true,
-        override_usage = "mintswarm-runner tool glossary --worktree DIR propose (--changes FILE | --changes-from ARTEFACT.md) --base COMMIT --into BRANCH --branch mintswarm-glossary/NAME --repo OWNER/NAME --source URL [--title TITLE]"
+        override_usage = "mintswarm-runner tool glossary --worktree DIR propose (--changes FILE | --changes-from ARTEFACT.md) --base COMMIT --into BRANCH --branch mintswarm-glossary/NAME --repo OWNER/NAME --source URL [--title TITLE]\n       \
+                          mintswarm-runner tool glossary --worktree DIR changes --changes-from ARTEFACT.md --base COMMIT"
     )]
     Glossary {
         /// The tool's arguments, checked by the tool itself
