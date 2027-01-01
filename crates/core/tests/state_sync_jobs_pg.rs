@@ -3411,7 +3411,7 @@ async fn an_approvals_facts_follow_the_row_locks_and_precede_the_job_log_head() 
     .await;
     let line = &world.approvals_lines_of(7)[0];
     assert_eq!(line["facts"]["decision"], "built", "{line}");
-    until_waiting(&world).await;
+    until_blocked_by(&world, &holder).await;
     assert!(
         held(&world.admin, EVALUATE_ROWS).await,
         "the job's row is locked"
@@ -3548,7 +3548,7 @@ async fn an_approval_whose_state_sync_then_fails_stores_its_facts_in_the_failure
             .is_some_and(|wrote| wrote.contains(&Value::from("record"))),
         "{approvals:?}"
     );
-    until_waiting(&world).await;
+    until_blocked_by(&world, &holder).await;
     assert!(
         held(&world.admin, EVALUATE_ROWS).await,
         "the failing attempt holds the job's row"
