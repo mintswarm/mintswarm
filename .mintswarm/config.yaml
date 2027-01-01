@@ -316,12 +316,12 @@ pipeline:
         crates: [mintswarm-runner]
         paths: [".mintswarm/dogfood/**", ".mintswarm/config.yaml"]
       - name: github-selftest
-        command: "make -f Makefile cargo-build -- -p mintswarm-runner && MSW_RUST_BIN=build/target/debug/mintswarm-runner bash .mintswarm/dogfood/github/selftest.sh"
-        crates: [mintswarm-runner]
+        command: "make -f Makefile cargo-build -- -p mintswarm-runner -p mintswarm-server && MSW_SERVER_BIN=build/target/debug/mintswarm-server MSW_RUST_BIN=build/target/debug/mintswarm-runner bash .mintswarm/dogfood/github/selftest.sh"
+        crates: [mintswarm-runner, mintswarm-server]
         paths: [".mintswarm/dogfood/**", ".mintswarm/config.yaml", ".shellcheckrc", ".github/CODEOWNERS", "crates/config/tests/conformance/project-setup.json", "crates/config/tests/conformance/tracker-state.json", "crates/rules/tests/fixtures/approval-record/record.md", "crates/rules/tests/fixtures/approval-record/command.md"]
       - name: github-selftest-rust
-        command: "make -f Makefile cargo-build -- -p mintswarm-runner && MSW_IMPL=rust MSW_RUST_BIN=build/target/debug/mintswarm-runner bash .mintswarm/dogfood/github/selftest.sh"
-        crates: [mintswarm-runner]
+        command: "make -f Makefile cargo-build -- -p mintswarm-runner -p mintswarm-server && MSW_IMPL=rust MSW_SERVER_BIN=build/target/debug/mintswarm-server MSW_RUST_BIN=build/target/debug/mintswarm-runner bash .mintswarm/dogfood/github/selftest.sh"
+        crates: [mintswarm-runner, mintswarm-server]
         paths: [".mintswarm/dogfood/**", ".mintswarm/config.yaml", ".shellcheckrc", ".github/CODEOWNERS", "crates/config/tests/conformance/project-setup.json", "crates/config/tests/conformance/tracker-state.json", "crates/rules/tests/fixtures/approval-record/record.md", "crates/rules/tests/fixtures/approval-record/command.md"]
       - name: ancestor-decisions-selftest
         command: "python3 .mintswarm/dogfood/github/ancestor-decisions-selftest.py"
