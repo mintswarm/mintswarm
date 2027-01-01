@@ -24,8 +24,10 @@
 //! missing issue fields and options, checks its field roles and its settings location, and
 //! prints its field roles' states, with the operator's own token, which the `project fields
 //! setup|check|status` subcommands do. [`setup`] fills in a project setup file's settings location
-//! and writes the default repository settings documents, sending no request, which the `project
-//! setup settings` subcommand does. [`setup_memories`] creates the memory store branch as the bee
+//! and writes the default repository settings documents, after reading each code repository's
+//! fork status with the operator's token, which the `project setup settings` subcommand does;
+//! [`setup_fork`] gives its finding for a fork when no tracker has the tracking role, the fork
+//! whose settings branch it proposes, and its advice on a fork's work branch. [`setup_memories`] creates the memory store branch as the bee
 //! and its two rulesets as the envoy's signed-in user, which the `project setup memories`
 //! subcommand does, and [`setup_landing`] requires `mintswarm/landing` and the always-run CI
 //! checks on a repository's work branch through a ruleset made as that user, which the `project
@@ -80,6 +82,7 @@ pub mod serve;
 pub mod setup;
 pub mod setup_apps;
 mod setup_envoy;
+pub mod setup_fork;
 pub mod setup_landing;
 pub mod setup_memories;
 pub mod setup_ownership;
