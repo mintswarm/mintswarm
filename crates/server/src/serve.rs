@@ -176,6 +176,7 @@ use mintswarm_core::executor::priority_read::{PriorityReadHandler, PriorityReads
 use mintswarm_core::executor::prune::{PruneAttempts, PruneJobLog, PruneRunners};
 use mintswarm_core::executor::reconcile::github::GitHubReconcileReads;
 use mintswarm_core::executor::reconcile::pull::{PullReads, ReconcilePull};
+use mintswarm_core::executor::reconcile::pull_facts::PullFactWriter;
 use mintswarm_core::executor::reconcile::{Reconcile, ReconcileReads};
 use mintswarm_core::executor::replan::Replan;
 use mintswarm_core::executor::{ExecutorReport, Handlers, PlaneExecutor, RepeatingJob, Timings};
@@ -2998,6 +2999,18 @@ pub struct ReconcileSetup<R> {
     /// The tracker reads; `None` without the keeper App, which `serve` holds whenever it serves
     /// a project with a code repository.
     pub reads: Option<Arc<R>>,
+    /// The bot logins of the bee and the keeper, whose pull requests `reconcile_pull`'s facts
+    /// name as the factory's ([`factory_logins`]).
+    pub factory: Vec<Login>,
+}
+
+/// The bot logins of the Apps whose pull requests the factory authored: the bee's and the
+/// keeper's, when configured. The envoy, the sign-in App, opens none as itself.
+fn factory_logins(apps: &BTreeMap<AppRole, AppSettings>) -> Vec<Login> {
+    [AppRole::Bee, AppRole::Keeper]
+        .iter()
+        .filter_map(|role| apps.get(role).map(bot_login))
+        .collect()
 }
 
 /// What the plane executor's `pin` handler needs beside the job queue: the host it reads
@@ -3189,6 +3202,10 @@ pub fn spawn_executor<R: ReconcileReads + PullReads + 'static, H: PinHost + 'sta
                 move |event: &JobLogReport<'_>| report(&Report::job_log_follower(event))
             })
         });
+        let pull_facts = PullFactWriter {
+            origin: origin.clone(),
+            factory: reconcile.factory,
+        };
         let failure_facts = FailureFacts {
             origin,
             items: Arc::new(DagItems::new(
@@ -3217,12 +3234,15 @@ pub fn spawn_executor<R: ReconcileReads + PullReads + 'static, H: PinHost + 'sta
         if let Some(reads) = reconcile.reads {
             handlers.insert(
                 Kind::Job(JobKind::ReconcilePull),
-                Arc::new(ReconcilePull::new(
-                    queue.clone(),
-                    Arc::clone(&reads),
-                    reconcile.admission.clone(),
-                    reconcile.projects.clone(),
-                )),
+                Arc::new(
+                    ReconcilePull::new(
+                        queue.clone(),
+                        Arc::clone(&reads),
+                        reconcile.admission.clone(),
+                        reconcile.projects.clone(),
+                    )
+                    .with_facts(pull_facts),
+                ),
             );
             let handler = Reconcile::new(
                 queue.clone(),
@@ -3936,6 +3956,7 @@ async fn serve_plane(
             .map(|project| (project.id().clone(), ProjectSources::of(project)))
             .collect(),
         reads,
+        factory: factory_logins(&config.apps),
     };
     // Held until `run` returns, which aborts the executor and its running jobs.
     let _executor = spawn_executor(
@@ -4342,6 +4363,21 @@ mod tests {
             |_| None,
         )
         .expect("the config loads")
+    }
+
+    #[test]
+    fn the_factory_logins_are_the_bee_s_and_the_keeper_s_not_the_envoy_s() {
+        use super::factory_logins;
+        use mintswarm_domain::tracker::Login;
+        let apps = "apps:\n  bee: { slug: acme-bee, id: 1, private_key: bee-key }\n  keeper: { slug: acme-keeper, id: 2, private_key: keeper-key }\n  sign-in: { slug: acme, id: 3, client_id: Iv1, webhook_secret: acme-webhook-secret }\n";
+        assert_eq!(
+            factory_logins(&plane_config(apps).apps),
+            vec![
+                Login("acme-bee[bot]".to_owned()),
+                Login("acme-keeper[bot]".to_owned()),
+            ]
+        );
+        assert!(factory_logins(&plane_config("").apps).is_empty());
     }
 
     #[test]
