@@ -1,7 +1,8 @@
 //! Narrowing changes found lexically in migration SQL, and the interim rule over them.
 //!
 //! [`read`] reports, for one statement, each narrowing with the object it narrows, each check or
-//! foreign key it adds as an advisory, and each object it creates. A column added with
+//! foreign key it adds as an advisory, each object it creates, and each enum value it adds with
+//! `ALTER TYPE … ADD VALUE`. A column added with
 //! `ADD COLUMN` counts as created. Matching is on leading keyword paths, and a multi-action
 //! `ALTER TABLE` is read one action at a time. Names fold as Postgres folds them: unquoted
 //! words to lower case, quoted ones kept, and an unqualified name is in [`SCHEMA`].
@@ -163,6 +164,10 @@ pub struct Reading {
     pub advisories: Vec<(Advisory, Object)>,
     /// Each object the statement creates.
     pub creates: Vec<Object>,
+    /// Each enum value `ALTER TYPE … ADD VALUE` adds, with the type's name. The value is
+    /// `Some` only for a lone plain literal followed by the end of the action, `BEFORE` or
+    /// `AFTER`, and `None` for any other spelling, so an unread value fails closed.
+    pub enum_values: Vec<(Name, Option<String>)>,
     /// Whether it may make something temporary: it has a `temp` or `temporary` word, or a name
     /// starting with `pg_temp`, quoted or not. Such a statement creates nothing here and can
     /// shadow any name.
@@ -465,7 +470,19 @@ fn table_constraint(table: &Name, cursor: &mut Cursor<'_>, reading: &mut Reading
 /// One action of `ALTER TYPE`.
 fn type_action(name: &Name, cursor: &mut Cursor<'_>, reading: &mut Reading) {
     let object = || Object::Type(name.clone());
-    if cursor.eat_all(&["rename", "value"]) {
+    if cursor.eat_all(&["add", "value"]) {
+        cursor.eat_all(&["if", "not", "exists"]);
+        let value = match (cursor.peek(), cursor.rest().get(1)) {
+            (Some(Token::Literal(Some(value))), None) => Some(value.clone()),
+            (Some(Token::Literal(Some(value))), Some(Token::Word(next)))
+                if matches!(next.as_str(), "before" | "after") =>
+            {
+                Some(value.clone())
+            }
+            _ => None,
+        };
+        reading.enum_values.push((name.clone(), value));
+    } else if cursor.eat_all(&["rename", "value"]) {
         reading.narrows(Narrowing::EnumValueRename, object());
     } else if cursor.eat_all(&["rename", "attribute"]) {
         reading.narrows(Narrowing::AttributeChange, object());

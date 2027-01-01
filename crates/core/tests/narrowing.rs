@@ -104,9 +104,15 @@ fn block_comments_nest() {
 }
 
 #[test]
-fn literal_forms_become_one_blanked_token() {
+fn literal_forms_become_one_token_with_a_plain_value_only() {
+    assert_eq!(
+        one("SELECT 'it''s'").tokens,
+        [
+            Token::Word("select".to_owned()),
+            Token::Literal(Some("it's".to_owned()))
+        ]
+    );
     for text in [
-        "SELECT 'it''s'",
         "SELECT E'it\\'s'",
         "SELECT e'\\\\'",
         "SELECT U&'d\\0061t'",
@@ -116,7 +122,7 @@ fn literal_forms_become_one_blanked_token() {
     ] {
         assert_eq!(
             one(text).tokens,
-            [Token::Word("select".to_owned()), Token::Literal],
+            [Token::Word("select".to_owned()), Token::Literal(None)],
             "{text}"
         );
     }
@@ -1103,4 +1109,51 @@ fn catalog_writes_and_temporary_names_in_any_form_are_refused() {
     ] {
         assert!(check(&[(FIRST, text)]).is_accepted(), "{text}");
     }
+}
+
+// Added enum values.
+
+#[test]
+fn add_value_records_the_type_and_a_plain_value() {
+    for (text, expected) in [
+        ("ALTER TYPE mood ADD VALUE 'x'", name("mood")),
+        (
+            "ALTER TYPE other.mood ADD VALUE 'x'",
+            Name::new("other", "mood"),
+        ),
+        ("ALTER TYPE Mood ADD VALUE IF NOT EXISTS 'x'", name("mood")),
+        ("ALTER TYPE \"Mood\" ADD VALUE 'x' AFTER 'y'", name("Mood")),
+        ("ALTER TYPE mood ADD VALUE 'x' BEFORE 'y'", name("mood")),
+    ] {
+        let reading = reading(text);
+        assert_eq!(
+            reading.enum_values,
+            [(expected, Some("x".to_owned()))],
+            "{text}"
+        );
+        assert!(reading.narrowings.is_empty(), "{text}");
+        assert!(reading.creates.is_empty(), "{text}");
+    }
+}
+
+#[test]
+fn an_unreadable_added_value_is_none() {
+    for text in [
+        "ALTER TYPE mood ADD VALUE E'x'",
+        "ALTER TYPE mood ADD VALUE U&'x'",
+        "ALTER TYPE mood ADD VALUE $$x$$",
+        "ALTER TYPE mood ADD VALUE 'a'\n'b'",
+    ] {
+        assert_eq!(reading(text).enum_values, [(name("mood"), None)], "{text:?}");
+    }
+}
+
+#[test]
+fn rename_value_is_a_narrowing_and_adds_no_value() {
+    let reading = reading("ALTER TYPE mood RENAME VALUE 'sad' TO 'blue'");
+    assert_eq!(
+        reading.narrowings,
+        [(Narrowing::EnumValueRename, Object::Type(name("mood")))]
+    );
+    assert!(reading.enum_values.is_empty());
 }

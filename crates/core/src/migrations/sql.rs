@@ -1,8 +1,9 @@
 //! The one lexical reading of migration SQL: statements split from a file's text, and each
 //! statement's kind.
 //!
-//! The lexer removes comments, blanks string literals and leaves dollar-quoted bodies unread,
-//! so nothing inside them is ever seen as SQL. It splits only on a `;` outside all of these, and
+//! The lexer removes comments, reduces string literals to their value and leaves dollar-quoted
+//! bodies unread, so nothing inside them is ever seen as SQL: a literal's value is kept as data,
+//! never read as SQL. It splits only on a `;` outside all of these, and
 //! fails closed on text it cannot split safely: a `;` inside parentheses, a `BEGIN ATOMIC` body,
 //! any mention of `standard_conforming_strings`, `set_config` or `pg_settings`, and a `SET`,
 //! `RESET` or `DISCARD` of all but a few settings, since the lexer assumes the session's defaults.
@@ -19,8 +20,10 @@ pub enum Token {
     /// A quoted identifier, `"…"` or `U&"…"`, as written between the quotes, with each doubled
     /// `""` read as one `"`.
     Quoted(String),
-    /// A string literal of any form, blanked.
-    Literal,
+    /// A string literal of any form. A plain `'…'` literal keeps its value, with each doubled
+    /// `''` read as one `'`; the `E`, `B`, `X`, `N` and `U&` forms are `None`, so their value is
+    /// never read. The value is data, never SQL.
+    Literal(Option<String>),
     /// A dollar-quoted body, `$tag$…$tag$`, unread.
     DollarBody,
     /// A positional parameter such as `$1`, with its digits.
@@ -483,19 +486,19 @@ impl Lexer {
         match (first, second, third) {
             ('\'', _, _) => {
                 self.bump();
-                self.literal(line, false)
+                self.literal(line, false).map(|value| Token::Literal(Some(value)))
             }
             ('e' | 'E', Some('\''), _) => {
                 self.bump_by(2);
-                self.literal(line, true)
+                self.literal(line, true).map(|_| Token::Literal(None))
             }
             ('b' | 'B' | 'x' | 'X' | 'n' | 'N', Some('\''), _) => {
                 self.bump_by(2);
-                self.literal(line, false)
+                self.literal(line, false).map(|_| Token::Literal(None))
             }
             ('u' | 'U', Some('&'), Some('\'')) => {
                 self.bump_by(3);
-                self.literal(line, false)
+                self.literal(line, false).map(|_| Token::Literal(None))
             }
             ('u' | 'U', Some('&'), Some('"')) => {
                 self.bump_by(3);
@@ -539,9 +542,11 @@ impl Lexer {
         }
     }
 
-    /// Reads a string literal after its opening quote. A doubled `''` is a quote, and with
-    /// `escapes` a backslash escapes the next character.
-    fn literal(&mut self, line: usize, escapes: bool) -> Result<Token, LexError> {
+    /// Reads a string literal after its opening quote and gives the characters between the
+    /// quotes. A doubled `''` is a quote, and with `escapes` a backslash escapes the next
+    /// character, so the characters are the literal's value only without `escapes`.
+    fn literal(&mut self, line: usize, escapes: bool) -> Result<String, LexError> {
+        let mut value = String::new();
         loop {
             match self.bump() {
                 None => return Err(LexError::UnterminatedLiteral { line }),
@@ -552,9 +557,10 @@ impl Lexer {
                 }
                 Some('\'') if self.peek(0) == Some('\'') => {
                     self.bump();
+                    value.push('\'');
                 }
-                Some('\'') => return Ok(Token::Literal),
-                Some(_) => {}
+                Some('\'') => return Ok(value),
+                Some(next) => value.push(next),
             }
         }
     }
