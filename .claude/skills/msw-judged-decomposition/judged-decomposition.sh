@@ -14,9 +14,11 @@
 #   procedure, step 11). The children are filed by `mintswarm-server tool file-tickets`, the plane's
 #   file_tickets built-in, as the keeper, with --config the plane settings (msw_plane_settings),
 #   whose database stores the link_changed fact of each link it adds; nothing here records them.
-#   Its exit 3 (partial) runs it again, three rounds in all. Its exit 4 (a fact not recorded) counts
-#   as filed: implementing and the facts below follow, and the run ends fact-not-recorded. Any other
-#   non-zero exit, or a third partial, leaves the issue escalated. Last, the package's
+#   Its exit 3 (partial) runs it again, three rounds in all; its exit 5 (partial with a fact not
+#   recorded) runs it again as a partial does and ends the run fact-not-recorded, since no later
+#   round records those facts. Its exit 4 (a fact not recorded) counts as filed: implementing and
+#   the facts below follow, and the run ends fact-not-recorded. Any other non-zero exit, or a third
+#   partial of either code, leaves the issue escalated. Last, the package's
 #   decision_requested, the record's decision_taken by a delegated actor and the root of the
 #   decomposed issue, ending at the record's created_at.
 # The sha256 of the decomposition goes to outputs/assessment.decomposition.sha256 once the floor has run:
@@ -113,7 +115,11 @@ while :; do
     msw_tool --server --head "origin/$MSW_WORK_BRANCH" tool file-tickets "$issue" --repo "$MSW_REPO" \
         --setup "$MSW_DOGFOOD/project-setup.yaml" --config "$settings" --base "$work" --record-url "$record" --artefact "$artefact" ||
         filed=$?
-    if [ "$filed" != 3 ] || [ "$round" -ge 3 ]; then break; fi
+    if [ "$filed" = 5 ]; then
+        printf 'fact not recorded: tool file-tickets lost link_changed facts in a partial round (exit 5)\n' >&2
+        MSW_FACT_FAILED=1
+    fi
+    if { [ "$filed" != 3 ] && [ "$filed" != 5 ]; } || [ "$round" -ge 3 ]; then break; fi
     round=$((round + 1))
 done
 if [ "$filed" = 4 ]; then

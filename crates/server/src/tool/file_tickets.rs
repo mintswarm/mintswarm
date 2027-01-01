@@ -31,7 +31,10 @@
 //! `outcome: done` or `outcome: partial`.
 //!
 //! Exit 0 for `done` with every fact stored. Exit 3 for `partial`, after its lines, with the
-//! tracker failure, and any fact not recorded, on one stderr line: run it again. Exit 4
+//! tracker failure on one stderr line: run it again. Exit 5
+//! ([`PARTIAL_FACT_NOT_RECORDED`]) for `partial` when a fact was also not recorded, after its
+//! lines, with the tracker failure and the lost facts on one stderr line: run it again, and report
+//! the lost facts, which no later round records. Exit 4
 //! ([`FACT_NOT_RECORDED`]) for `done` when a fact was not recorded, after its lines, with one
 //! stderr line naming how many facts were lost and why: the filing stands. Exit 1 for a parent
 //! that is neither a plan nor a design issue, and for a failure while reaching GitHub or
@@ -86,6 +89,9 @@ pub const FAILED: u8 = 1;
 pub const PARTIAL: u8 = 3;
 /// The exit code of a `done` round with a `link_changed` fact not recorded: the filing stands.
 pub const FACT_NOT_RECORDED: u8 = 4;
+/// The exit code of a round a tracker failure stopped part-way that also lost a `link_changed`
+/// fact: run it again, and report the lost facts, which no later round records.
+pub const PARTIAL_FACT_NOT_RECORDED: u8 = 5;
 
 /// The command's name in its stderr lines.
 const NAME: &str = "tool file-tickets";
@@ -232,7 +238,8 @@ impl CommandError {
             Self::Keeper(error) | Self::Filing(FileTicketsError::Read(error)) => keeper_code(error),
             Self::Filing(FileTicketsError::ParentType { .. }) => FAILED,
             Self::Filing(FileTicketsError::InputUnusable(_)) => REFUSED,
-            Self::Partial { .. } => PARTIAL,
+            Self::Partial { facts: None, .. } => PARTIAL,
+            Self::Partial { facts: Some(_), .. } => PARTIAL_FACT_NOT_RECORDED,
             Self::FactNotRecorded(_) => FACT_NOT_RECORDED,
             Self::Write => FAILED,
         }
@@ -299,7 +306,8 @@ impl fmt::Display for Unrecorded {
 /// appends the facts of the links it added to the facts table of `--config`'s database.
 ///
 /// Writes the lines the module doc names to `stdout`, and gives 0 for `done` with every fact
-/// stored; for `partial` it writes them too, then one line on `stderr`, and gives [`PARTIAL`];
+/// stored; for `partial` it writes them too, then one line on `stderr`, and gives [`PARTIAL`], or
+/// [`PARTIAL_FACT_NOT_RECORDED`] when a fact was also not recorded;
 /// for `done` with a fact not recorded it writes them, then one line on `stderr`, and gives
 /// [`FACT_NOT_RECORDED`]. Any other failure writes nothing to `stdout`, one line to `stderr`,
 /// and gives [`REFUSED`] or [`FAILED`].
@@ -700,8 +708,8 @@ mod tests {
     use mintswarm_proto::otlp;
 
     use super::{
-        CommandError, FACT_NOT_RECORDED, FAILED, FactContext, PARTIAL, REFUSED, Unrecorded,
-        link_facts, record_id,
+        CommandError, FACT_NOT_RECORDED, FAILED, FactContext, PARTIAL, PARTIAL_FACT_NOT_RECORDED,
+        REFUSED, Unrecorded, link_facts, record_id,
     };
 
     #[test]
@@ -773,7 +781,7 @@ mod tests {
                     },
                     facts: Some(Box::new(unrecorded())),
                 },
-                PARTIAL,
+                PARTIAL_FACT_NOT_RECORDED,
             ),
             (
                 CommandError::FactNotRecorded(unrecorded()),

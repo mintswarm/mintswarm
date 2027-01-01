@@ -38,7 +38,7 @@ use mintswarm_domain::facts::ids::ItemKey;
 use mintswarm_github::RetryPolicy;
 use mintswarm_server::records::RecordArgs;
 use mintswarm_server::tool::file_tickets::{
-    self, FACT_NOT_RECORDED, FAILED, PARTIAL, REFUSED, Request,
+    self, FACT_NOT_RECORDED, FAILED, PARTIAL, PARTIAL_FACT_NOT_RECORDED, REFUSED, Request,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -1137,14 +1137,18 @@ async fn a_failed_append_exits_fact_not_recorded_and_keeps_the_links() {
 }
 
 #[tokio::test]
-async fn a_partial_round_with_a_failed_append_exits_partial() {
+async fn a_partial_round_with_a_failed_append_exits_partial_fact_not_recorded() {
     let mut refused = approved();
     refused.refuse_create = Some(2);
     let world = World::new(refused).await;
     let holder = world.client().await;
     hold(&holder, &format!("{FACTS_HEAD_ROW} FOR UPDATE")).await;
     let outcome = world.run(None, Duration::from_millis(100)).await;
-    assert_eq!(outcome.code, PARTIAL, "stderr {:?}", outcome.stderr);
+    assert_eq!(
+        outcome.code, PARTIAL_FACT_NOT_RECORDED,
+        "stderr {:?}",
+        outcome.stderr
+    );
     assert!(
         outcome.stderr.starts_with(PREFIX)
             && outcome.stderr.matches('\n').count() == 1

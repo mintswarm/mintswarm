@@ -364,7 +364,8 @@ enum ToolAction {
     /// plane's settings at --config name, and print a `ticket` line per child and
     /// `outcome: done` or `outcome: partial`, with no `fact` line. It takes --config, never
     /// --project-setup. Exit 0 for done, 3 for partial (run it again), 4 for done with a fact not
-    /// recorded (the filing stands), 1 for a parent that is neither a plan nor a design issue or
+    /// recorded (the filing stands), 5 for partial with a fact not recorded (run it again, and
+    /// report the lost facts), 1 for a parent that is neither a plan nor a design issue or
     /// a failure reaching GitHub before any write, 2 for a bad argument, a missing --config,
     /// settings, setup, config, artefact, record or decomposition, or a refusal before GitHub is
     /// reached
@@ -1698,8 +1699,8 @@ fn run_project_fields(action: FieldsAction) -> ExitCode {
 }
 
 /// Runs `tool file-tickets` against GitHub's API with the process's environment, a real pause
-/// and the store's default lock wait for the facts' append: exit 0 for done, 3 for partial and 4
-/// for a fact not recorded, with its lines on stdout, or one line on stderr and exit 2 or 1 as
+/// and the store's default lock wait for the facts' append: exit 0 for done, 3 for partial, 4
+/// for a fact not recorded and 5 for partial with a fact not recorded, with its lines on stdout, or one line on stderr and exit 2 or 1 as
 /// the subcommand's help says.
 fn run_file_tickets(args: FileTicketsArgs) -> ExitCode {
     let Ok(runtime) = runtime() else {

@@ -113,7 +113,8 @@ It checks, with no network and no credential:
   job's address and review artefact numbers passed to it) and
   `judged-decomposition.sh`, whose stubbed `mintswarm-server tool file-tickets` call is checked
   for its arguments, `--config` the plane settings among them, with no `link_changed` recorded by
-  the script, a `partial` exit 3 run again for three rounds in all, an exit 4 taken as filed and
+  the script, a `partial` exit 3 or 5 run again for three rounds in all, exit 5 ending
+  `fact-not-recorded` after a clean round, an exit 4 taken as filed and
   ending `fact-not-recorded`, any other exit or a third partial leaving the issue escalated, and a
   missing plane settings file failing before anything is published; its package and that of `plan-package.sh` open with the digest line and, from the third line, the
   binding list built from the stubbed publish helper's binding lines (plan, analysis and
@@ -1832,7 +1833,7 @@ msw_stub_save() {
 # binary built at REF: logs `file-tickets ARGS`, prints a ticket line and the outcome line of round
 # N (counted in $MSW_STUB/tickets-rounds), and no fact line, since the tool stores its facts
 # itself, and exits with the Nth word of $MSW_STUB_TICKETS (0 when unset or past its end): 3
-# prints `outcome: partial`, and 4, a fact not recorded, `outcome: done`.
+# and 5 print `outcome: partial`, and 4, a fact not recorded, `outcome: done`.
 msw_stub_tickets() {
     local n code
     if [ "${1:-}" = --head ]; then shift 2; fi
@@ -1844,7 +1845,7 @@ msw_stub_tickets() {
     read -r -a codes <<<"${MSW_STUB_TICKETS:-0}"
     code="${codes[$((n - 1))]:-0}"
     printf 'ticket a #1%s https://example.invalid/issues/1%s filed\n' "$n" "$n"
-    if [ "$code" = 3 ]; then echo "outcome: partial"; else echo "outcome: done"; fi
+    if [ "$code" = 3 ] || [ "$code" = 5 ]; then echo "outcome: partial"; else echo "outcome: done"; fi
     return "$code"
 }
 # msw_stub_template template render ARGS...: tool template render. With $MSW_STUB_REAL, that
@@ -5643,7 +5644,8 @@ def test_judged_record_templates_real(tmp: Path):
 def test_judged_decomposition_facts(tmp: Path):
     """judged-decomposition.sh files through `mintswarm-server tool file-tickets` with `--config` the
     plane settings, records no `link_changed` fact, which the tool stores itself, runs a partial round
-    again up to three rounds, takes exit 4 as filed with a fact not recorded, escalates any other exit,
+    again up to three rounds, exit 5 too, which ends the run fact-not-recorded, takes exit 4 as filed with
+    a fact not recorded, escalates any other exit,
     and fails before anything is published when the plane settings file does not exist."""
     cases = (
         ("0", 1, 0, None, {}, "filed"),
@@ -5652,6 +5654,8 @@ def test_judged_decomposition_facts(tmp: Path):
         ("1", 1, 2, None, {}, "a parent refused"),
         ("0", 1, 1, "fact-not-recorded", {"MSW_STUB_FACT_FAIL": "1"}, "filed, the request fact not recorded"),
         ("4", 1, 1, "fact-not-recorded", {}, "filed, a link fact not recorded by the tool"),
+        ("5 0", 2, 1, "fact-not-recorded", {}, "partial with a link fact lost, then done"),
+        ("5 5 5", 3, 2, None, {}, "three partial rounds with link facts lost"),
         ("0", 0, 2, None, {"MSW_PLANE_SETTINGS": "/nonexistent/mintswarm.yaml"}, "no plane settings"),
     )  # fmt: skip
     for n, (codes, rounds, code, refusal, extra, name) in enumerate(cases):

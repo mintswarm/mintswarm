@@ -903,12 +903,13 @@ outcome: done|partial
 The keeper's App config is found and checked as for [`comment`](#posting-a-comment-as-the-keeper). The tokens are minted in process from that config, `issues` and `pull_requests` write with `metadata` read for every read and write of the issues, and an inherited `MSW_TOKEN` is never read. Neither the token, the App JWT nor any part of the private key appears on stdout or stderr. Exit codes:
 
 - `0`: `outcome: done`, every fact stored.
-- `3`: `outcome: partial`: a tracker write failed part-way. The lines are on stdout, and one `mintswarm-server tool file-tickets: ` line on stderr names the failure, and any fact not recorded; run it again.
+- `3`: `outcome: partial`: a tracker write failed part-way. The lines are on stdout, and one `mintswarm-server tool file-tickets: ` line on stderr names the failure; run it again.
 - `4`: `outcome: done`, but a fact was not recorded: the append failed or was refused, or an issue maps to no kind. The filing stands. The lines are on stdout, and one `mintswarm-server tool file-tickets: ` line on stderr says how many of how many facts were lost and why, or that they may have been recorded when the commit got no answer.
+- `5`: `outcome: partial`, and a fact of a link the round added was not recorded, as for `4`. The lines are on stdout, and one `mintswarm-server tool file-tickets: ` line on stderr names the tracker failure and the lost facts. Run it again as for `3`, and report the lost facts: a rerun adds those links no more, so no later round records them.
 - `1`: a parent that is neither a plan nor a design issue, or a failure while reaching GitHub or answered by it before any write.
 - `2`: refused before any write: a bad argument, no `--config` or a `--project-setup`, settings whose `database` is not a connection string, records that refuse the repository as [the record options](#the-record-options) say; an unusable setup file or project config; an artefact, record or decomposition that is refused (another digest, no decomposition approval by the keeper, an unknown sibling, a cycle, a missing section); two issues for one key, or a found child whose type or labels differ; or a keeper config refused before any request. A project config read that fails is classed as `reclassify` classes its mapping read.
 
-Exits `0`, `3` and `4` print the lines on stdout; every other exit prints nothing on stdout and one `mintswarm-server tool file-tickets: ` line on stderr.
+Exits `0`, `3`, `4` and `5` print the lines on stdout; every other exit prints nothing on stdout and one `mintswarm-server tool file-tickets: ` line on stderr.
 
 ### Landing a pull request as the keeper: `tool land`
 
