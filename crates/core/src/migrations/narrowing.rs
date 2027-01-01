@@ -11,13 +11,24 @@
 //! narrowing is allowed only on an object that an earlier statement creates, in the same file or
 //! an earlier one. `CREATE … IF NOT EXISTS` and `CREATE OR REPLACE` create nothing for it, and a
 //! statement's own creations count only for later statements.
+//!
+//! [`code_floor_narrowings`] finds the code floor narrowings of a change: the narrowings, in the
+//! change's new up files, of an object that existed at the merge base. It is order-free: a
+//! narrowing is exempt only when a statement of the change, earlier or later, creates its object
+//! or the relation or type holding it, and no statement of the base's up files brings either
+//! into being. The base side reads [`Reading::brings`], which fails closed: it counts what
+//! `CREATE OR REPLACE`, `IF NOT EXISTS` and temporary-flagged statements name, the new names of
+//! renames and moves, and the indexes and sequences Postgres names implicitly for a table's
+//! primary key, unique constraints and identity or serial columns. A base statement that may
+//! bring into being objects it does not name, or a base file that cannot be split, leaves
+//! nothing exempt.
 
 use std::collections::BTreeSet;
 use std::error::Error;
 use std::fmt;
 
 use super::SCHEMA;
-use super::sql::{LexError, Statement, Token, split, word_at, writes_catalog};
+use super::sql::{Kind, LexError, Statement, Token, classify, split, word_at, writes_catalog};
 
 /// A schema-qualified name.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -172,6 +183,14 @@ pub struct Reading {
     /// starting with `pg_temp`, quoted or not. Such a statement creates nothing here and can
     /// shadow any name.
     pub temporary: bool,
+    /// Each object the statement may bring into being, read to fail closed: every entry of
+    /// `creates`, the targets of `CREATE OR REPLACE`, `IF NOT EXISTS` and a temporary-flagged
+    /// create, the new name of a rename or move, and the indexes and sequences Postgres names
+    /// implicitly for a table's primary key, unique constraints and identity or serial columns.
+    pub brings: Vec<Object>,
+    /// Whether the statement may bring into being objects it does not name, such as a schema
+    /// rename, an unnamed index, a `LIKE` entry, a partition or a top-level `SELECT … INTO`.
+    pub brings_unnamed: bool,
 }
 
 impl Reading {
@@ -182,6 +201,24 @@ impl Reading {
     fn advises(&mut self, advisory: Advisory, table: &Name) {
         self.advisories
             .push((advisory, Object::Relation(table.clone())));
+    }
+
+    fn brings(&mut self, object: Object) {
+        self.brings.push(object);
+    }
+
+    /// Brings the relation `name` in `table`'s schema.
+    fn brings_relation(&mut self, table: &Name, name: &str) {
+        self.brings(Object::Relation(Name::new(&table.schema, name)));
+    }
+
+    /// Brings the new object of a rename or move, or marks the statement as bringing objects
+    /// it does not name when the new name is not read.
+    fn brings_new(&mut self, object: Option<Object>) {
+        match object {
+            Some(object) => self.brings(object),
+            None => self.brings_unnamed = true,
+        }
     }
 }
 
@@ -207,6 +244,18 @@ pub fn read(statement: &Statement) -> Reading {
     } else if cursor.eat("create") {
         read_create(&mut cursor, &mut reading);
     }
+    if matches!(word_at(&statement.tokens, 0), Some("select" | "with"))
+        && classify(statement) == Kind::Ddl
+    {
+        reading.brings_unnamed = true;
+    }
+    let mut brings = reading.creates.clone();
+    for object in std::mem::take(&mut reading.brings) {
+        if !brings.contains(&object) {
+            brings.push(object);
+        }
+    }
+    reading.brings = brings;
     reading
 }
 
@@ -325,26 +374,37 @@ fn read_alter(cursor: &mut Cursor<'_>, reading: &mut Reading) {
         };
         cursor.skip_parens();
         if cursor.eat_all(&["rename", "to"]) {
-            reading.narrows(Narrowing::Rename, Object::Function(name));
+            reading.narrows(Narrowing::Rename, Object::Function(name.clone()));
+            let new = cursor.ident();
+            reading.brings_new(new.map(|new| Object::Function(Name::new(&name.schema, &new))));
         } else if cursor.eat_all(&["set", "schema"]) {
-            reading.narrows(Narrowing::SetSchema, Object::Function(name));
+            reading.narrows(Narrowing::SetSchema, Object::Function(name.clone()));
+            let schema = cursor.ident();
+            reading
+                .brings_new(schema.map(|schema| Object::Function(Name::new(&schema, &name.name))));
         }
     } else if cursor.eat("extension")
         && let Some(name) = cursor.ident()
         && cursor.eat_all(&["set", "schema"])
     {
         reading.narrows(Narrowing::SetSchema, Object::Extension(name));
+        reading.brings_unnamed = true;
     } else if cursor.eat("schema")
         && let Some(name) = cursor.ident()
         && cursor.eat_all(&["rename", "to"])
     {
         reading.narrows(Narrowing::Rename, Object::Schema(name));
+        if let Some(new) = cursor.ident() {
+            reading.brings(Object::Schema(new));
+        }
+        reading.brings_unnamed = true;
     }
 }
 
 /// One action of `ALTER TABLE`.
 fn table_action(table: &Name, cursor: &mut Cursor<'_>, reading: &mut Reading) {
     let column = |name: String| Object::Column(table.clone(), name);
+    action_brings(table, &mut Cursor::new(cursor.rest()), reading);
     if cursor.eat("add") {
         add_action(table, cursor, reading);
     } else if cursor.eat("drop") {
@@ -374,25 +434,163 @@ fn table_action(table: &Name, cursor: &mut Cursor<'_>, reading: &mut Reading) {
     }
 }
 
+/// What one action of `ALTER TABLE` brings into being beyond what it creates: the implicitly
+/// named relations of an added column or constraint, the sequence of an identity added to a
+/// column, and, as unnamed, whatever an attached partition brings.
+fn action_brings(table: &Name, cursor: &mut Cursor<'_>, reading: &mut Reading) {
+    if cursor.eat("add") {
+        if cursor.is("constraint") || CONSTRAINT_STARTS.iter().any(|word| cursor.is(word)) {
+            constraint_brings(table, cursor, reading);
+            return;
+        }
+        cursor.eat("column");
+        cursor.eat_all(&["if", "not", "exists"]);
+        if let Some(column) = cursor.ident() {
+            reading.brings(Object::Column(table.clone(), column.clone()));
+            column_brings(table, &column, cursor.rest(), reading);
+        }
+    } else if cursor.eat("alter") {
+        cursor.eat("column");
+        if let Some(column) = cursor.ident()
+            && cursor.eat("add")
+            && cursor.is("generated")
+        {
+            column_brings(table, &column, cursor.rest(), reading);
+        }
+    } else if cursor.eat_all(&["attach", "partition"]) {
+        reading.brings_unnamed = true;
+    }
+}
+
+/// What a table constraint brings into being, from its optional `CONSTRAINT n`: the relation
+/// `n` of a named primary key, unique or exclusion constraint, `<table>_pkey` for a primary key,
+/// and `<table>_<columns>_key` for a unique constraint. An unnamed exclusion constraint, or a
+/// unique constraint whose columns are not read, brings objects it does not name.
+fn constraint_brings(table: &Name, cursor: &mut Cursor<'_>, reading: &mut Reading) {
+    let named = if cursor.eat("constraint") {
+        cursor.ident()
+    } else {
+        None
+    };
+    let indexed = cursor.is("primary") || cursor.is("unique") || cursor.is("exclude");
+    if let Some(name) = named.as_deref().filter(|_| indexed) {
+        reading.brings_relation(table, name);
+    }
+    if cursor.eat("primary") {
+        reading.brings_relation(table, &format!("{}_pkey", table.name));
+    } else if cursor.eat("unique") {
+        if !cursor.eat_all(&["nulls", "distinct"]) {
+            cursor.eat_all(&["nulls", "not", "distinct"]);
+        }
+        if cursor.is("using") {
+            return;
+        }
+        match cursor.group() {
+            Some(columns) => {
+                let mut parts = vec![table.name.clone()];
+                for column in actions(columns) {
+                    match Cursor::new(column).ident() {
+                        Some(column) => parts.push(column),
+                        None => {
+                            reading.brings_unnamed = true;
+                            return;
+                        }
+                    }
+                }
+                parts.push("key".to_owned());
+                reading.brings_relation(table, &parts.join("_"));
+            }
+            None => reading.brings_unnamed = true,
+        }
+    } else if cursor.is("exclude") && named.is_none() {
+        reading.brings_unnamed = true;
+    }
+}
+
+/// The serial type names, each of which makes a sequence for its column.
+const SERIAL_TYPES: &[&str] = &[
+    "serial",
+    "smallserial",
+    "bigserial",
+    "serial2",
+    "serial4",
+    "serial8",
+];
+
+/// What a column definition brings into being after its name, read at parenthesis depth 0: the
+/// sequence `<table>_<column>_seq` of a serial type or an identity, a `SEQUENCE NAME` in the
+/// identity's options, `<table>_pkey` for `PRIMARY`, `<table>_<column>_key` for `UNIQUE`, and
+/// the relation `n` of a `CONSTRAINT n` before either.
+fn column_brings(table: &Name, column: &str, tokens: &[Token], reading: &mut Reading) {
+    let mut depth = 0usize;
+    let word = |at: usize| word_at(tokens, at);
+    for (at, token) in tokens.iter().enumerate() {
+        match token {
+            Token::Symbol('(') => depth += 1,
+            Token::Symbol(')') => depth = depth.saturating_sub(1),
+            Token::Word(found) => {
+                if found == "sequence" && word(at + 1) == Some("name") {
+                    let mut cursor = Cursor::new(&tokens[at + 2..]);
+                    match cursor.name_in(&table.schema) {
+                        Some(name) => reading.brings(Object::Relation(name)),
+                        None => reading.brings_unnamed = true,
+                    }
+                }
+                if depth > 0 {
+                    continue;
+                }
+                match found.as_str() {
+                    serial if SERIAL_TYPES.contains(&serial) => {
+                        reading.brings_relation(table, &format!("{}_{column}_seq", table.name));
+                    }
+                    "identity" if word(at.wrapping_sub(1)) == Some("as") => {
+                        reading.brings_relation(table, &format!("{}_{column}_seq", table.name));
+                    }
+                    "primary" => reading.brings_relation(table, &format!("{}_pkey", table.name)),
+                    "unique" => {
+                        reading.brings_relation(table, &format!("{}_{column}_key", table.name));
+                    }
+                    "constraint" if matches!(word(at + 2), Some("primary" | "unique")) => {
+                        if let Some(Token::Word(name) | Token::Quoted(name)) = tokens.get(at + 1) {
+                            reading.brings_relation(table, name);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// `RENAME TO`, `RENAME CONSTRAINT`, `RENAME [COLUMN]` or `SET SCHEMA` on a relation.
 fn rename_or_move(relation: &Name, cursor: &mut Cursor<'_>, reading: &mut Reading) {
     if cursor.eat("rename") {
         if cursor.eat("to") {
             reading.narrows(Narrowing::Rename, Object::Relation(relation.clone()));
+            let new = cursor.ident();
+            reading.brings_new(new.map(|new| Object::Relation(Name::new(&relation.schema, &new))));
         } else if cursor.eat("constraint") {
             if let Some(name) = cursor.ident() {
                 let object = Object::Constraint(relation.clone(), name);
                 reading.narrows(Narrowing::Rename, object);
             }
+            let new = cursor.eat("to").then(|| cursor.ident()).flatten();
+            reading.brings_new(new.map(|new| Object::Constraint(relation.clone(), new)));
         } else {
             cursor.eat("column");
             if let Some(name) = cursor.ident() {
                 let object = Object::Column(relation.clone(), name);
                 reading.narrows(Narrowing::Rename, object);
             }
+            let new = cursor.eat("to").then(|| cursor.ident()).flatten();
+            reading.brings_new(new.map(|new| Object::Column(relation.clone(), new)));
         }
     } else if cursor.eat_all(&["set", "schema"]) {
         reading.narrows(Narrowing::SetSchema, Object::Relation(relation.clone()));
+        let schema = cursor.ident();
+        reading
+            .brings_new(schema.map(|schema| Object::Relation(Name::new(&schema, &relation.name))));
     }
 }
 
@@ -488,8 +686,10 @@ fn type_action(name: &Name, cursor: &mut Cursor<'_>, reading: &mut Reading) {
         reading.narrows(Narrowing::AttributeChange, object());
     } else if cursor.eat_all(&["rename", "to"]) {
         reading.narrows(Narrowing::Rename, object());
+        type_brings_new(name, cursor, false, reading);
     } else if cursor.eat_all(&["set", "schema"]) {
         reading.narrows(Narrowing::SetSchema, object());
+        type_brings_new(name, cursor, true, reading);
     } else if (cursor.eat("add") || cursor.eat("drop") || cursor.eat("alter"))
         && cursor.is("attribute")
     {
@@ -507,11 +707,28 @@ fn domain_action(name: &Name, cursor: &mut Cursor<'_>, reading: &mut Reading) {
             let constraint = Object::Constraint(name.clone(), constraint);
             reading.narrows(Narrowing::Rename, constraint);
         }
+        let new = cursor.eat("to").then(|| cursor.ident()).flatten();
+        reading.brings_new(new.map(|new| Object::Constraint(name.clone(), new)));
     } else if cursor.eat_all(&["rename", "to"]) {
         reading.narrows(Narrowing::Rename, object());
+        type_brings_new(name, cursor, false, reading);
     } else if cursor.eat_all(&["set", "schema"]) {
         reading.narrows(Narrowing::SetSchema, object());
+        type_brings_new(name, cursor, true, reading);
     }
+}
+
+/// Brings the type or domain a `RENAME TO` names, in the old name's schema, or the one a `SET
+/// SCHEMA` moves, in its new schema.
+fn type_brings_new(name: &Name, cursor: &mut Cursor<'_>, moved: bool, reading: &mut Reading) {
+    let new = cursor.ident().map(|new| {
+        if moved {
+            Name::new(&new, &name.name)
+        } else {
+            Name::new(&name.schema, &new)
+        }
+    });
+    reading.brings_new(new.map(Object::Type));
 }
 
 /// The words that may come between `CREATE` and the class keyword.
@@ -526,6 +743,10 @@ const CREATE_MODIFIERS: &[&str] = &[
 
 /// `CREATE [UNIQUE] INDEX`, whose named index is a created relation in its table's schema, or a
 /// create of a relation, type, function or schema. A temporary statement creates nothing here.
+///
+/// Whatever the flags, the target is brought into being. A `CREATE INDEX` without a name, and a
+/// `CREATE SCHEMA` with schema elements, bring objects they do not name; a table's column list is
+/// read for the relations Postgres names implicitly.
 fn read_create(cursor: &mut Cursor<'_>, reading: &mut Reading) {
     let or_replace = cursor.eat_all(&["or", "replace"]);
     let unique = cursor.eat("unique");
@@ -533,11 +754,17 @@ fn read_create(cursor: &mut Cursor<'_>, reading: &mut Reading) {
         cursor.eat("concurrently");
         let if_not_exists = cursor.eat_all(&["if", "not", "exists"]);
         let index = (!cursor.eat("on")).then(|| cursor.ident()).flatten();
+        if index.is_none() {
+            reading.brings_unnamed = true;
+        }
         cursor.eat("on");
         cursor.eat("only");
         let Some(table) = cursor.name() else {
             return;
         };
+        if let Some(index) = index.as_deref() {
+            reading.brings_relation(&table, index);
+        }
         if let Some(index) = index.filter(|_| !if_not_exists) {
             let index = Name::new(&table.schema, &index);
             reading.creates.push(Object::Relation(index));
@@ -548,6 +775,8 @@ fn read_create(cursor: &mut Cursor<'_>, reading: &mut Reading) {
         return;
     }
     while CREATE_MODIFIERS.iter().any(|word| cursor.eat(word)) {}
+    let table =
+        cursor.is("table") || cursor.is("foreign") && word_at(cursor.rest(), 1) == Some("table");
     let Some(class) = class(cursor).filter(|_| !unique) else {
         return;
     };
@@ -555,12 +784,55 @@ fn read_create(cursor: &mut Cursor<'_>, reading: &mut Reading) {
     if class == Class::Schema {
         cursor.eat("authorization");
     }
-    if let Some(object) = target(cursor, class)
+    let object = target(cursor, class);
+    if let Some(object) = object.clone()
         && !or_replace
         && !if_not_exists
         && !reading.temporary
     {
         reading.creates.push(object);
+    }
+    let Some(object) = object else {
+        return;
+    };
+    reading.brings(object.clone());
+    match object {
+        Object::Relation(name) if table => table_brings(&name, cursor, reading),
+        Object::Schema(_) => {
+            if cursor.eat("authorization") {
+                cursor.ident();
+            }
+            if cursor.peek().is_some() {
+                reading.brings_unnamed = true;
+            }
+        }
+        _ => {}
+    }
+}
+
+/// What a `CREATE TABLE` brings into being after the table's name: the implicitly named
+/// relations of its column list, the first parenthesised group, after `OF <type>` for a typed
+/// table. `PARTITION OF` and a `LIKE` entry bring objects they do not name.
+fn table_brings(table: &Name, cursor: &mut Cursor<'_>, reading: &mut Reading) {
+    if cursor.eat_all(&["partition", "of"]) {
+        reading.brings_unnamed = true;
+        return;
+    }
+    if cursor.eat("of") {
+        cursor.name();
+    }
+    let Some(entries) = cursor.group() else {
+        return;
+    };
+    for entry in actions(entries) {
+        let mut entry = Cursor::new(entry);
+        if entry.is("like") {
+            reading.brings_unnamed = true;
+        } else if entry.is("constraint") || CONSTRAINT_STARTS.iter().any(|word| entry.is(word)) {
+            constraint_brings(table, &mut entry, reading);
+        } else if let Some(column) = entry.ident() {
+            column_brings(table, &column, entry.rest(), reading);
+        }
     }
 }
 
@@ -647,6 +919,12 @@ impl<'a> Cursor<'a> {
 
     /// Reads a dotted name, of which the last two parts are kept.
     fn name(&mut self) -> Option<Name> {
+        self.name_in(SCHEMA)
+    }
+
+    /// Reads a dotted name, of which the last two parts are kept, in `schema` when it is
+    /// unqualified.
+    fn name_in(&mut self, schema: &str) -> Option<Name> {
         let mut parts = vec![self.ident()?];
         while self.peek() == Some(&Token::Symbol('.')) {
             let dot = self.at;
@@ -662,8 +940,20 @@ impl<'a> Cursor<'a> {
         let name = parts.pop()?;
         Some(match parts.pop() {
             Some(schema) => Name { schema, name },
-            None => Name::unqualified(&name),
+            None => Name::new(schema, &name),
         })
+    }
+
+    /// Reads a parenthesised group if one is next, giving the tokens inside it.
+    fn group(&mut self) -> Option<&'a [Token]> {
+        if self.peek() != Some(&Token::Symbol('(')) {
+            return None;
+        }
+        let start = self.at + 1;
+        self.skip_parens();
+        let closed = self.at > start && self.tokens.get(self.at - 1) == Some(&Token::Symbol(')'));
+        let end = if closed { self.at - 1 } else { self.at };
+        Some(&self.tokens[start..end])
     }
 
     /// Moves past a parenthesised group if one is next.
@@ -841,4 +1131,82 @@ fn is_exempt(created: &BTreeSet<Object>, object: &Object) -> bool {
         }
         _ => false,
     }
+}
+
+/// A code floor narrowing: a narrowing, in a new up file of a change, of an object that existed
+/// at the merge base.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CodeFloorNarrowing {
+    /// The file, relative to the tree root.
+    pub file: String,
+    /// The statement's first line, counted from 1.
+    pub line: usize,
+    /// The statement's text, comments removed and whitespace collapsed.
+    pub statement: String,
+    /// The narrowing.
+    pub narrowing: Narrowing,
+    /// The object it narrows.
+    pub object: Object,
+}
+
+/// Finds the code floor narrowings of a change, in change order, from the base's up files and
+/// the change's new up files, each as `(path relative to the tree root, text)` pairs.
+///
+/// A narrowing is exempt only when a statement of the change, in any file and in any order, the
+/// narrowing statement included, creates its object or the relation or type holding it, and no
+/// statement of the base brings either into being. Nothing is exempt when a base file cannot be
+/// split, when a base statement may bring into being objects it does not name, or when any
+/// statement of the change may be temporary. A change file that cannot be split adds nothing.
+pub fn code_floor_narrowings(
+    base: &[(&str, &str)],
+    change: &[(&str, &str)],
+) -> Vec<CodeFloorNarrowing> {
+    let mut brought = BTreeSet::new();
+    let mut voided = false;
+    for (_, text) in base {
+        match split(text) {
+            Ok(statements) => {
+                for statement in &statements {
+                    let reading = read(statement);
+                    voided |= reading.brings_unnamed;
+                    brought.extend(reading.brings);
+                }
+            }
+            Err(_) => voided = true,
+        }
+    }
+    let readings: Vec<(&str, Statement, Reading)> = change
+        .iter()
+        .filter_map(|(file, text)| Some((*file, split(text).ok()?)))
+        .flat_map(|(file, statements)| {
+            statements.into_iter().map(move |statement| {
+                let reading = read(&statement);
+                (file, statement, reading)
+            })
+        })
+        .collect();
+    let mut created = BTreeSet::new();
+    for (_, _, reading) in &readings {
+        voided |= reading.temporary;
+        created.extend(reading.creates.iter().cloned());
+    }
+    if voided {
+        created.clear();
+    }
+    let mut found = Vec::new();
+    for (file, statement, reading) in readings {
+        for (narrowing, object) in reading.narrowings {
+            if is_exempt(&created, &object) && !is_exempt(&brought, &object) {
+                continue;
+            }
+            found.push(CodeFloorNarrowing {
+                file: file.to_owned(),
+                line: statement.line,
+                statement: statement.text.clone(),
+                narrowing,
+                object,
+            });
+        }
+    }
+    found
 }
