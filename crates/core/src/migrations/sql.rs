@@ -486,7 +486,8 @@ impl Lexer {
         match (first, second, third) {
             ('\'', _, _) => {
                 self.bump();
-                self.literal(line, false).map(|value| Token::Literal(Some(value)))
+                self.literal(line, false)
+                    .map(|value| Token::Literal(Some(value)))
             }
             ('e' | 'E', Some('\''), _) => {
                 self.bump_by(2);

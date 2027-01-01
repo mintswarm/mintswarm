@@ -1144,7 +1144,11 @@ fn an_unreadable_added_value_is_none() {
         "ALTER TYPE mood ADD VALUE $$x$$",
         "ALTER TYPE mood ADD VALUE 'a'\n'b'",
     ] {
-        assert_eq!(reading(text).enum_values, [(name("mood"), None)], "{text:?}");
+        assert_eq!(
+            reading(text).enum_values,
+            [(name("mood"), None)],
+            "{text:?}"
+        );
     }
 }
 
