@@ -3,12 +3,12 @@
 //! Apps by role through [`APP_ROLE_SUFFIXES`], the SecretStore settings, and the installation
 //! settings, login providers and bootstrap operators, with each App role's webhook receiver path
 //! in [`WEBHOOK_ROLES`]), the GitHub App manifests `setup apps` posts, built from one
-//! [`AppSpec`] per role ([`manifest`], with the sign-in App's [`SIGN_IN_SPEC`]), the capability
-//! probe definitions, the activity rules, which share one schema between the runner's defaults
-//! and `metrics.activity` in the repository config, the GitHub host settings both the plane and
-//! the runner read ([`GithubSettings`]), and the project setup file ([`load_project_setup`]), the
-//! dogfood stand-in for the project record, whose repositories and trackers alone
-//! [`read_setup_trackers`] reads for setup's fork onboarding.
+//! [`AppSpec`] per role ([`manifest`], with the sign-in, keeper and bee specs in [`APP_SPECS`]),
+//! the capability probe definitions, the activity rules, which share one schema between the
+//! runner's defaults and `metrics.activity` in the repository config, the GitHub host settings
+//! both the plane and the runner read ([`GithubSettings`]), and the project setup file
+//! ([`load_project_setup`]), the dogfood stand-in for the project record, whose repositories and
+//! trackers alone [`read_setup_trackers`] reads for setup's fork onboarding.
 //!
 //! The project's factory definitions and factory settings, split into the documents of design
 //! #892 §5.1 and design #900 §7–§8 ([`DefinitionsDocument`], [`RepositoryDocument`],
@@ -75,7 +75,10 @@ mod yaml;
 use std::fmt;
 
 pub use activity::{ActivityMatch, ActivityRule, load_activity_rules};
-pub use app_manifest::{AppSpec, SIGN_IN_EVENTS, SIGN_IN_SPEC, manifest};
+pub use app_manifest::{
+    APP_SPECS, AppSpec, BEE_SPEC, KEEPER_EVENTS, KEEPER_SPEC, SIGN_IN_EVENTS, SIGN_IN_SPEC,
+    manifest,
+};
 pub use app_roles::{
     UnresolvedRole, missing_repository_settings, role_installation, unresolved_roles,
 };
