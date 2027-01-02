@@ -1303,12 +1303,14 @@ async fn only_service_kinds_may_lack_a_work_item() {
                 service(JobKind::ReconcilePull, None),
                 service(JobKind::PriorityRead, None),
                 service(JobKind::Effect, Some(7)),
+                service(JobKind::InteractionDeadline, None),
+                service(JobKind::InteractionDeadline, Some(7)),
             ],
             vec![],
         )
         .await
         .unwrap();
-    assert_eq!(jobs.len(), 6);
+    assert_eq!(jobs.len(), 8);
     let taken = take(&queue, 10, LEASE).await;
     assert!(taken.iter().all(|taken| matches!(
         &taken.job.scope,
@@ -1342,6 +1344,27 @@ async fn only_service_kinds_may_lack_a_work_item() {
                     })),
         "{taken:?}"
     );
+    for issue in [None, Some(IssueNumber(7))] {
+        assert!(
+            taken.iter().any(
+                |taken| taken.job.kind == Kind::Job(JobKind::InteractionDeadline)
+                    && taken.job.scope
+                        == JobScope::Service(ServiceScope {
+                            project: ProjectId(PROJECT.into()),
+                            issue: issue.clone(),
+                        })
+            ),
+            "{issue:?} {taken:?}"
+        );
+    }
+    admin
+        .execute(
+            "INSERT INTO mintswarm.jobs (project_id, kind, executor) \
+             VALUES ($1, 'JOB_KIND_INTERACTION_DEADLINE', 'EXECUTOR_PLANE')",
+            &[&PROJECT],
+        )
+        .await
+        .expect("jobs_service_kind admits a deadline job with no work item");
 
     let refused = queue
         .insert(vec![service(JobKind::Implement, Some(7))], vec![])
@@ -2730,6 +2753,13 @@ const TOTALS_UP: &str =
     include_str!("../migrations/mintswarm/migrations/20261230183125_totals.up.sql");
 const TOTALS_DOWN: &str =
     include_str!("../migrations/mintswarm/migrations/20261230183125_totals.down.sql");
+/// The migration that admits the interaction deadline job without a work item.
+const INTERACTION_DEADLINE_UP: &str = include_str!(
+    "../migrations/mintswarm/migrations/20270102142449_interaction_deadline_kind.up.sql"
+);
+const INTERACTION_DEADLINE_DOWN: &str = include_str!(
+    "../migrations/mintswarm/migrations/20270102142449_interaction_deadline_kind.down.sql"
+);
 /// The migration that adds the item rules of permission requests.
 const ITEM_RULES_UP: &str =
     include_str!("../migrations/mintswarm/migrations/20261226113634_item_permission_rules.up.sql");
@@ -2924,6 +2954,12 @@ async fn the_plane_migration_reverts_and_applies_again() {
     queue.schema_ready().await.expect("the schema is ready");
     let before = catalog(&admin).await;
     assert!(!before.is_empty(), "the applier created the schema");
+    run_migration(
+        &admin,
+        INTERACTION_DEADLINE_DOWN,
+        "the interaction deadline kind's down migration",
+    )
+    .await;
     run_migration(&admin, TOTALS_DOWN, "the totals' down migration").await;
     run_migration(
         &admin,
@@ -3370,6 +3406,12 @@ async fn the_plane_migration_reverts_and_applies_again() {
     )
     .await;
     run_migration(&admin, TOTALS_UP, "the totals' up migration").await;
+    run_migration(
+        &admin,
+        INTERACTION_DEADLINE_UP,
+        "the interaction deadline kind's up migration",
+    )
+    .await;
     assert_eq!(catalog(&admin).await, before);
     queue.schema_ready().await.expect("the schema is ready");
 }
@@ -3921,6 +3963,12 @@ async fn schema_ready_needs_the_interaction_records() {
     queue.schema_ready().await.expect("the schema is ready");
     run_migration(
         &admin,
+        INTERACTION_DEADLINE_DOWN,
+        "the interaction deadline kind's down migration",
+    )
+    .await;
+    run_migration(
+        &admin,
         PULL_ESCALATIONS_DOWN,
         "the pull request escalations' down migration",
     )
@@ -3954,6 +4002,12 @@ async fn schema_ready_needs_the_interaction_records() {
         &admin,
         PULL_ESCALATIONS_UP,
         "the pull request escalations' up migration",
+    )
+    .await;
+    run_migration(
+        &admin,
+        INTERACTION_DEADLINE_UP,
+        "the interaction deadline kind's up migration",
     )
     .await;
     queue
@@ -4345,6 +4399,75 @@ async fn schema_ready_needs_the_facts_tables() {
 }
 
 #[tokio::test]
+async fn schema_ready_needs_the_interaction_deadline_kind() {
+    let (_db, queue, admin) = setup().await;
+    queue.schema_ready().await.expect("the schema is ready");
+    run_migration(
+        &admin,
+        INTERACTION_DEADLINE_DOWN,
+        "the interaction deadline kind's down migration",
+    )
+    .await;
+    assert!(matches!(
+        queue.schema_ready().await,
+        Err(PgJobQueueError::NotMigrated)
+    ));
+    run_migration(
+        &admin,
+        INTERACTION_DEADLINE_UP,
+        "the interaction deadline kind's up migration",
+    )
+    .await;
+    queue
+        .schema_ready()
+        .await
+        .expect("the schema is ready again");
+}
+
+/// The interaction deadline kind's down migration deletes every deadline job, with a work item
+/// or without one, so an older build never meets a job of a kind it has no name for.
+#[tokio::test]
+async fn the_interaction_deadline_down_migration_deletes_every_deadline_job() {
+    let (_db, queue, admin) = setup().await;
+    let with_item = plane_job(1, JobKind::InteractionDeadline);
+    let mut without_item = plane_job(1, JobKind::InteractionDeadline);
+    without_item.scope = NewJobScope::Service(ServiceScope {
+        project: ProjectId(PROJECT.into()),
+        issue: None,
+    });
+    let jobs = queue
+        .insert(vec![with_item, without_item], vec![])
+        .await
+        .expect("both deadline jobs are stored");
+    assert_eq!(jobs.len(), 2);
+    run_migration(
+        &admin,
+        INTERACTION_DEADLINE_DOWN,
+        "the interaction deadline kind's down migration",
+    )
+    .await;
+    let left: i64 = admin
+        .query_one(
+            "SELECT count(*) FROM mintswarm.jobs WHERE kind = 'JOB_KIND_INTERACTION_DEADLINE'",
+            &[],
+        )
+        .await
+        .expect("the test database answers")
+        .get(0);
+    assert_eq!(left, 0);
+    run_migration(
+        &admin,
+        INTERACTION_DEADLINE_UP,
+        "the interaction deadline kind's up migration",
+    )
+    .await;
+    queue
+        .schema_ready()
+        .await
+        .expect("the schema is ready again");
+}
+
+#[tokio::test]
 async fn schema_ready_needs_the_totals_table() {
     let (_db, queue, admin) = setup().await;
     queue.schema_ready().await.expect("the schema is ready");
@@ -4471,6 +4594,12 @@ async fn schema_ready_needs_the_reconcile_pull_kind() {
     queue.schema_ready().await.expect("the schema is ready");
     run_migration(
         &admin,
+        INTERACTION_DEADLINE_DOWN,
+        "the interaction deadline kind's down migration",
+    )
+    .await;
+    run_migration(
+        &admin,
         PULL_ESCALATIONS_DOWN,
         "the pull request escalations' down migration",
     )
@@ -4523,6 +4652,12 @@ async fn schema_ready_needs_the_reconcile_pull_kind() {
         "the pull request escalations' up migration",
     )
     .await;
+    run_migration(
+        &admin,
+        INTERACTION_DEADLINE_UP,
+        "the interaction deadline kind's up migration",
+    )
+    .await;
     queue
         .schema_ready()
         .await
@@ -4533,6 +4668,12 @@ async fn schema_ready_needs_the_reconcile_pull_kind() {
 async fn schema_ready_needs_the_priority_read_kind() {
     let (_db, queue, admin) = setup().await;
     queue.schema_ready().await.expect("the schema is ready");
+    run_migration(
+        &admin,
+        INTERACTION_DEADLINE_DOWN,
+        "the interaction deadline kind's down migration",
+    )
+    .await;
     run_migration(
         &admin,
         PULL_ESCALATIONS_DOWN,
@@ -4581,6 +4722,12 @@ async fn schema_ready_needs_the_priority_read_kind() {
         "the pull request escalations' up migration",
     )
     .await;
+    run_migration(
+        &admin,
+        INTERACTION_DEADLINE_UP,
+        "the interaction deadline kind's up migration",
+    )
+    .await;
     queue
         .schema_ready()
         .await
@@ -4591,6 +4738,12 @@ async fn schema_ready_needs_the_priority_read_kind() {
 async fn schema_ready_needs_the_effect_service_kind() {
     let (_db, queue, admin) = setup().await;
     queue.schema_ready().await.expect("the schema is ready");
+    run_migration(
+        &admin,
+        INTERACTION_DEADLINE_DOWN,
+        "the interaction deadline kind's down migration",
+    )
+    .await;
     run_migration(
         &admin,
         PULL_ESCALATIONS_DOWN,
@@ -4633,6 +4786,12 @@ async fn schema_ready_needs_the_effect_service_kind() {
         "the pull request escalations' up migration",
     )
     .await;
+    run_migration(
+        &admin,
+        INTERACTION_DEADLINE_UP,
+        "the interaction deadline kind's up migration",
+    )
+    .await;
     queue
         .schema_ready()
         .await
@@ -4643,6 +4802,12 @@ async fn schema_ready_needs_the_effect_service_kind() {
 async fn schema_ready_needs_the_review_request_service_kind() {
     let (_db, queue, admin) = setup().await;
     queue.schema_ready().await.expect("the schema is ready");
+    run_migration(
+        &admin,
+        INTERACTION_DEADLINE_DOWN,
+        "the interaction deadline kind's down migration",
+    )
+    .await;
     run_migration(
         &admin,
         PULL_ESCALATIONS_DOWN,
@@ -4673,6 +4838,12 @@ async fn schema_ready_needs_the_review_request_service_kind() {
         "the pull request escalations' up migration",
     )
     .await;
+    run_migration(
+        &admin,
+        INTERACTION_DEADLINE_UP,
+        "the interaction deadline kind's up migration",
+    )
+    .await;
     queue
         .schema_ready()
         .await
@@ -4683,6 +4854,12 @@ async fn schema_ready_needs_the_review_request_service_kind() {
 async fn schema_ready_needs_the_notice_kind() {
     let (_db, queue, admin) = setup().await;
     queue.schema_ready().await.expect("the schema is ready");
+    run_migration(
+        &admin,
+        INTERACTION_DEADLINE_DOWN,
+        "the interaction deadline kind's down migration",
+    )
+    .await;
     run_migration(
         &admin,
         PULL_ESCALATIONS_DOWN,
@@ -4699,6 +4876,12 @@ async fn schema_ready_needs_the_notice_kind() {
         &admin,
         PULL_ESCALATIONS_UP,
         "the pull request escalations' up migration",
+    )
+    .await;
+    run_migration(
+        &admin,
+        INTERACTION_DEADLINE_UP,
+        "the interaction deadline kind's up migration",
     )
     .await;
     queue
@@ -5712,7 +5895,7 @@ async fn old_kinds_counters_and_escalations_migrate_to_the_generated_names() {
                           VALUES ($1, $2, 1, $3, 'a', 1, 'plane:x', now(), now(), \
                           'ATTEMPT_OUTCOME_KIND_SUCCEEDED') RETURNING id";
     // The job kinds `reconcile_pull`, `priority_read`, `agent_call`, `command_call`,
-    // `builtin_call`, `cancel_path` and `event_wait` and the interaction kinds `permission`,
+    // `builtin_call`, `cancel_path`, `event_wait` and `interaction_deadline` and the interaction kinds `permission`,
     // `human_call`, `assumption`, `review_request` and `notice` postdate the job kind names
     // migration, which has no old name for them.
     let kinds: Vec<Kind> = specified::<JobKind>()
@@ -5726,6 +5909,7 @@ async fn old_kinds_counters_and_escalations_migrate_to_the_generated_names() {
                     | JobKind::BuiltinCall
                     | JobKind::CancelPath
                     | JobKind::EventWait
+                    | JobKind::InteractionDeadline
             )
         })
         .map(Kind::Job)
@@ -6436,8 +6620,14 @@ async fn the_runner_registry_migration_reverts_and_applies_again() {
         // The later migrations are reverted first and applied again last, in version order: the
         // job kind names' re-adds the CHECKs the registry's adds, over the generated names, and
         // the pull request reconcile kind's, the priority reads', the effect service kind's, the
-        // review request service kind's, the notice kind's and the pull request escalations'
-        // re-add `jobs_service_kind` with their kinds.
+        // review request service kind's, the notice kind's, the pull request escalations' and the
+        // interaction deadline kind's re-add `jobs_service_kind` with their kinds.
+        run_migration(
+            &admin,
+            INTERACTION_DEADLINE_DOWN,
+            "the interaction deadline kind's down migration",
+        )
+        .await;
         run_migration(
             &admin,
             PULL_ESCALATIONS_DOWN,
@@ -6542,6 +6732,12 @@ async fn the_runner_registry_migration_reverts_and_applies_again() {
             &admin,
             PULL_ESCALATIONS_UP,
             "the pull request escalations' up migration",
+        )
+        .await;
+        run_migration(
+            &admin,
+            INTERACTION_DEADLINE_UP,
+            "the interaction deadline kind's up migration",
         )
         .await;
         assert_eq!(catalog_by_name(&admin).await, before, "round {round}");
