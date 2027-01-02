@@ -51,7 +51,7 @@ macro_rules! memories_dir {
 /// The directory of the memory store that holds every memory.
 const MEMORIES_DIR: &str = memories_dir!();
 
-/// The prefix of the path of every memory in the memory store: [`MEMORIES_DIR`] and a `/`.
+/// The prefix of the path of every memory in the memory store: `memories/`.
 pub const MEMORIES_ROOT: &str = concat!(memories_dir!(), "/");
 
 /// The line that opens and closes a memory's front matter.
