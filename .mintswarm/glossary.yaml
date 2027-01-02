@@ -5552,3 +5552,12 @@ terms:
     see: ["App role", "manifest flow"]
     refs: ["crates/config/src/app_manifest.rs"]
     symbols: ["AppSpec"]
+
+  - term: "native harness memory"
+    definition: >-
+      A harness's own memory of lessons across sessions, kept outside the memory store, such as
+      Claude Code's auto memory or Codex's memories.
+    kind: "project"
+    see: ["harness"]
+    not: ["memory"]
+    refs: ["docs/architecture/harness-adapters.md#the-claude-code-launch"]
