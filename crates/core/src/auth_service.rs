@@ -3,8 +3,9 @@
 //! check.
 //!
 //! - **Without a session.** `ListProviders` lists the served providers. `BeginLogin` refuses a
-//!   `client_kind` of `web` or unspecified and an unknown provider with `INVALID_ARGUMENT`, and
-//!   otherwise delegates to the provider; a github provider starts its device flow, and answers
+//!   `client_kind` of `web` or unspecified and an unknown provider with `INVALID_ARGUMENT`, then
+//!   a proxy provider, which signs in only in a browser at the HTTP edge, with
+//!   `PERMISSION_DENIED`, and otherwise delegates to the provider; a github provider starts its device flow, and answers
 //!   `FAILED_PRECONDITION` when the sign-in App's own settings refuse it, naming the setting, and
 //!   `UNAVAILABLE` when GitHub cannot be reached. An oidc provider starts the device grant when
 //!   its issuer's metadata offers it, and otherwise answers a `redirect` to the client's
@@ -20,7 +21,8 @@
 //!   route completes one. So is a device login paired with a pre-session, a device-flow link's
 //!   or a device fresh sign-in's, before any GitHub call: a link or fresh sign-in handle never
 //!   opens a session. `CompleteLogin` refuses a bad client kind, an unknown
-//!   provider and the wrong credentials case with `INVALID_ARGUMENT`; refused credentials are
+//!   provider and the wrong credentials case with `INVALID_ARGUMENT`, and a proxy provider,
+//!   after the client kind, with `PERMISSION_DENIED`; refused credentials are
 //!   `UNAUTHENTICATED` and a refused login `PERMISSION_DENIED`; an oidc provider takes the
 //!   loopback redirect's `code` and `state`. It then finds or creates the
 //!   login binding and its identity, refuses a disabled identity with `PERMISSION_DENIED`, mints
@@ -135,7 +137,8 @@
 //! login provider in `auth_service/providers.rs`, the reader of the installation document's
 //! providers in `auth_service/settings_providers.rs` ([`SettingsProviders`]), the github login provider in
 //! `auth_service/github.rs`, the oidc login provider and its issuer client in
-//! `auth_service/oidc.rs` and `auth_service/oidc/issuer.rs`, the device-login bookkeeping both
+//! `auth_service/oidc.rs` and `auth_service/oidc/issuer.rs`, the proxy login provider in
+//! `auth_service/proxy.rs`, the device-login bookkeeping both
 //! share in `auth_service/device.rs`, the GitHub link in `auth_service/links.rs`, its on-demand refresh
 //! and the broken-link transition in `auth_service/link_refresh.rs`, the GitHub and OIDC fresh sign-ins in
 //! `auth_service/fresh_sign_in.rs`, `GetAcceptedState` and `AcceptOwners` in
@@ -155,6 +158,7 @@ mod links;
 mod membership;
 mod oidc;
 mod providers;
+pub mod proxy;
 pub mod repo_roles;
 mod settings_providers;
 pub mod web;
@@ -197,7 +201,7 @@ use tonic::{Request, Response, Status};
 use uuid::Uuid;
 
 pub use accepted::{AcceptedReads, AcceptedStates, HEAD_READ_LIMIT};
-pub use check::{Caller, Clock, LAST_SEEN_DEBOUNCE, Right, SessionCheck, system_clock};
+pub use check::{Caller, Clock, LAST_SEEN_DEBOUNCE, Presented, Right, SessionCheck, system_clock};
 pub use device::DevicePollError;
 pub use github::{
     AdmittedLogin, DevicePollOutcome, DeviceStarted, DeviceTokens, GitHubLogin, GitHubProvider,
@@ -362,12 +366,21 @@ impl AuthServiceImpl {
         self.roles.as_ref()
     }
 
-    /// The served provider `id` and whether `client_kind` may log in through it.
+    /// The served provider `id` and whether `client_kind` may log in through it: a `client_kind`
+    /// of `web` or unspecified and an unknown provider are `INVALID_ARGUMENT`, and a proxy
+    /// provider, which signs in only in a browser at the HTTP edge, is `PERMISSION_DENIED`.
     fn login_provider(&self, id: &str, client_kind: i32) -> Result<ServedProvider, Status> {
         client_kind_name(client_kind)?;
-        self.providers
+        let provider = self
+            .providers
             .get(&ProviderId(id.to_owned()))
-            .ok_or_else(|| Status::invalid_argument("the login provider is not known"))
+            .ok_or_else(|| Status::invalid_argument("the login provider is not known"))?;
+        if matches!(provider, ServedProvider::Proxy(_)) {
+            return Err(Status::permission_denied(
+                "a proxy provider signs in only in a browser, at the HTTP edge",
+            ));
+        }
+        Ok(provider)
     }
 
     /// Opens a session of `subject` with `provider` for `login`, finding or creating its login
@@ -850,7 +863,7 @@ impl AuthService for AuthServiceImpl {
                 }) => (subject, None, None, handle_hash),
                 Err(error) => return Err(refused(error)),
             },
-            ServedProvider::Token(_) => return Err(device_not_found()),
+            ServedProvider::Token(_) | ServedProvider::Proxy(_) => return Err(device_not_found()),
         };
         let opened = self
             .open_session(
@@ -872,7 +885,7 @@ impl AuthService for AuthServiceImpl {
             match &provider {
                 ServedProvider::GitHub(github) => github.forget_device_login(&handle_hash).await,
                 ServedProvider::Oidc(oidc) => oidc.forget_device_login(&handle_hash).await,
-                ServedProvider::Token(_) => {}
+                ServedProvider::Token(_) | ServedProvider::Proxy(_) => {}
             }
         }
         Ok(Response::new(PollDeviceLoginResponse {
