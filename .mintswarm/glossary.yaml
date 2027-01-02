@@ -1021,12 +1021,14 @@ terms:
 
   - term: "memory output check"
     definition: >-
-      The runner's check of a memory before it is written to the memory store: its format, the
-      shape and path of its scope, and a scan for secrets. A memory that fails it is refused
-      with the reason format, scope or secret.
+      The check of a memory change before it is written to the memory store and again before it
+      merges: the format, the shape and path of its scope, and a scan for secrets and private
+      details. The runner runs it before the bee pushes, and the plane before the keeper merges
+      or the envoy opens a change. A memory that fails it is refused with the reason format,
+      scope or secret.
     kind: "project"
-    see: ["memory", "memory store"]
-    refs: ["crates/runner/src/memory/check.rs"]
+    see: ["memory", "memory store", "memory change"]
+    refs: ["docs/architecture/job-tools.md#the-memory-layout"]
 
   - term: "credential target"
     definition: >-
