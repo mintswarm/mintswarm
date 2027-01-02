@@ -276,6 +276,17 @@ describe("the job MCP against a scripted daemon", () => {
       await recallSucceeds();
     });
 
+    it("gives a dropped save's path", async () => {
+      fake.saveAnswer = {
+        value: { outcome: { case: "dropped", value: { path: "stage/implement/gates.md" } } },
+      };
+      expect(await mcp.call("save_memory", SAVE_ARGS)).toEqual({
+        isError: true,
+        text: "dropped: stage/implement/gates.md",
+      });
+      await recallSucceeds();
+    });
+
     it.each([
       [
         Code.InvalidArgument,
