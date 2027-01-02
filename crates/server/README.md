@@ -262,7 +262,7 @@ Each also has a `_FILE` form, such as `MINTSWARM_DATABASE_PASSWORD_FILE`, that n
 
 ### Running it with compose
 
-`docker/compose.yaml` is the base compose for an installation: `serve` against its `postgres`, with the Postgres SecretStore, whose key is the compose secret `secret-store-key`, and the `setup` service of [`setup apps`](#creating-the-sign-in-app-with-setup-apps). It names none of our own Apps and passes no `--self-login`. Its settings directory is `${MINTSWARM_HOME:-./mintswarm}` beside the file, holding `mintswarm.yaml` and `secret-store-key`, the base64 of 32 random bytes such as `openssl rand -base64 32` gives:
+`docker/compose.yaml` is the base compose for an installation: `serve` against its `postgres`, with the Postgres SecretStore, whose key is the compose secret `secret-store-key`, and the `setup` service of [`setup apps`](#creating-the-apps-with-setup-apps). It names none of our own Apps and passes no `--self-login`. `setup` creates the installation's sign-in, keeper and bee Apps and writes `apps.sign-in`, `apps.keeper` and `apps.bee`, whose keys it stores in the SecretStore, so `serve` starts on them with no `secret set`. Its settings directory is `${MINTSWARM_HOME:-./mintswarm}` beside the file, holding `mintswarm.yaml` and `secret-store-key`, the base64 of 32 random bytes such as `openssl rand -base64 32` gives:
 
 ```sh
 docker compose -f docker/compose.yaml run --rm --service-ports setup --base-name mintswarm-acme
@@ -447,21 +447,36 @@ It writes the bytes of the `--from-file` file, unchanged and trailing newline in
 
 An oidc provider of the installation document, `installation.yaml`, names its client secret only under `oidc-clients/`, such as `oidc-clients/corp`. Store there only client secrets meant for those providers, which the config repository's owners may use, and never those of `mintswarm.yaml`'s own oidc providers, which name entries outside it.
 
-## Creating the sign-in App with `setup apps`
+## Creating the Apps with `setup apps`
 
 ```sh
 mintswarm-server setup apps --config mintswarm.yaml --base-name mintswarm-acme [--owner acme] [--page-listen 127.0.0.1:8765]
 ```
 
-It creates the installation's sign-in App, named `--base-name` (the sign-in App takes no suffix), through GitHub's manifest flow, owned by the organisation `--owner` or else by the person who confirms it, and on `github.web` and `github.api` of the settings. The whole file must load, with the same overrides as `serve`, `MINTSWARM_SECRET_STORE_KEY` among them.
+It creates the installation's own three Apps through GitHub's manifest flow, in this order, each from its role's spec in `crates/config`:
 
-1. **The store check.** Before anything is created it opens the SecretStore from `secret_store`, applies the embedded migrations as [`migrate`](#applying-the-migrations) does, after the [descent gate](#the-descent-gate) as `migrate`'s do, printing how many it applied, and writes a probe version of each of the App's three entries in a transaction it rolls back. A refusal there, settings that do not load, a name that is not letters, digits and `-`, or a page listener that cannot bind, exits 2 and says no App was created.
-2. **The page.** It prints the page URL on `--page-listen`, which posts the manifest to GitHub, and writes the same page to `setup-apps-page.html`, mode 0600, in the settings file's directory, with an `ssh -L` hint for a browser on another machine. The page file is removed once the code is in, and on every exit, a SIGINT or SIGTERM among them, which stops the command with exit 2 before anything is created and 1 after, the rerun's Device Flow walk-through included. After the conversion, its line gives the advice end of input gives at the same point: to delete the App at its settings URL while the secrets are not stored, and to run `setup apps` again to finish Device Flow once `apps.sign-in` is written. Without the envoy's `installation.webhook_url` on a loopback origin, the manifest has no webhook, the App is created with its webhook inactive, and it prints the warning naming `installation.webhook_url`.
-3. **The code.** GitHub redirects to `http://127.0.0.1:<port>/callback`. When that cannot load, paste the redirect address, or the code alone, at the prompt. The first valid code is converted once; the code, the state and the secrets are never printed.
-4. **The writes.** It stores the private key, the client secret and the webhook secret, a random one when GitHub sends none, as `<slug>-private-key`, `<slug>-client-secret` and `<slug>-webhook-secret`, retrying a failed write three times and then on each Enter, and then adds `apps.sign-in` with the slug, the id, the client id and those three references to the settings file, every other line kept. A flow-style `apps` is refused with the block to add by hand.
-5. **Device Flow.** It prints the steps that tick **Expire user authorization tokens** and **Enable Device Flow** on the App's settings page, and on each Enter makes a device-code request with the App's client id until one succeeds.
+- **The sign-in App**, named `--base-name` itself, since the sign-in role takes no suffix, such as `mintswarm-acme`;
+- **the keeper App**, `--base-name` with the keeper's suffix, such as `mintswarm-acme-keeper`, subscribed to the repository events the receiver expects from the keeper;
+- **the bee App**, `--base-name` with the bee's suffix, such as `mintswarm-acme-bee`, subscribed to no event.
 
-It exits 0 once Device Flow is confirmed, 2 for a refusal before anything is created and 1 after. End of input during the walk-through exits 1 with the App stored; running `setup apps` again with `apps.sign-in` and its `client_id` set creates nothing and runs only the Device Flow check. Under [compose](#running-it-with-compose), the `setup` service runs it with `--page-listen 0.0.0.0:8765` published on the host's `127.0.0.1:8765`, the settings directory mounted read-write, and the database and SecretStore key of `serve`.
+The suffixes are the role-to-suffix list of `crates/config`. Each App is owned by the organisation `--owner`, or else by the person who confirms it, on `github.web` and `github.api` of the settings. The whole file must load, with the same overrides as `serve`, `MINTSWARM_SECRET_STORE_KEY` among them. Only the roles without an `apps` entry are created: it prints `apps.<role> is set: creating nothing for it` for each of the others.
+
+1. **The store check.** Before anything is created it opens the SecretStore from `secret_store`, applies the embedded migrations as [`migrate`](#applying-the-migrations) does, after the [descent gate](#the-descent-gate) as `migrate`'s do, printing how many it applied, and writes a probe version of every entry of the Apps it is to create in one transaction it rolls back. A refusal there, settings that do not load, `apps.sign-in` without its `client_id`, a name that is not letters, digits and `-`, or a page listener that cannot bind, exits 2 and says no App was created.
+2. **One round per App**, the next starting only once the last one's block is written, on the same `--page-listen` address:
+   1. **The page.** It prints the page URL, which posts that App's manifest to GitHub with a fresh state, and writes the same page to `setup-apps-page.html`, mode 0600, in the settings file's directory, with an `ssh -L` hint for a browser on another machine. The page file is removed once the code is in, and on every exit. Without the role's `installation.webhook_url` on a loopback origin, the manifest has no webhook and the App is created with its webhook inactive; the warning naming `installation.webhook_url` is printed once.
+   2. **The code.** GitHub redirects to `http://127.0.0.1:<port>/callback`. When that cannot load, paste the redirect address, or the code alone, at the prompt. The first valid code is converted once; the code, the state and the secrets are never printed.
+   3. **The writes.** It stores the App's private key and webhook secret, a random one when GitHub sends none, as `<slug>-private-key` and `<slug>-webhook-secret`, and for the sign-in App alone its client secret as `<slug>-client-secret`; the keeper's and the bee's client secrets are dropped, since neither role uses one, and can be generated again on the App's settings page. A failed write is retried three times and then on each Enter. It then adds the App's block to the settings file, every other line kept: `apps.sign-in` with the slug, the id, the client id and the three references, and `apps.keeper` or `apps.bee` with the slug, the id, `private_key` and `webhook_secret`.
+3. **Device Flow.** Once every App is written, it prints the steps that tick **Expire user authorization tokens** and **Enable Device Flow** on the sign-in App's settings page, and on each Enter makes a device-code request with the sign-in App's client id until one succeeds.
+
+It exits 0 once Device Flow is confirmed, 2 for a refusal before anything is created and 1 after. A SIGINT or SIGTERM stops it with the line end of input gives at the same point:
+
+- after a conversion whose secrets are not stored, to delete that App at its settings URL before running `setup apps` again;
+- once a block is written and before the next one is, which `apps` entries this run wrote, and to run `setup apps` again to create the rest;
+- once every block is written, to run `setup apps` again to finish Device Flow.
+
+A settings write that fails, such as on a flow-style `apps`, stops the run there with exit 1: it prints that App's block to add under `apps:` by hand, names the `apps` entries this run already wrote, and says to add the block before running `setup apps` again for the remaining roles, since without it a rerun creates that App again. The block holds only references.
+
+Running `setup apps` again creates only the roles still missing, then runs the Device Flow check; with every `apps` entry set, and `apps.sign-in` with its `client_id`, it creates nothing and runs only that check. It installs none of the Apps: each App's settings page has its install link. Under [compose](#running-it-with-compose), the `setup` service runs it with `--page-listen 0.0.0.0:8765` published on the host's `127.0.0.1:8765`, the settings directory mounted read-write, and the database and SecretStore key of `serve`.
 
 ## Choosing the ownership policy with `setup ownership`
 
@@ -1357,7 +1372,7 @@ The secret is never logged. Either form works; the key store is safer, since an 
 
 One trailing newline is removed from the value; an empty value is refused. Generate a secret with, for example, `openssl rand -hex 32`.
 
-- **Per App, under `serve`:** an `apps` entry's `webhook_secret` names a SecretStore entry, loaded with [`secret set`](#loading-a-secret-with-secret-set) or written by [`setup apps`](#creating-the-sign-in-app-with-setup-apps), such as `mintswarm-acme-webhook-secret`. `serve` reads each one at start and exits 1, naming `apps.<role>.webhook_secret`, when it has no version, is empty or cannot be read. That role's path verifies against it, and every other path against the shared secret above, which may be left unset when every role with an `apps` entry has its own.
+- **Per App, under `serve`:** an `apps` entry's `webhook_secret` names a SecretStore entry, loaded with [`secret set`](#loading-a-secret-with-secret-set) or written by [`setup apps`](#creating-the-apps-with-setup-apps), such as `mintswarm-acme-webhook-secret`. `serve` reads each one at start and exits 1, naming `apps.<role>.webhook_secret`, when it has no version, is empty or cannot be read. That role's path verifies against it, and every other path against the shared secret above, which may be left unset when every role with an `apps` entry has its own.
 
 ## Forwarding to a local receiver
 
@@ -1400,8 +1415,11 @@ In the keeper App's settings (**Settings → Developer settings → GitHub Apps 
    - Check run
    - Status
    - Push
+   - Workflow run
+   - Workflow job
+   - Merge group
 
-   An event is offered only when the App has the matching read permission (Issues, Pull requests, Checks, Commit statuses, Contents). The keeper needs the Issues permission for the issue and issue comment events.
+   An event is offered only when the App has the matching read permission (Issues, Pull requests, Checks, Commit statuses, Contents, Actions for Workflow run and Workflow job, Merge queues for Merge group). The keeper needs the Issues permission for the issue and issue comment events.
 
 GitHub Apps always send `application/json`. A webhook whose content type is `application/x-www-form-urlencoded` is still logged, with the body as a string in `payload`, so set **Content type** to `application/json` where the setting exists.
 
