@@ -189,13 +189,10 @@ fn connect_request(at: &At<'_>, m: &ConnectRequest) -> Checked {
     }
 }
 
-/// The range of a memory assessment's score, which a `MemoryAssessed`
-/// threshold shares.
-const MEMORY_SCORE_RANGE: std::ops::RangeInclusive<i32> = -100..=100;
-
 /// A memory assessment report: its request and attempt ids, the store, a
 /// whole memory change and provenance, the mode, a threshold within the
-/// score's range, the outcome, the hard triggers as text, the definitions
+/// score's range (the threshold shares the range of a memory assessment's
+/// score, the domain's `SCORE_RANGE`), the outcome, the hard triggers as text, the definitions
 /// commit and the document's sha256. Its usage is free.
 fn memory_assessed(at: &At<'_>, m: &MemoryAssessed) -> Checked {
     at.id("request_id", &m.request_id)?;
@@ -206,7 +203,7 @@ fn memory_assessed(at: &At<'_>, m: &MemoryAssessed) -> Checked {
         at.present("provenance", &m.provenance)?,
     )?;
     at.required::<MemoryApprovalMode>("mode", m.mode)?;
-    if !MEMORY_SCORE_RANGE.contains(&m.threshold) {
+    if !mintswarm_domain::memory_assessment::SCORE_RANGE.contains(&m.threshold) {
         return Err(at.fail("threshold", Rule::OutOfRange));
     }
     for (index, trigger) in m.hard_triggers.iter().enumerate() {
