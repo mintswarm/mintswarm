@@ -76,7 +76,8 @@ use std::fmt;
 
 pub use activity::{ActivityMatch, ActivityRule, load_activity_rules};
 pub use app_manifest::{
-    AppSpec, MAX_APP_NAME, SIGN_IN_EVENTS, SIGN_IN_SPEC, check_manifest, manifest,
+    AppSpec, MAX_APP_NAME, MIN_LOOPBACK_PORT, SIGN_IN_EVENTS, SIGN_IN_SPEC,
+    check_loopback_manifest, check_manifest, loopback_redirect_port, manifest,
 };
 pub use app_roles::{
     UnresolvedRole, missing_repository_settings, role_installation, unresolved_roles,

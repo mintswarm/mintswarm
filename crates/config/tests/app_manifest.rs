@@ -1,15 +1,16 @@
 //! The sign-in App's manifest: its identity and redirect, user authorisation, permissions and
 //! events, the webhook given exactly when the installation has a URL for the envoy, that each
 //! event comes with a permission the spec holds, and the manifest check that names each field
-//! GitHub's documented limits refuse.
+//! GitHub's documented limits refuse; and the loopback manifest check the dogfood script's
+//! manifests take.
 
 #![cfg(test)]
 
 use std::ffi::OsString;
 
 use mintswarm_config::{
-    PlaneConfig, SIGN_IN_EVENTS, SIGN_IN_SPEC, app_name, check_manifest, load_plane_config,
-    manifest,
+    PlaneConfig, SIGN_IN_EVENTS, SIGN_IN_SPEC, app_name, check_loopback_manifest, check_manifest,
+    load_plane_config, loopback_redirect_port, manifest,
 };
 use mintswarm_domain::project::AppRole;
 use serde_json::{Value, json};
@@ -280,4 +281,65 @@ fn each_refused_field_is_named() {
         assert_eq!(changed(change), [field]);
     }
     assert_eq!(check_manifest(&sign_in(&hosted()), &SIGN_IN_SPEC).len(), 0);
+}
+
+/// A manifest whose redirect a loopback listener takes, as the dogfood manifests are.
+fn loopback() -> Value {
+    json!({
+        "name": "mintswarm-dev-bee",
+        "url": "https://github.com/mintswarm/mintswarm",
+        "redirect_url": "http://127.0.0.1:8765/",
+        "public": false,
+        "default_permissions": {"contents": "write"},
+        "default_events": [],
+    })
+}
+
+#[test]
+fn a_loopback_manifest_passes_its_check() {
+    assert_eq!(check_loopback_manifest(&loopback()), Vec::<String>::new());
+    assert_eq!(loopback_redirect_port(&loopback()), Some(8765));
+}
+
+#[test]
+fn a_loopback_manifest_names_each_refused_field() {
+    let redirect = "redirect_url: not http://127.0.0.1:PORT/ with PORT from 1024 to 65535";
+    let cases: [(&str, Value, &str); 9] = [
+        (
+            "name",
+            json!("mintswarm_dev"),
+            "name: not made of letters, digits and -",
+        ),
+        (
+            "name",
+            json!("x".repeat(35)),
+            "name: longer than 34 characters",
+        ),
+        (
+            "url",
+            json!("github.com/x"),
+            "url: not an absolute http or https URL",
+        ),
+        ("redirect_url", json!("http://localhost:8765/"), redirect),
+        ("redirect_url", json!("https://127.0.0.1:8765/"), redirect),
+        ("redirect_url", json!("http://127.0.0.1/"), redirect),
+        ("redirect_url", json!("http://127.0.0.1:80/"), redirect),
+        ("redirect_url", json!("http://127.0.0.1:08765/"), redirect),
+        ("public", json!(true), "public: not false"),
+    ];
+    for (key, value, field) in cases {
+        let mut manifest = loopback();
+        manifest[key] = value;
+        assert_eq!(
+            check_loopback_manifest(&manifest),
+            vec![field.to_owned()],
+            "{key}"
+        );
+    }
+    let mut hooked = loopback();
+    hooked["hook_attributes"] = json!({"url": "http://example.test/hook"});
+    assert_eq!(
+        check_loopback_manifest(&hooked),
+        vec!["hook_attributes.url: not an https URL".to_owned()]
+    );
 }

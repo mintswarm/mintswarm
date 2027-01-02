@@ -132,22 +132,8 @@ pub const MAX_APP_NAME: usize = 34;
 /// - `default_permissions` and `default_events`: exactly `spec`'s.
 pub fn check_manifest(manifest: &Value, spec: &AppSpec) -> Vec<String> {
     let mut refused = Vec::new();
-    let text = |key: &str| manifest.get(key).and_then(Value::as_str);
-    match text("name") {
-        None | Some("") => refused.push("name: missing".to_owned()),
-        Some(name) if name.chars().count() > MAX_APP_NAME => {
-            refused.push(format!("name: longer than {MAX_APP_NAME} characters"));
-        }
-        Some(name) if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') => {
-            refused.push("name: not made of letters, digits and -".to_owned());
-        }
-        Some(_) => {}
-    }
-    for key in ["url", "redirect_url"] {
-        if !text(key).is_some_and(|url| absolute_url(url, false)) {
-            refused.push(format!("{key}: not an absolute http or https URL"));
-        }
-    }
+    name_and_url(manifest, &mut refused);
+    redirect_url(manifest, &mut refused);
     if spec.user_authorisation {
         let callbacks = manifest.get("callback_urls").and_then(Value::as_array);
         let good = callbacks.is_some_and(|urls| {
@@ -160,14 +146,7 @@ pub fn check_manifest(manifest: &Value, spec: &AppSpec) -> Vec<String> {
             refused.push("callback_urls: not absolute http or https URLs".to_owned());
         }
     }
-    if let Some(hook) = manifest.get("hook_attributes")
-        && !hook
-            .get("url")
-            .and_then(Value::as_str)
-            .is_some_and(|url| absolute_url(url, true))
-    {
-        refused.push("hook_attributes.url: not an https URL".to_owned());
-    }
+    hook_url(manifest, &mut refused);
     let permissions: Map<String, Value> = spec
         .default_permissions
         .iter()
@@ -180,6 +159,90 @@ pub fn check_manifest(manifest: &Value, spec: &AppSpec) -> Vec<String> {
         refused.push("default_events: not the role's events".to_owned());
     }
     refused
+}
+
+/// The lowest port a loopback redirect may name, above the privileged ones.
+pub const MIN_LOOPBACK_PORT: u16 = 1024;
+
+/// The fields of a manifest whose redirect a loopback listener takes, such as the dogfood
+/// `store-credentials.sh create` runs, that GitHub's documented limits or that listener refuse,
+/// each as `FIELD: why`, in the manifest's field order; empty when it passes. It checks `name`,
+/// `url` and `hook_attributes.url` as [`check_manifest`] does, and also:
+///
+/// - `redirect_url`: `http://127.0.0.1:PORT/`, with PORT from [`MIN_LOOPBACK_PORT`] to 65535;
+/// - `public`: false.
+///
+/// Its permissions and events are the role's own manifest's, so they are not checked.
+pub fn check_loopback_manifest(manifest: &Value) -> Vec<String> {
+    let mut refused = Vec::new();
+    name_and_url(manifest, &mut refused);
+    if loopback_redirect_port(manifest).is_none() {
+        refused.push(format!(
+            "redirect_url: not http://127.0.0.1:PORT/ with PORT from {MIN_LOOPBACK_PORT} to 65535"
+        ));
+    }
+    hook_url(manifest, &mut refused);
+    if manifest.get("public") != Some(&Value::Bool(false)) {
+        refused.push("public: not false".to_owned());
+    }
+    refused
+}
+
+/// The port of `manifest`'s `redirect_url` when it is `http://127.0.0.1:PORT/` with PORT from
+/// [`MIN_LOOPBACK_PORT`] to 65535, written without a leading zero.
+pub fn loopback_redirect_port(manifest: &Value) -> Option<u16> {
+    let url = manifest.get("redirect_url").and_then(Value::as_str)?;
+    let port = url.strip_prefix("http://127.0.0.1:")?.strip_suffix('/')?;
+    if port.starts_with('0') || !port.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    port.parse::<u16>()
+        .ok()
+        .filter(|port| *port >= MIN_LOOPBACK_PORT)
+}
+
+/// The `name` and `url` refusals of `manifest`.
+fn name_and_url(manifest: &Value, refused: &mut Vec<String>) {
+    match manifest.get("name").and_then(Value::as_str) {
+        None | Some("") => refused.push("name: missing".to_owned()),
+        Some(name) if name.chars().count() > MAX_APP_NAME => {
+            refused.push(format!("name: longer than {MAX_APP_NAME} characters"));
+        }
+        Some(name) if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') => {
+            refused.push("name: not made of letters, digits and -".to_owned());
+        }
+        Some(_) => {}
+    }
+    if !manifest
+        .get("url")
+        .and_then(Value::as_str)
+        .is_some_and(|url| absolute_url(url, false))
+    {
+        refused.push("url: not an absolute http or https URL".to_owned());
+    }
+}
+
+/// The `redirect_url` refusal of `manifest`.
+fn redirect_url(manifest: &Value, refused: &mut Vec<String>) {
+    if !manifest
+        .get("redirect_url")
+        .and_then(Value::as_str)
+        .is_some_and(|url| absolute_url(url, false))
+    {
+        refused.push("redirect_url: not an absolute http or https URL".to_owned());
+    }
+}
+
+/// The `hook_attributes.url` refusal of `manifest`, when it has a hook.
+fn hook_url(manifest: &Value, refused: &mut Vec<String>) {
+    if let Some(hook) = manifest.get("hook_attributes")
+        && !hook
+            .get("url")
+            .and_then(Value::as_str)
+            .is_some_and(|url| absolute_url(url, true))
+    {
+        refused.push("hook_attributes.url: not an https URL".to_owned());
+    }
 }
 
 /// Whether `url` is an absolute https URL, or also http unless `https_only`, with a host.
