@@ -184,7 +184,8 @@
 //! a call whose retries run out ends in [`Exhausted`]. The exceptions are
 //! [`UserTokenClient`]'s grant revocation, sent once with the App's client credentials, since
 //! a single-use credential must not be sent again, and the host commands' one-shot calls,
-//! [`convert_manifest`] and the hook-config calls.
+//! [`convert_manifest`], [`public_app`], [`authenticated_app`], [`set_webhook_secret`],
+//! [`read_hook_config`] and [`update_hook_config`].
 //!
 //! A [`Meter`] counts the requests of the work run in its scope and keeps the quota GitHub says is
 //! left, per resource, as [`Metered`].
@@ -267,8 +268,8 @@ pub use app_hook::{
 };
 pub use app_manifest::{
     APP_ENDPOINT, AppCallError, AppOwner, AppPermissions, AuthenticatedApp, CONVERSION_ENDPOINT,
-    ConversionError, ConvertedApp, Grants, HOOK_CONFIG_ENDPOINT, ManifestCode, PUBLIC_APP_ENDPOINT,
-    PublicApp, authenticated_app, convert_manifest, public_app, set_webhook_secret,
+    ConversionError, ConvertedApp, Grants, ManifestCode, PUBLIC_APP_ENDPOINT, PublicApp,
+    authenticated_app, convert_manifest, public_app, set_webhook_secret,
 };
 pub use assignees::{AssignedEvent, releasable};
 pub use branch_protection::{

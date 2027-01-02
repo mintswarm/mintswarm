@@ -19,6 +19,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, USER_AGENT};
 use serde_json::{Value, json};
 
+use crate::app_hook::HOOK_CONFIG_UPDATE;
 use crate::identity::valid_slug;
 use crate::jwt::sign_jwt;
 use crate::secret::SecretBytes;
@@ -32,9 +33,6 @@ pub const PUBLIC_APP_ENDPOINT: &str = "GET /apps/{app_slug}";
 
 /// The App's own read under its JWT, as [`AppCallError`] names it.
 pub const APP_ENDPOINT: &str = "GET /app";
-
-/// The App's webhook configuration write, as [`AppCallError`] names it.
-pub const HOOK_CONFIG_ENDPOINT: &str = "PATCH /app/hook/config";
 
 /// An App's permissions, each name with its access (`read` or `write`), in name order.
 pub type AppPermissions = BTreeMap<String, String>;
@@ -447,7 +445,7 @@ pub async fn authenticated_app(
 ///
 /// # Errors
 ///
-/// As [`authenticated_app`]'s, with the endpoint `PATCH /app/hook/config`; an answer's body is not
+/// As [`authenticated_app`]'s, with the endpoint [`HOOK_CONFIG_UPDATE`]; an answer's body is not
 /// read.
 pub async fn set_webhook_secret(
     api_base: &str,
@@ -455,7 +453,7 @@ pub async fn set_webhook_secret(
     key: &SecretBytes,
     secret: &SecretBytes,
 ) -> Result<(), AppCallError> {
-    const ENDPOINT: &str = HOOK_CONFIG_ENDPOINT;
+    const ENDPOINT: &str = HOOK_CONFIG_UPDATE;
     let authorization = bearer(client_id, key)?;
     let secret = std::str::from_utf8(secret.expose()).map_err(|_| AppCallError::Key)?;
     let http = http().ok_or(AppCallError::Transport { endpoint: ENDPOINT })?;

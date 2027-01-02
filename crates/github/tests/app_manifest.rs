@@ -17,8 +17,8 @@ use mintswarm_github::test_fixtures::app_manifests::{
 };
 use mintswarm_github::{
     APP_ENDPOINT, AppCallError, CONVERSION_ENDPOINT, ConversionError, ConvertedApp,
-    HOOK_CONFIG_ENDPOINT, ManifestCode, PublicApp, SecretBytes, authenticated_app,
-    convert_manifest, public_app, set_webhook_secret,
+    HOOK_CONFIG_UPDATE, ManifestCode, PublicApp, SecretBytes, authenticated_app, convert_manifest,
+    public_app, set_webhook_secret,
 };
 use serde::Deserialize;
 use support::Responder;
@@ -436,7 +436,7 @@ async fn the_webhook_secret_write_sends_only_the_secret_once() {
         assert!(
             matches!(
                 error,
-                AppCallError::Refused { endpoint: HOOK_CONFIG_ENDPOINT, status: s } if s == status
+                AppCallError::Refused { endpoint: HOOK_CONFIG_UPDATE, status: s } if s == status
             ),
             "{error:?}"
         );
