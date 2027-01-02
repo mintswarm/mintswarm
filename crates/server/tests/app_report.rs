@@ -131,6 +131,40 @@ fn every_step_and_state_prints_the_model_s_render() {
 }
 
 #[test]
+fn keyless_gives_the_model_s_key_less_report() {
+    let args: Vec<String> = [
+        "permissions",
+        "uncompared",
+        "--name",
+        NAME,
+        "--id",
+        "5874301",
+        "--keyless",
+    ]
+    .iter()
+    .map(|word| (*word).to_owned())
+    .collect();
+    let output = app_report(&args);
+    assert_eq!(output.status.code(), Some(0));
+    let mut facts = Facts::new(NAME);
+    facts.id = Some(5_874_301);
+    facts.keyless = true;
+    let expected = render(
+        &Report::new(
+            mintswarm_github::app_creation::Step::Permissions,
+            State::parse("uncompared").expect("a state"),
+            facts,
+        )
+        .expect("a report"),
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
+    assert!(
+        expected.contains("only its key-less config is stored"),
+        "{expected}"
+    );
+}
+
+#[test]
 fn the_web_address_defaults_to_github() {
     let output = app_report(&[
         "conversion".to_owned(),

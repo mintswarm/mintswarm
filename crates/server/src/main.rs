@@ -321,6 +321,9 @@ struct SetupAppReportArgs {
     /// Our own words for the cause of a local failure
     #[arg(long, value_name = "TEXT")]
     detail: Option<String>,
+    /// The App is kept without a key or secrets: only its key-less config is stored
+    #[arg(long)]
+    keyless: bool,
 }
 
 /// The `setup app-fields` arguments.
@@ -2116,6 +2119,7 @@ fn run_setup_app_report(args: SetupAppReportArgs) -> ExitCode {
     facts.recover = args.recover;
     facts.cleanup = args.cleanup;
     facts.detail = args.detail;
+    facts.keyless = args.keyless;
     let request = setup_apps::report::ReportRequest {
         step: args.step,
         state: args.state,

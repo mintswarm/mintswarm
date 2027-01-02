@@ -6,7 +6,7 @@
 //! STEP is a [`Step`] id and STATE `done`, `waiting` or one of the step's outcome ids. The facts
 //! are options, none of them secret: `--name` (required), `--owner`, `--web`, `--id`,
 //! `--status`, `--field` (repeatable), `--page-file`, `--page-url`, `--rerun`, `--recover`,
-//! `--cleanup` and `--detail`. It reads no stdin, environment or file. [`run`] prints the report
+//! `--cleanup`, `--detail` and the flag `--keyless`. It reads no stdin, environment or file. [`run`] prints the report
 //! on stdout, exactly what [`render`] gives, and exits 0; it exits [`REFUSED`] for an unknown
 //! step or state, a state the step does not have, or a missing fact the outcome needs, with one
 //! line on stderr and nothing on stdout.
