@@ -1,4 +1,5 @@
-//! Narrowing changes found lexically in migration SQL, and the interim rule over them.
+//! Narrowing changes found lexically in migration SQL, and the readings of lists of files the
+//! code floor rules take.
 //!
 //! [`read`] reports, for one statement, each narrowing with the object it narrows, each check or
 //! foreign key it adds as an advisory, each object it creates, and each enum value it adds with
@@ -7,12 +8,13 @@
 //! `ALTER TABLE` is read one action at a time. Names fold as Postgres folds them: unquoted
 //! words to lower case, quoted ones kept, and an unqualified name is in [`SCHEMA`].
 //!
-//! [`check`] is the rule that holds until floors exist: over an ordered list of files, a
-//! narrowing is allowed only on an object that an earlier statement creates, in the same file or
-//! an earlier one. `CREATE … IF NOT EXISTS` and `CREATE OR REPLACE` create nothing for it, and a
-//! statement's own creations count only for later statements.
+//! [`read_files`] splits each file of a list once and reads each statement, the one reading of
+//! migration SQL that migrate check and apply share; a file that cannot be split is reported.
+//! [`pending_places`] gathers, from the reading of a run's pending files, what they bring into
+//! place without creating it, what they create, and whether they may bring objects they do not
+//! name, all by the names Postgres stores, which [`stored`] cuts to 63 bytes.
 //!
-//! [`code_floor_narrowings`] finds the code floor narrowings of a change: the narrowings, in the
+//! [`code_floor_reading`] finds the code floor narrowings of a change: the narrowings, in the
 //! change's new up files, of an object that existed at the merge base. It is order-free: a
 //! narrowing is exempt only when a statement of the change, earlier or later, creates its object
 //! or the relation or type holding it, and no statement of the base's up files brings either
@@ -24,7 +26,6 @@
 //! nothing exempt.
 
 use std::collections::BTreeSet;
-use std::error::Error;
 use std::fmt;
 
 use super::SCHEMA;
@@ -77,9 +78,9 @@ pub enum Object {
     Schema(String),
     /// An extension, whose drop or move reaches its functions and types.
     Extension(String),
-    /// The objects a `DROP OWNED`, a `CASCADE` drop of a class not read here, or a write to a
-    /// system catalog reaches without naming them, by the statement's leading words. Nothing
-    /// creates it, so its narrowing is always refused.
+    /// The objects a `DROP OWNED`, a `CASCADE` drop, or a write to a system catalog reaches
+    /// without naming them, by the statement's leading words. Nothing creates it, so its
+    /// narrowing is always refused.
     Dependants(String),
 }
 
@@ -147,8 +148,8 @@ impl fmt::Display for Narrowing {
     }
 }
 
-/// A change that is advisory, not narrowing: old writers may break on it, but it does not wait
-/// for floors.
+/// A change that is advisory, not narrowing: old writers may break on it, but it needs no
+/// code-floor header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Advisory {
     /// An added check constraint.
@@ -314,11 +315,13 @@ fn target(cursor: &mut Cursor<'_>, class: Class) -> Option<Object> {
     }
 }
 
-/// `DROP <class> [IF EXISTS] a, b …`. `DROP OWNED`, and a drop of another class with `CASCADE`,
-/// narrow their [`Object::Dependants`]; other drops give nothing.
+/// `DROP <class> [IF EXISTS] a, b …`. `DROP OWNED`, and any drop with `CASCADE`, narrow their
+/// [`Object::Dependants`] too, since a cascade reaches objects it does not name, such as a table
+/// moved into a dropped schema; other drops of another class give nothing.
 fn read_drop(cursor: &mut Cursor<'_>, reading: &mut Reading) {
+    let cascade = cursor.rest().contains(&Token::Word("cascade".to_owned()));
+    let first = word_at(cursor.rest(), 0).map(str::to_uppercase);
     let Some(class) = class(cursor) else {
-        let cascade = cursor.rest().contains(&Token::Word("cascade".to_owned()));
         if let Some(first) = cursor.ident().filter(|first| first == "owned" || cascade) {
             let dependants = Object::Dependants(format!("DROP {}", first.to_uppercase()));
             reading.narrows(Narrowing::Drop, dependants);
@@ -331,6 +334,11 @@ fn read_drop(cursor: &mut Cursor<'_>, reading: &mut Reading) {
         if !cursor.eat_symbol(',') {
             break;
         }
+    }
+    if cascade {
+        let first = first.unwrap_or_default();
+        let dependants = Object::Dependants(format!("DROP {first} CASCADE"));
+        reading.narrows(Narrowing::Drop, dependants);
     }
 }
 
@@ -978,7 +986,8 @@ impl<'a> Cursor<'a> {
     }
 }
 
-/// An advisory the interim rule found on a table no earlier statement creates.
+/// An advisory on a table that existed before: at the merge base in migrate check, before the
+/// pending set at apply.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Notice {
     /// The file, relative to the tree root.
@@ -1009,131 +1018,148 @@ impl fmt::Display for Notice {
     }
 }
 
-/// Why the interim rule refuses a list of files.
+/// A statement of a list of files, with its file and what [`read`] gives for it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Refusal {
-    /// A narrowing on an object no earlier statement of the list creates.
-    Narrowing {
-        /// The file, relative to the tree root.
-        file: String,
-        /// The statement's first line, counted from 1.
-        line: usize,
-        /// The statement's text, comments removed and whitespace collapsed.
-        statement: String,
-        /// The narrowing.
-        narrowing: Narrowing,
-        /// The object it narrows.
-        object: Object,
-    },
-    /// A file whose text cannot be split safely, so nothing of it is read.
-    Lex {
-        /// The file, relative to the tree root.
-        file: String,
-        /// Why.
-        error: LexError,
-    },
+pub struct ReadStatement {
+    /// The file, relative to the tree root.
+    pub file: String,
+    /// The statement.
+    pub statement: Statement,
+    /// What the statement narrows, advises, creates and brings.
+    pub reading: Reading,
 }
 
-impl fmt::Display for Refusal {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Narrowing {
-                file,
-                line,
-                statement,
-                narrowing,
-                object,
-            } => write!(
-                f,
-                "{file}:{line}: {statement}: narrows {object} ({narrowing}), which no earlier statement creates; narrowing waits for floors"
-            ),
-            Self::Lex { file, error } => write!(f, "{file}: {error}"),
-        }
-    }
-}
-
-impl Error for Refusal {}
-
-/// The interim rule's verdict on a list of files.
+/// What [`read_files`] gives for a list of files.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Verdict {
-    /// The advisories, in list order.
-    pub advisories: Vec<Notice>,
-    /// The refusals, in list order.
-    pub refusals: Vec<Refusal>,
+pub struct FilesReading {
+    /// Every statement of the files that split, in list and statement order.
+    pub statements: Vec<ReadStatement>,
+    /// Each file that cannot be split, with why, in list order. None of its statements is read.
+    pub unsplit: Vec<(String, LexError)>,
 }
 
-impl Verdict {
-    /// Whether the list is accepted: nothing is refused.
-    pub fn is_accepted(&self) -> bool {
-        self.refusals.is_empty()
-    }
-}
-
-/// Runs the interim rule over `(path relative to the tree root, text)` pairs in list order.
-///
-/// A narrowing is exempt when its object, or for a column or constraint the table or type that
-/// holds it, is created by an earlier statement of the list. A file that cannot be split is
-/// refused, and creates nothing for later files. After a temporary statement, nothing counts as
-/// created, since an unqualified name, an index's or a view's included, may then be temporary.
-pub fn check(files: &[(&str, &str)]) -> Verdict {
-    let mut verdict = Verdict::default();
-    let (mut created, mut shadowed) = (BTreeSet::new(), false);
+/// Splits each of `(path relative to the tree root, text)` pairs once, in list order, and reads
+/// each statement with [`read`]. A file that cannot be split is reported in
+/// [`FilesReading::unsplit`], and the files after it are still read.
+pub fn read_files(files: &[(&str, &str)]) -> FilesReading {
+    let mut reading = FilesReading::default();
     for (file, text) in files {
-        let statements = match split(text) {
-            Ok(statements) => statements,
-            Err(error) => {
-                verdict.refusals.push(Refusal::Lex {
-                    file: (*file).to_owned(),
-                    error,
-                });
-                continue;
-            }
-        };
-        for statement in &statements {
-            let reading = read(statement);
-            for (narrowing, object) in reading.narrowings {
-                if !is_exempt(&created, &object) {
-                    verdict.refusals.push(Refusal::Narrowing {
+        match split(text) {
+            Ok(statements) => {
+                reading
+                    .statements
+                    .extend(statements.into_iter().map(|statement| ReadStatement {
                         file: (*file).to_owned(),
-                        line: statement.line,
-                        statement: statement.text.clone(),
-                        narrowing,
-                        object,
-                    });
-                }
+                        reading: read(&statement),
+                        statement,
+                    }));
             }
-            for (advisory, object) in reading.advisories {
-                if !is_exempt(&created, &object) {
-                    verdict.advisories.push(Notice {
-                        file: (*file).to_owned(),
-                        line: statement.line,
-                        statement: statement.text.clone(),
-                        advisory,
-                        object,
-                    });
-                }
-            }
-            shadowed |= reading.temporary;
-            if !shadowed {
-                created.extend(reading.creates);
-            }
+            Err(error) => reading.unsplit.push(((*file).to_owned(), error)),
         }
     }
-    verdict
+    reading
 }
 
-/// Whether an earlier statement created the object, or the table or type holding it.
-fn is_exempt(created: &BTreeSet<Object>, object: &Object) -> bool {
-    if created.contains(object) {
+/// The longest identifier Postgres stores, in bytes: `NAMEDATALEN - 1`.
+const STORED_NAME_BYTES: usize = 63;
+
+/// A name as Postgres stores it: cut to at most 63 bytes, on a UTF-8 character boundary, so a
+/// character that crosses byte 63 is dropped whole.
+pub fn stored(name: &str) -> &str {
+    if name.len() <= STORED_NAME_BYTES {
+        return name;
+    }
+    let mut end = STORED_NAME_BYTES;
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    &name[..end]
+}
+
+impl Name {
+    /// The name with its schema and name as Postgres stores them.
+    pub fn stored(&self) -> Self {
+        Self::new(stored(&self.schema), stored(&self.name))
+    }
+}
+
+impl Object {
+    /// The object with every schema and name in it as Postgres stores them, cut by [`stored`].
+    /// [`Object::Dependants`] is kept as it is.
+    pub fn stored(&self) -> Self {
+        match self {
+            Self::Relation(name) => Self::Relation(name.stored()),
+            Self::Column(holder, column) => {
+                Self::Column(holder.stored(), stored(column).to_owned())
+            }
+            Self::Constraint(holder, constraint) => {
+                Self::Constraint(holder.stored(), stored(constraint).to_owned())
+            }
+            Self::Type(name) => Self::Type(name.stored()),
+            Self::Function(name) => Self::Function(name.stored()),
+            Self::Schema(name) => Self::Schema(stored(name).to_owned()),
+            Self::Extension(name) => Self::Extension(stored(name).to_owned()),
+            Self::Dependants(drop) => Self::Dependants(drop.clone()),
+        }
+    }
+}
+
+/// Whether `set` holds the object or, for a column or constraint, the relation or type holding
+/// it.
+pub fn covers(set: &BTreeSet<Object>, object: &Object) -> bool {
+    if set.contains(object) {
         return true;
     }
     match object {
         Object::Column(holder, _) | Object::Constraint(holder, _) => {
-            created.contains(&Object::Relation(holder.clone()))
-                || created.contains(&Object::Type(holder.clone()))
+            set.contains(&Object::Relation(holder.clone()))
+                || set.contains(&Object::Type(holder.clone()))
         }
         _ => false,
+    }
+}
+
+/// What the pending statements of a run bring into place, by stored names: what they bring
+/// without creating it, what they create, and whether any may bring objects it does not name.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Places {
+    /// Each object a statement brings that is not among its own creations: the new name of a
+    /// rename or move, the target of `CREATE OR REPLACE`, `IF NOT EXISTS` or a temporary-flagged
+    /// create, and an implicitly named index or sequence.
+    brought: BTreeSet<Object>,
+    /// Each object a statement creates.
+    created: BTreeSet<Object>,
+    /// Whether a statement may bring objects it does not name.
+    unnamed: bool,
+}
+
+/// The pending places of a reading of the pending files.
+pub fn pending_places(reading: &FilesReading) -> Places {
+    let mut places = Places::default();
+    for ReadStatement { reading, .. } in &reading.statements {
+        places.unnamed |= reading.brings_unnamed;
+        places.brought.extend(
+            reading
+                .brings
+                .iter()
+                .filter(|object| !reading.creates.contains(object))
+                .map(Object::stored),
+        );
+        places
+            .created
+            .extend(reading.creates.iter().map(Object::stored));
+    }
+    places
+}
+
+impl Places {
+    /// Whether the object, by its stored names, counts as existing before the pending
+    /// statements by their reading alone: a statement brings it, or the relation or type holding
+    /// it, without creating it; or a statement may bring objects it does not name, and no
+    /// statement creates the object or its holder.
+    pub fn existed_by_reading(&self, object: &Object) -> bool {
+        let object = object.stored();
+        covers(&self.brought, &object) || (self.unnamed && !covers(&self.created, &object))
     }
 }
 
@@ -1153,63 +1179,72 @@ pub struct CodeFloorNarrowing {
     pub object: Object,
 }
 
-/// Finds the code floor narrowings of a change, in change order, from the base's up files and
-/// the change's new up files, each as `(path relative to the tree root, text)` pairs.
+/// What [`code_floor_reading`] finds in a change: its code floor narrowings and its advisories
+/// on tables that existed at the merge base, each in change order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CodeFloorReading {
+    /// The code floor narrowings.
+    pub narrowings: Vec<CodeFloorNarrowing>,
+    /// The advisories on a table that existed at the merge base.
+    pub advisories: Vec<Notice>,
+}
+
+/// Finds the code floor narrowings of a change, and its advisories on tables that existed at
+/// the merge base, in change order, from the base's up files and the change's new up files, each
+/// as `(path relative to the tree root, text)` pairs.
 ///
-/// A narrowing is exempt only when a statement of the change, in any file and in any order, the
-/// narrowing statement included, creates its object or the relation or type holding it, and no
-/// statement of the base brings either into being. Nothing is exempt when a base file cannot be
-/// split, when a base statement may bring into being objects it does not name, or when any
-/// statement of the change may be temporary. A change file that cannot be split adds nothing.
-pub fn code_floor_narrowings(
-    base: &[(&str, &str)],
-    change: &[(&str, &str)],
-) -> Vec<CodeFloorNarrowing> {
+/// A narrowing or an advisory is dropped only when a statement of the change, in any file and in
+/// any order, the narrowing statement included, creates its object or the relation or type
+/// holding it, and no statement of the base brings either into being. Nothing is dropped when a
+/// base file cannot be split, when a base statement may bring into being objects it does not
+/// name, or when any statement of the change may be temporary. A change file that cannot be
+/// split adds nothing.
+pub fn code_floor_reading(base: &[(&str, &str)], change: &[(&str, &str)]) -> CodeFloorReading {
+    let base = read_files(base);
+    let mut voided = !base.unsplit.is_empty();
     let mut brought = BTreeSet::new();
-    let mut voided = false;
-    for (_, text) in base {
-        match split(text) {
-            Ok(statements) => {
-                for statement in &statements {
-                    let reading = read(statement);
-                    voided |= reading.brings_unnamed;
-                    brought.extend(reading.brings);
-                }
-            }
-            Err(_) => voided = true,
-        }
+    for ReadStatement { reading, .. } in base.statements {
+        voided |= reading.brings_unnamed;
+        brought.extend(reading.brings);
     }
-    let readings: Vec<(&str, Statement, Reading)> = change
-        .iter()
-        .filter_map(|(file, text)| Some((*file, split(text).ok()?)))
-        .flat_map(|(file, statements)| {
-            statements.into_iter().map(move |statement| {
-                let reading = read(&statement);
-                (file, statement, reading)
-            })
-        })
-        .collect();
+    let change = read_files(change);
     let mut created = BTreeSet::new();
-    for (_, _, reading) in &readings {
+    for ReadStatement { reading, .. } in &change.statements {
         voided |= reading.temporary;
         created.extend(reading.creates.iter().cloned());
     }
     if voided {
         created.clear();
     }
-    let mut found = Vec::new();
-    for (file, statement, reading) in readings {
+    let existed = |object: &Object| !covers(&created, object) || covers(&brought, object);
+    let mut found = CodeFloorReading::default();
+    for ReadStatement {
+        file,
+        statement,
+        reading,
+    } in change.statements
+    {
         for (narrowing, object) in reading.narrowings {
-            if is_exempt(&created, &object) && !is_exempt(&brought, &object) {
-                continue;
+            if existed(&object) {
+                found.narrowings.push(CodeFloorNarrowing {
+                    file: file.clone(),
+                    line: statement.line,
+                    statement: statement.text.clone(),
+                    narrowing,
+                    object,
+                });
             }
-            found.push(CodeFloorNarrowing {
-                file: file.to_owned(),
-                line: statement.line,
-                statement: statement.text.clone(),
-                narrowing,
-                object,
-            });
+        }
+        for (advisory, object) in reading.advisories {
+            if existed(&object) {
+                found.advisories.push(Notice {
+                    file: file.clone(),
+                    line: statement.line,
+                    statement: statement.text.clone(),
+                    advisory,
+                    object,
+                });
+            }
         }
     }
     found

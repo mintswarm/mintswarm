@@ -1,6 +1,6 @@
 //! The Postgres migration tree under `crates/core/migrations/`: its check, the list the build
-//! embeds, minting a new migration's version, the lexical reading of its SQL, the interim
-//! narrowing rule, the read-only plan of what is pending, applying it to a database through a
+//! embeds, minting a new migration's version, the lexical reading of its SQL, the read-only plan
+//! of what is pending, applying it to a database through a
 //! ledger under a session advisory lock, reverting a database to a named version, and the
 //! static check of a branch's tree against the tree at its merge base.
 //!
@@ -9,7 +9,10 @@
 //! [`apply`] takes a tree as a parameter, so tests apply trees of their own through the same
 //! path. [`plan`] gives the pending files from a set of applied rows, and [`plan_database`] from
 //! a database's ledger, without writing. A file with the no-transaction header runs outside a
-//! transaction. An up file's code-floor header is resolved to its change's merge commit through
+//! transaction. Before any file runs, [`apply`] runs the code floor rule: a narrowing change of an
+//! object that existed before the pending set, in a file without a code-floor header whose
+//! version is above the code floor cut-over [`CODE_FLOOR_CUT_OVER`], refuses the run, and so
+//! does a pending file that cannot be split. An up file's code-floor header is resolved to its change's merge commit through
 //! [`CodeFloors`] before any file runs, and recorded in the file's ledger row; strict mode
 //! refuses a run whose header does not resolve. Code floors built with
 //! [`CodeFloors::with_gate`] carry the descent gate, which [`apply`] runs under its lock before
@@ -18,10 +21,10 @@
 //! above a named version, newest first, under the same lock, after [`down_plan`] has refused a
 //! missing target, a code floor or baseline it would cross, or a drift, before anything runs. [`check_against_base`] checks a branch's tree
 //! against its merge base's without a database: append-only base files, the full validation,
-//! the pending order, the interim narrowing rule, the code floor rules, no grant or revoke, and
-//! the enum header.
+//! the pending order, the code floor rules, no grant or revoke, and the enum header.
 
 mod apply;
+mod catalog;
 mod check;
 mod descent;
 mod down;
@@ -41,7 +44,8 @@ use mintswarm_domain::time::civil_from_days;
 
 pub(crate) use apply::commit_rolled_back;
 pub use apply::{
-    Applied, ApplyError, ApplyWarning, MIGRATION_LOCK_KEY, Outcome, OutsideFailure, apply,
+    Applied, ApplyError, ApplyWarning, CODE_FLOOR_CUT_OVER, MIGRATION_LOCK_KEY, NarrowingRefusal,
+    Outcome, OutsideFailure, apply,
 };
 pub use check::{
     BaseRefused, BranchCheck, CheckError, CheckNotice, CheckWarning, check_against_base,

@@ -116,6 +116,8 @@
 //! [`IssuesReadable`], and [`GitHubReads::read_issue_types`] and [`GitHubReads::read_labels`]
 //! the names of its owner's issue types and of its labels, with
 //! [`GitHubReads::project_permissions`] and [`GitHubReads::issue_type_permissions`].
+//! [`GitHubReads::read_fork_facts`] reads a repository's parent, whether its issues are on and
+//! the token owner's role on it as [`ForkFacts`], for setup's fork onboarding.
 //! [`MembershipReads`] tells a member of the repository's owner from an external login, never
 //! external for a bot, with the permissions its owner's kind needs. [`CheckRunWrites`] creates a
 //! check run by name on a head commit with a [`CheckRunContent`], or updates the one the same App
@@ -132,7 +134,9 @@
 //! [`BranchRule`]s that apply to a branch with the id of the ruleset each comes from.
 //! [`UserInstallationReads`] lists, with a person's user token, the installations it reaches as
 //! [`UserInstallation`]s with each App's id and granted permissions, and each one's
-//! repositories.
+//! repositories. For the keeper, [`GitDataWrites`] also reads a release tag, peeling an annotated
+//! one to its commit, and creates an annotated release tag: the tag object, then its ref, probed
+//! by reading the ref back.
 //!
 //! [`RepoAdmin`], [`OrgAdmin`] and [`SettingsWrites`] declare the permissions of repository
 //! administration, organisation administration and the keeper's settings-branch write (R12).
@@ -296,7 +300,7 @@ pub use merges::{MergeClient, MergeError};
 pub use meter::{CORE_RESOURCE, GRAPHQL_RESOURCE, Meter, Metered, Quota};
 pub use mintswarm_domain::retry::{Exhausted, Failure, RetryPolicy};
 pub use mintswarm_domain::tracker::{KindSource, Kinds};
-pub use project_reads::IssuesReadable;
+pub use project_reads::{ForkFacts, IssuesReadable};
 pub use pull_commits::{MAX_PR_COMMITS, PullCommitReads, PullCommits};
 pub use pull_request::PullRequestReads;
 pub use pull_state::{PullStateWrites, ReopenOutcome};

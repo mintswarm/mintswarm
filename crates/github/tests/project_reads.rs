@@ -1,17 +1,17 @@
 //! The project probe's reads against a scripted local server answering with hand-written
 //! fixtures in the shape of GitHub's replies: a repository's `has_issues`, a 404 and a 403 told
 //! apart, an organisation's issue types and a repository's labels across two pages, the
-//! issues-readable list answered, refused or not found, a fork's parent, and the permissions of
-//! each read.
+//! issues-readable list answered, refused or not found, a fork's parent, a repository's fork
+//! facts with each role its `permissions` give, and the permissions of each read.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
 
 mod support;
 
-use mintswarm_domain::tracker::Login;
+use mintswarm_domain::tracker::{Login, RepoRole};
 use mintswarm_github::{
-    GitHubReads, IssuesReadable, Kinds, PER_PAGE, Permissions, ReadError, RetryPolicy, Token,
-    plane_installation_permissions,
+    ForkFacts, GitHubReads, IssuesReadable, Kinds, PER_PAGE, Permissions, ReadError, RetryPolicy,
+    Token, plane_installation_permissions,
 };
 use serde_json::Value;
 use support::Responder;
@@ -178,6 +178,86 @@ async fn the_parent_of_a_missing_repository_is_not_found() {
 }
 
 #[tokio::test]
+async fn a_forks_facts_read_its_parent_issues_and_role_in_one_request() {
+    let responder = Responder::start().await;
+    let mut body: Value = serde_json::from_str(&fork_of(
+        serde_json::json!({"id": 4000, "full_name": "upstream/widgets"}),
+    ))
+    .unwrap();
+    body["has_issues"] = Value::Bool(false);
+    body["permissions"] = serde_json::json!({
+        "admin": false, "maintain": false, "push": true, "triage": true, "pull": true
+    });
+    responder.reply(200, body.to_string());
+    assert_eq!(
+        reads(&responder).read_fork_facts(&token()).await,
+        Ok(ForkFacts {
+            parent: Some("upstream/widgets".to_owned()),
+            has_issues: false,
+            viewer: RepoRole::Write,
+        })
+    );
+    let requests = responder.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, "GET");
+    assert_eq!(requests[0].path, REPOSITORY_PATH);
+}
+
+#[tokio::test]
+async fn a_repository_that_is_no_fork_has_facts_without_a_parent() {
+    let responder = Responder::start().await;
+    responder.reply(200, repository(true));
+    assert_eq!(
+        reads(&responder).read_fork_facts(&token()).await,
+        Ok(ForkFacts {
+            parent: None,
+            has_issues: true,
+            viewer: RepoRole::NoAccess,
+        })
+    );
+}
+
+#[tokio::test]
+async fn each_permissions_level_reads_as_its_highest_role() {
+    let levels = [
+        (Some(("admin", true)), RepoRole::Admin),
+        (Some(("maintain", true)), RepoRole::Maintain),
+        (Some(("push", true)), RepoRole::Write),
+        (Some(("triage", true)), RepoRole::Triage),
+        (Some(("pull", true)), RepoRole::Read),
+        (Some(("pull", false)), RepoRole::NoAccess),
+        (None, RepoRole::NoAccess),
+    ];
+    for (level, role) in levels {
+        let responder = Responder::start().await;
+        let mut body: Value = serde_json::from_str(&repository(true)).unwrap();
+        if let Some((highest, set)) = level {
+            let mut permissions = serde_json::Map::new();
+            let mut below = false;
+            for key in ["admin", "maintain", "push", "triage", "pull"] {
+                below |= key == highest;
+                permissions.insert(key.to_owned(), Value::Bool(below && set));
+            }
+            body["permissions"] = Value::Object(permissions);
+        }
+        responder.reply(200, body.to_string());
+        let read = reads(&responder).read_fork_facts(&token()).await.unwrap();
+        assert_eq!(read.viewer, role, "{level:?}");
+    }
+}
+
+#[tokio::test]
+async fn fork_facts_without_has_issues_are_unexpected() {
+    let responder = Responder::start().await;
+    responder.reply(200, r#"{"name":"widgets"}"#);
+    let read = reads(&responder).read_fork_facts(&token()).await;
+    assert!(
+        matches!(read, Err(ReadError::Unexpected { .. })),
+        "{read:?}"
+    );
+}
+
+#[tokio::test]
 async fn issue_types_are_read_across_two_pages() {
     let responder = Responder::start().await;
     let (first, mut expected) = full_page(ISSUE_TYPES, "type");
@@ -314,11 +394,14 @@ fn the_fork_parent_read_asks_for_metadata_only() {
     );
 }
 
+/// `metadata` is the repository permission that makes the repository-scoped mint's reply name
+/// the repository; `issue_types` alone is an organisation permission, and the reply to it
+/// carries no `repositories` list.
 #[test]
-fn the_issue_type_read_asks_for_issue_types() {
+fn the_issue_type_read_asks_for_issue_types_and_metadata() {
     assert_eq!(
         GitHubReads::issue_type_permissions(),
-        Permissions::read(["issue_types"])
+        Permissions::read(["issue_types", "metadata"])
     );
     assert!(GitHubReads::issue_type_permissions().is_read_only());
     assert_eq!(

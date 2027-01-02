@@ -54,6 +54,7 @@ pub mod reading;
 pub mod record_kinds;
 pub mod records;
 pub mod related;
+pub mod release;
 pub mod retry;
 pub mod review;
 pub mod review_threads;

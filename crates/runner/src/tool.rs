@@ -135,8 +135,10 @@
 //! [`crate::journal`]: it harvests a stage run's transcript and writes the run's stage-run,
 //! phase, turn and tool-call spans, over [`mintswarm_rules::run_facts`]. [`fact::sweep`], `fact
 //! sweep`, writes through [`crate::journal`] over [`mintswarm_rules::run_facts`] too: it closes
-//! and reconstructs, from their transcripts, the stage runs with no end in the journal. All three
-//! are checked by `rust-test` rather than a self-test.
+//! and reconstructs, from their transcripts, the stage runs with no end in the journal.
+//! [`fact::backfill`], `fact backfill`, writes through [`crate::journal`] over the sweep's code
+//! too: it reconstructs stage runs and judges' scores from backed-up transcripts, job records and
+//! kept rounds. All four are checked by `rust-test` rather than a self-test.
 //!
 //! [`metrics`] has no Python counterpart: `metrics report` reads the fact journal through
 //! [`crate::journal`], writing nothing, and prints a window's figures in Markdown, JSON Lines or
@@ -214,7 +216,7 @@
 //! against the current directory, refuse it: save-output, artefact, artefact-name, approval-record, size,
 //! frontmatter, check, template, prefetch, screen, metrics, wall-clock, verdict-subjects and
 //! identities. corpus, fact and related decide per subcommand:
-//! corpus seed, fact end, fact sweep, fact root, fact append with `--repo` and related write
+//! corpus seed, fact end, fact sweep, fact backfill, fact root, fact append with `--repo` and related write
 //! require it, and corpus sync, fact request, fact decision, plain fact append and related check
 //! refuse it.
 //! tracker takes it optionally, to name the job whose served-results log records the call. The

@@ -1,6 +1,6 @@
 # mintswarm-server
 
-The control-plane server binary. `serve` runs the control plane, which receives the GitHub Apps' webhooks into its watch log, serves that log to watch clients and keeps each issue's `msw-state` in step from them, judges the approvals given on the tracker, merges the factory pull requests a person approved and, as the keeper, files the ticket drafts submitted through the Control API in each project's tracker repository; `state-sync` applies the `msw-state` rule once to the issues it is given, through a running `serve`; `approvals` judges the approvals of the issues and the pull requests it is given once, through a running `serve`, and `approvals commands` prints a package's Commands section; `migrate` applies its database migrations, and `migrate check` checks a branch's migration tree against its merge base without a database; `secret set` loads a file's bytes, such as an App's private key, as a new version of an entry in the SecretStore; `webhooks` receives the same webhooks and appends each verified delivery to a log file; `check` checks the plane's own files in the repository; `token` mints an installation token for one repository; `comment` posts a comment as the keeper; `assign` and `release` assign and release an issue's owner as the keeper; `request-review` requests a pull request's review from a covering set of its code owners as the keeper; `reclassify` re-types a split implementation issue as a plan, and checks a parent's type, as the keeper; `tool` runs the plane's jobs and built-ins for one subject, `tool file-tickets` filing an approved decomposition's children as the keeper, `tool land` landing a pull request as the keeper through the keeper's land operation, `tool close-issue` closing an issue a merged pull request delivered, or another issue replaced, as the keeper, and `tool settle-threads` resolving a pull request's settled review threads as the keeper before approval is asked; `cla rows`, `cla record` and `cla mark-evidence` move the plane's CLA records between its database and the files `tool cla check` reads and prints; `login-tokens create`, `login-tokens revoke`, `login-tokens remove` and `login-tokens list` manage the static login tokens of the plane's token login providers; `confirm` confirms an administration action on the plane's host with a one-time code; `project setup settings` fills in a project setup file's settings location and writes the default repository settings documents; `project setup memories` creates the memory store branch as the bee and protects it with two rulesets made as the envoy's signed-in user; `project setup landing` requires `mintswarm/landing` and the always-run CI checks on a repository's work branch through a ruleset made as the envoy's signed-in user; and `project fields setup`, `project fields check` and `project fields status` create a tracker's missing issue fields and options, check its field roles and its settings location, and print its field roles' states, with the operator's own token.
+The control-plane server binary. `serve` runs the control plane, which receives the GitHub Apps' webhooks into its watch log, serves that log to watch clients and keeps each issue's `msw-state` in step from them, judges the approvals given on the tracker, merges the factory pull requests a person approved and, as the keeper, files the ticket drafts submitted through the Control API in each project's tracker repository; `state-sync` applies the `msw-state` rule once to the issues it is given, through a running `serve`; `approvals` judges the approvals of the issues and the pull requests it is given once, through a running `serve`, and `approvals commands` prints a package's Commands section; `migrate` applies its database migrations, and `migrate check` checks a branch's migration tree against its merge base without a database; `secret set` loads a file's bytes, such as an App's private key, as a new version of an entry in the SecretStore; `webhooks` receives the same webhooks and appends each verified delivery to a log file; `check` checks the plane's own files in the repository; `token` mints an installation token for one repository; `comment` posts a comment as the keeper; `assign` and `release` assign and release an issue's owner as the keeper; `request-review` requests a pull request's review from a covering set of its code owners as the keeper; `reclassify` re-types a split implementation issue as a plan, and checks a parent's type, as the keeper; `tool` runs the plane's jobs and built-ins for one subject, `tool file-tickets` filing an approved decomposition's children as the keeper, `tool land` landing a pull request as the keeper through the keeper's land operation, `tool close-issue` closing an issue a merged pull request delivered, or another issue replaced, as the keeper, `tool settle-threads` resolving a pull request's settled review threads as the keeper before approval is asked, and `tool tag-release` tagging a release on a commit of the work branch as the keeper; `cla rows`, `cla record` and `cla mark-evidence` move the plane's CLA records between its database and the files `tool cla check` reads and prints; `login-tokens create`, `login-tokens revoke`, `login-tokens remove` and `login-tokens list` manage the static login tokens of the plane's token login providers; `confirm` confirms an administration action on the plane's host with a one-time code; `project setup settings` fills in a project setup file's settings location and writes the default repository settings documents, after reading each code repository's fork status with the operator's own token; `project setup memories` creates the memory store branch as the bee and protects it with two rulesets made as the envoy's signed-in user; `project setup landing` requires `mintswarm/landing` and the always-run CI checks on a repository's work branch through a ruleset made as the envoy's signed-in user; and `project fields setup`, `project fields check` and `project fields status` create a tracker's missing issue fields and options, check its field roles and its settings location, and print its field roles' states, with the operator's own token.
 
 ## Running the control plane
 
@@ -380,6 +380,20 @@ It applies the migrations built into the binary to the database of the settings,
 
 An up migration may carry the header `-- migrate: code-floor #N`, naming the merged change `N` that is its code floor; `N` is a positive number without leading zeros, and any other value is a tree error naming the file and line. Before any migration runs, each pending migration's header is resolved to the change's merge commit on the plane source repository, `source_repository.repo` read at `github.api`, once per change, and the migration ledger row records the change, the merge commit and the repository in `floor_change`, `floor_commit` and `floor_source`. A migration without the header leaves the three empty. When the change is not merged, is not found, or its read fails, the migration is still applied, its row records the change and the repository with an empty `floor_commit`, and a warning line names the file. With `--strict-code-floors`, the run instead refuses before any migration runs and the migration ledger gains no row; a GitHub outage or rate limit then stops an apply that has a headered migration pending. `serve` takes the same flag.
 
+### The code floor rule
+
+Under the migration lock, right after the plan and before the descent gate and any migration, the code floor rule judges the pending migrations. It refuses two cases, each on an error line naming the file, and then nothing runs:
+
+- a pending file the lexer cannot split;
+- in a file without a `code-floor` header whose version is above the code floor cut-over, the constant `CODE_FLOOR_CUT_OVER` in `crates/core/src/migrations/apply.rs`, a narrowing change of an object that existed before the pending migrations, naming the statement, the object, the cut-over and the header the file needs. An object existed before them in any of three ways:
+  - the database's catalog holds it;
+  - an earlier pending statement renamed, moved or otherwise brought it into place without creating it;
+  - a pending statement may bring objects it does not name, such as a schema rename, and no pending statement creates it.
+
+  In each, a column or constraint counts by its table or type, and names are compared as Postgres stores them, cut to 63 bytes.
+
+A narrowing in a file with the header, of an object the pending migrations create, or in a file at or below the cut-over, is applied. A `DROP … CASCADE`, a `DROP OWNED` or a write to a system catalog also narrows the objects it reaches without naming them, and those always count as existing, so above the cut-over such a statement needs the header even when the pending migrations create its target. An added check or foreign key on a table that existed before the pending migrations is a warning line.
+
 ### The descent gate
 
 The descent gate refuses a binary whose build commit it cannot show descends, on the plane source repository, from the `floor_commit` of every code floor row of the migration ledger, the rows with `floor_change` set, so that an old standby or a rolled-back binary never serves or migrates a schema a later change narrowed. `migrate` and the store check of `setup apps` run it under the migration lock, over the ledger as they read it there and before any migration runs; `migrate` does not check again after applying. `serve` runs its first check when it starts, before anything of it reads or writes the database, runs it again under the migration lock before it applies as leader, and once more after applying, over every code floor row, the ones it has just applied included. `migrate down`, `migrate check` and `migrate new` do not run it.
@@ -412,15 +426,14 @@ It checks the migration tree on disk, under `--tree`, as the branch, against the
 
 - a file present at the merge base that is deleted, renamed or edited on the branch, up and down files alike; a new down for a base migration is allowed;
 - anything the tree validation refuses, such as a new file whose version is not a 14-digit timestamp;
-- a narrowing change, by the interim narrowing rule run over the new up files in the planner's order with the merge base's migrations applied, on an object no earlier new statement creates, saying narrowing waits for floors;
 - a `GRANT`, `REVOKE` or other grant statement in any up or down file, base files included, naming the file and the statement, and a file the lexer cannot split;
 - an `irreversible-enum` header whose schema, type and value match no `ALTER TYPE … ADD VALUE` of its file. The schema and type are compared as Postgres folds an unquoted name, so write them in lower case for an unquoted type, and the value must be a lone plain `'…'` literal;
 - a code floor narrowing, a narrowing in a new up file of an object that existed at the merge base, in a file without a `code-floor` header, naming the file, the object and the header the file needs, `-- migrate: code-floor #N` with N the merged change that stopped using the object;
 - a `code-floor` header on a new up file that holds no code floor narrowing.
 
-The check validates only the `code-floor` header's presence and form, and resolves nothing: it runs offline through git. The interim narrowing rule still refuses a code floor narrowing whose file has the header. An object existing at the merge base includes one the base's migration files created conditionally, renamed or moved into place, or got implicitly, such as a primary key index or an identity sequence; a narrowing of an object the branch's new up files create, in any order, is a code floor narrowing only when the base brings the object, or the table or type holding it, into being too.
+The check validates only the `code-floor` header's presence and form, and resolves nothing: it runs offline through git. It requires the header on every new up file that holds a code floor narrowing, whatever its version, and a code floor narrowing whose file has the header passes. An object existing at the merge base includes one the base's migration files created conditionally, renamed or moved into place, or got implicitly, such as a primary key index or an identity sequence; a narrowing of an object the branch's new up files create, in any order, is a code floor narrowing only when the base brings the object, or the table or type holding it, into being too. A `DROP … CASCADE`, a `DROP OWNED` or a write to a system catalog also narrows the objects it reaches without naming them, which always count as existing at the merge base, so its file needs the header even when the branch creates its target.
 
-It warns on a new migration without a down, and on a statement of a new down that deletes or truncates rows when its up carries the header. Its notices are the interim rule's advisories, and each enum value a new up file adds that no header declares, or whose value is not a lone plain literal. The order, the narrowing rule, the code floor rules and the enum rules need the planner, so they run only when no base file changed and the tree validation passes.
+It warns on a new migration without a down, and on a statement of a new down that deletes or truncates rows when its up carries the header. Its notices are each check or foreign key a new up file adds to a table that existed at the merge base, and each enum value a new up file adds that no header declares, or whose value is not a lone plain literal. The order, the code floor rules and the enum rules need the planner, so they run only when no base file changed and the tree validation passes.
 
 On stdout it prints the new up files, one per line, relative to the tree, in the order they would be applied. On stderr it prints each finding as an `error: `, `warning: ` or `notice: ` line, in that order, then `mintswarm-server migrate check: <n> new migration(s) against merge base <sha>; <e> error(s), <w> warning(s), <x> notice(s)`. It exits 0 when there is no error, warnings and notices included, 1 when the branch is refused, and 2 when it cannot check: a bad argument, a tree that is missing or outside a git work tree, a revision that names no commit, a merge base tree this binary's validation refuses, or no merge base. A shallow clone may lack the merge base, so fetch enough history first.
 
@@ -748,7 +761,7 @@ On success `assign` prints each login assigned and a newline on stdout, and `rel
 
 ## The record options
 
-Every keeper command (`comment`, `assign`, `release`, `pr snapshot|close|reopen`, `label add|remove`, `check-run`, `workflow-runs approve`, `review post`, `request-review`, `reclassify split|check-parent`, and `tool file-tickets`, `land`, `settle-threads` and `close-issue`) writes to a repository only when the project records name it, and never to a source tracker (`docs/architecture/projects.md`, "Tracker handles"). Each takes exactly one of two options, as `token` does; giving both is a usage error, exit 2:
+Every keeper command (`comment`, `assign`, `release`, `pr snapshot|close|reopen`, `label add|remove`, `check-run`, `workflow-runs approve`, `review post`, `request-review`, `reclassify split|check-parent`, and `tool file-tickets`, `land`, `settle-threads`, `close-issue` and `tag-release`) writes to a repository only when the project records name it, and never to a source tracker (`docs/architecture/projects.md`, "Tracker handles"). Each takes exactly one of two options, as `token` does; giving both is a usage error, exit 2:
 
 - `--project-setup PATH`: one project setup file, such as `.mintswarm/dogfood/project-setup.yaml`, read as `load_project_setup` reads it, and its project record.
 - `--config PATH`: the plane's `mintswarm.yaml`: the `projects` it holds, and the trackers its `database` holds in `project_trackers`, each with its role. The store is read once, waiting at most 30 s for the connection and the answer.
@@ -1077,22 +1090,85 @@ Neither the token, the App JWT nor any part of the private key appears on stdout
 
 Every exit but `0` prints nothing on stdout and one `mintswarm-server tool close-issue: ` line on stderr.
 
+### Tagging a release as the keeper: `tool tag-release`
+
+```sh
+mintswarm-server tool tag-release TAG --commit SHA --issue N --repo OWNER/NAME (--config PATH | --project-setup PATH) --setup FILE --record-url URL
+```
+
+It runs the keeper's release tag (`mintswarm_core::keeper::release_tag`), as the keeper of the config `MSW_KEEPER_CONFIG` names: the annotated tag `TAG` on commit `SHA` of the work branch. The session runs it after it posts a keeper Q&A record of the maintainer's request to tag a release or a pre-release.
+
+- `TAG`: the tag, `vX.Y.Z` or `vX.Y.Z-PRE`: `v` and a SemVer version, numeric parts with no leading zeros, an optional pre-release of dot-separated identifiers of `[0-9A-Za-z-]`, and no build metadata.
+- `--commit SHA`: the commit to tag, a full commit id.
+- `--issue N`: the issue the result note is posted on, 1 or more, such as the release's version issue.
+- `--repo OWNER/NAME`: the repository to tag.
+- `--config PATH` or `--project-setup PATH`, exactly one of them: the [record options](#the-record-options), the project records the repository is checked against before anything is sent.
+- `--setup FILE`: the project setup file the work branch of `OWNER/NAME` is read from, as for `tool close-issue`.
+- `--record-url URL`: the keeper's Q&A record of the maintainer's request, `https://github.com/OWNER/NAME/issues/M#issuecomment-ID` or `https://github.com/OWNER/NAME/pull/M#issuecomment-ID`, in `OWNER/NAME`, on `N` or on another item.
+
+Before anything is minted it checks the arguments and reads the work branch. It then builds the keeper's client once the records resolve the repository: the keeper's config is checked first, as the other keeper subcommands do, and the bee configs are then read only for the client's own logins, a missing or unloadable one skipped and refusing nothing. It then checks, in this order, and writes nothing until every check holds:
+
+1. The record: the comment of the URL's id must be at that URL, by the keeper, with the steer marker on a line of its own.
+2. Issue `N` must exist.
+3. The tag must not exist, lightweight or annotated, even on `SHA`; the refusal names the commit it marks.
+4. `SHA` must be on the work branch: the branch's head is `SHA` or descends from it. A commit GitHub does not show, and one that shares no history with the head, are refused too.
+5. The root `Cargo.toml` at `SHA` must have a `[workspace.package] version` equal to `TAG` without its `v`.
+
+It then creates the tag object, whose message is `TAG` and which names no tagger, so GitHub records the keeper's App, and the ref `refs/tags/TAG` pointing at it; a lost answer on the ref is settled by reading the ref back. Creating the ref starts the release workflow, `.github/workflows/release.yml`, which then waits on the `release` environment's approval. It then posts a keeper note on `N`, keyed by `<!-- mintswarm: release tagged -->` after the note marker, citing the tag, the commit, the work branch, the tag object and the record. A run again after the tag landed is refused as an existing tag.
+
+It prints:
+
+```text
+tagged: TAG on SHA
+tag: <the tag object>
+comment: <the note's URL>
+```
+
+The tokens are minted in process from the keeper's config, and an inherited `MSW_TOKEN` is never read:
+
+- the record and issue reads mint the issues-read set: `issues` and `metadata` read (`GitHubTracker::issue_read_permissions`);
+- the tag, branch, comparison and `Cargo.toml` reads mint `contents` and `metadata` read (`GitHubRepoReads::permissions`);
+- the tag object and its ref mint `contents` write and `metadata` read (`GitDataWrites::permissions`);
+- the note mints the keeper's write set, `issues` and `pull_requests` write and `metadata` read (`KeeperClient::write_permissions`).
+
+Neither the token, the App JWT nor any part of the private key appears on stdout or stderr. Exit codes:
+
+- `0`: tagged.
+- `1`: a check refused, one `mintswarm-server tool tag-release: refused: ` line on stderr; reaching GitHub failed or GitHub refused; or the note failed after the tag was made, in a line naming the tag, the commit and the tag object, which the session records since a run again is refused.
+- `2`: a bad argument, records that refuse the repository as [the record options](#the-record-options) say, an unusable setup file, a repository the setup file does not name, or a keeper config or token refused before any request. Nothing is sent.
+
+Every exit but `0` prints nothing on stdout and one `mintswarm-server tool tag-release: ` line on stderr.
+
 ## Proposing the settings location and writing the default repository settings
 
 ```sh
-mintswarm-server project setup settings --setup FILE --dir DIR [--definitions-on-main]
+mintswarm-server project setup settings --setup FILE --dir DIR --token-file FILE [--definitions-on-main] [--github-api URL]
 ```
 
-`project setup settings` is the setup step that proposes a project's settings location and writes the default repository settings document of each code repository (see [The settings location](../../docs/architecture/project-trackers.md#the-settings-location)). It works offline.
+`project setup settings` is the setup step that proposes a project's settings location and writes the default repository settings document of each code repository (see [The settings location](../../docs/architecture/project-trackers.md#the-settings-location)), with fork onboarding (see [Fork onboarding](../../docs/architecture/project-trackers.md#fork-onboarding)). Every request it sends is a `GET`.
 
 - `--setup FILE`: the project setup file, loaded as `load_project_setup` loads it. It may omit `locations.settings`.
 - `--dir DIR`: a checkout of the settings location, or an empty directory when the location does not exist yet. It must exist. The settings location's path is joined under it, and the documents go below that.
 - `--definitions-on-main`: the project chose its main branch for its factory definitions, so its settings are kept at the definitions location.
+- `--token-file FILE`: the file holding the operator's own token, required. Surrounding whitespace is trimmed.
+- `--github-api URL`: GitHub's REST API, `https://api.github.com` by default.
+
+The step first reads the setup file's repositories and trackers, then each code repository with the operator's token, `GET /repos/{owner}/{repo}`, in file order, for whether it is a fork, its parent, whether its issues are on and the operator's role on it.
+
+When no tracker in the file has the tracking role, `trackers: []` included, and a code repository is a fork, the step reads, for each fork, its parent with the operator's token, then the keeper's installation on the fork and on the parent, `GET /repos/{owner}/{repo}/installation` with an App JWT. The keeper's role config is read from `MSW_KEEPER_CONFIG` or `~/.config/mintswarm/keeper-app.json` and its key from the key store only then; no token is minted. It prints the finding on stdout and refuses:
+
+- `finding fork F: a fork of P, and no tracker in the setup file has the tracking role`;
+- when the keeper's installation on the parent holds `issues` at write and the parent's issues are on, two `offer:` lines, the fork's with `; it needs: ...` for what it lacks, and `(recommended: ...)` on one: the fork when the operator does not maintain the parent, the parent when they do;
+- otherwise, when the keeper's installation on the fork holds `issues` at write, the `fix:` lines: `fix: turn issues on in F` when they are off, `fix: add F as a tracking tracker and as the decision tracker` and `fix: add P as a source tracker whose target is F's tracker`;
+- otherwise a `cannot serve tracking: R: ...` line for the fork and for the parent.
+
+A file with no tracking tracker and no fork is refused by the loader.
 
 When the file names `locations.settings`, the step leaves the file's bytes as they are, whatever `--definitions-on-main` says. Otherwise it adds one line as the last entry of the block-style `locations` mapping, with the block's indentation and the `locations:` line's ending, and leaves every other line's bytes as they are:
 
-- without `--definitions-on-main`, the settings branch at the root of the definitions repository: `settings: { repo: <definitions repo>, ref: mintswarm-settings, path: "" }`;
-- with it, the definitions location's `repo`, `ref` and `path`, also when that ref is a code repository's work branch.
+- with a fork among the code repositories, the settings branch at the root of the fork, never a location in its parent: the first fork whose repository or parent holds the definitions, otherwise the first fork. With `--definitions-on-main`, the definitions location instead, unless the definitions are in that fork's parent, which a `definitions in the parent: ` line says;
+- without a fork and without `--definitions-on-main`, the settings branch at the root of the definitions repository: `settings: { repo: <definitions repo>, ref: mintswarm-settings, path: "" }`;
+- without a fork and with `--definitions-on-main`, the definitions location's `repo`, `ref` and `path`, also when that ref is a code repository's work branch.
 
 A value that would not read back as itself in the flow mapping is double-quoted, and `path` always is. The edited text is checked before it is written: it must parse as the original with `locations.settings` added, and load into a project record with that settings location. It then replaces the file through a temporary file beside it, renamed over it, with the original's permissions.
 
@@ -1108,16 +1184,17 @@ A document already there, or a symlink, is never read or overwritten, and is rep
 
 stdout carries one line per outcome, the location first, and nothing else:
 
-- `settings location kept: repo R, ref F, path "P"` or `settings location added: repo R, ref F, path "P"`;
-- `repository settings written: REL` or `repository settings kept: REL` for each code repository, with `REL` the document's path relative to `DIR`.
+- `definitions in the parent: ...`, when it applies, then `settings location kept: repo R, ref F, path "P"` or `settings location added: repo R, ref F, path "P"`;
+- `repository settings written: REL` or `repository settings kept: REL` for each code repository, with `REL` the document's path relative to `DIR`;
+- `advice settings: ...` when the settings location is on the work branch of a code repository that is a fork, and `advice definitions: ...` when the definitions location is: every pull request from the work branch carries them upstream to the parent. A repository that is not a fork gets neither.
 
 Exit codes:
 
 - `0`: done.
-- `2`: refused before anything is written: a setup file that cannot be read, is not UTF-8 or does not load; a `locations` that is not a block mapping, such as a flow mapping, or an edit that does not read back as intended; a `DIR` that is missing or not a directory; or a directory on the way to the documents, from the location's path segments to `repository-settings`, that is a symlink or not a directory. Nothing is on stdout, and one `mintswarm-server project setup settings: ` line on stderr says why.
+- `2`: refused before anything is written: a token file that cannot be read or holds no token; a setup file that cannot be read, is not UTF-8 or does not load; a repository read that fails; a fork's setup file with no tracking tracker, after the finding on stdout, or a keeper role config, key store or installation read, other than a 404, that fails for it; a `locations` that is not a block mapping, such as a flow mapping, or an edit that does not read back as intended; a `DIR` that is missing or not a directory; or a directory on the way to the documents, from the location's path segments to `repository-settings`, that is a symlink or not a directory. Nothing but the fork finding is on stdout, and one `mintswarm-server project setup settings: ` line on stderr says why.
 - `1`: a write failed after the checks. One `mintswarm-server project setup settings: ` line on stderr says why, and the stdout lines already printed say what was done.
 
-The step sends no request to GitHub and reads no environment, so it gives no work-branch advice. It commits and pushes nothing, and creates no branch: committing the documents is the setup PR's work.
+The step writes nothing to GitHub. It commits and pushes nothing, and creates no branch: committing the documents is the setup PR's work.
 
 ## Creating and protecting the memory store branch
 
@@ -1218,7 +1295,7 @@ The operator's commands on a tracker's [field roles](../../docs/architecture/fie
 
 - `codeowners`: a CODEOWNERS file at the settings head has a rule with owners covering each of the location's documents: `settings.yaml`, each tracker's `mappings/<mapping>.yaml`, `trust.yaml`, each code repository's `repository-settings/<repo-key>.yaml` and a path under `permissions/`, or `config.yaml` alone in the legacy shape. A missing file is an error, and so is an uncovered path, every one named.
 - `code_owner_review`: a ruleset rule on the settings ref requires code-owner review. Only rulesets count, as `project setup landing` and `project setup memories` protect branches with them: classic branch protection is not read, and the error says so.
-- `fork`: when the settings are on the work branch of a code repository that is a fork, a warning naming the parent, since every pull request from the work branch carries the settings upstream to it.
+- `fork` and `fork_definitions`: when the settings, or the definitions, are on the work branch of a code repository that is a fork, a warning naming the parent, never an error, since every pull request from the work branch carries them upstream to it. Each repository's parent is read once.
 - `roles`: with `apps.keeper` in the settings, the keeper's key, and the bee's when `apps.bee` is set, are read once from the SecretStore and used only for the [project probe](../../docs/architecture/project-trackers.md#the-serve-probe), whose serves report prints `serves <tracker> <roles>` with one `  missing <role> <capability>` line each. A tracker whose serves report lacks its record role is an error, `error roles: tracker <key> cannot serve its record role <role>: <capabilities>`, whatever the probe failure behind it, an uncovered tracker or a mapping that is missing or does not load among them, each printed as `  probe <check>: <subject>`. Without `apps.keeper`, a warning that the roles were not checked.
 
 The CODEOWNERS and review errors give the reason: settings steer the factory, so a change to them needs a code owner's review. No key, no token and no detail of a key's error appears on stdout or stderr.

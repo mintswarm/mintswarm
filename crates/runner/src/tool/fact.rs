@@ -1,8 +1,12 @@
 //! `mintswarm-runner tool fact append [--json TEXT] | mintswarm-runner tool fact --worktree DIR end
 //! --run ID --outcome PATH | mintswarm-runner tool fact --worktree DIR sweep --repo OWNER/NAME
-//! --base COMMIT [--since DATE]`: `append` appends one fact to the fact journal and prints its
-//! id; `end`, in [`end`], writes a stage run's spans from its transcript; `sweep`, in [`sweep`],
-//! writes reconstructed stage runs for the transcripts of runs with no end.
+//! --base COMMIT [--since DATE] | mintswarm-runner tool fact --worktree DIR backfill --repo
+//! OWNER/NAME --base COMMIT --since DATE --transcripts DIR [--transcripts DIR ...] [--jobs DIR
+//! ...] [--rounds DIR ...]`: `append` appends one fact to the fact journal and prints its id;
+//! `end`, in [`end`], writes a stage run's spans from its transcript; `sweep`, in [`sweep`],
+//! writes reconstructed stage runs for the transcripts of runs with no end; `backfill`, in
+//! [`backfill`], writes reconstructed stage runs and judges' scores from backed-up transcripts,
+//! job records and kept rounds.
 //!
 //! The rest of this page describes `append`.
 //!
@@ -22,15 +26,16 @@
 //! and may remain, so a retry may write it twice, which deduplication on read absorbs.
 //!
 //! [`dispatch`] runs `tool fact end` through [`end`], the writer of a stage run's spans; `tool
-//! fact sweep` through [`sweep`], the fact sweep; `tool fact request` and `tool fact decision` through [`decision`], the writers of a decision's
+//! fact sweep` through [`sweep`], the fact sweep; `tool fact backfill` through [`backfill`], the
+//! fact backfill; `tool fact request` and `tool fact decision` through [`decision`], the writers of a decision's
 //! request, its wait, the decision taken and the human wait span; `tool fact root` and `tool fact
 //! append --repo --issue --base` through [`root`], which read the issue from GitHub; and every
 //! other command line through [`run`]. Every writer appends through [`journal::append`], most
-//! through [`write`]. Only `root`, `append --repo` and `sweep` read `MSW_TOKEN`.
+//! through [`write`]. Only `root`, `append --repo`, `sweep` and `backfill` read `MSW_TOKEN`.
 //!
-//! `end`, `sweep`, `root` and `append --repo` work on a job's checkout: they require `--worktree
-//! DIR` before the subcommand, whose repository holds the base commit and whose config `end` and
-//! `sweep` read.
+//! `end`, `sweep`, `backfill`, `root` and `append --repo` work on a job's checkout: they require
+//! `--worktree DIR` before the subcommand, whose repository holds the base commit and whose
+//! config `end`, `sweep` and `backfill` read.
 //! `request`, `decision` and plain `append` only write the journal, and refuse it.
 
 use std::ffi::OsString;
@@ -49,6 +54,7 @@ use serde::de::DeserializeOwned;
 use crate::journal::{self, JournalError};
 use crate::tool::run_gates::Env;
 
+pub mod backfill;
 pub mod decision;
 pub mod end;
 pub mod item;
@@ -61,6 +67,7 @@ pub const USAGE: &str = "usage: mintswarm-runner tool fact append [--json TEXT] 
                          mintswarm-runner tool fact --worktree DIR append --repo OWNER/NAME --issue N --base COMMIT [--json TEXT] | \
                          mintswarm-runner tool fact --worktree DIR end --run ID --outcome PATH | \
                          mintswarm-runner tool fact --worktree DIR sweep --repo OWNER/NAME --base COMMIT [--since DATE] | \
+                         mintswarm-runner tool fact --worktree DIR backfill --repo OWNER/NAME --base COMMIT --since DATE --transcripts DIR [--transcripts DIR ...] [--jobs DIR ...] [--rounds DIR ...] | \
                          mintswarm-runner tool fact request ... | \
                          mintswarm-runner tool fact decision ... | \
                          mintswarm-runner tool fact --worktree DIR root ...";
@@ -87,17 +94,19 @@ pub fn origin() -> Origin {
 pub struct Context<'a> {
     /// What `tool fact end` reads; its journal serves every subcommand.
     pub end: end::Context,
-    /// The job's checkout `--worktree` names: required by `end`, `sweep`, `root` and `append
-    /// --repo`, refused by the others.
+    /// The job's checkout `--worktree` names: required by `end`, `sweep`, `backfill`, `root` and
+    /// `append --repo`, refused by the others.
     pub worktree: Option<PathBuf>,
-    /// The environment, read for `MSW_TOKEN` by `root`, `append --repo` and `sweep` only.
+    /// The environment, read for `MSW_TOKEN` by `root`, `append --repo`, `sweep` and `backfill`
+    /// only.
     pub env: Env<'a>,
-    /// The GitHub API `root`, `append --repo` and `sweep` read from.
+    /// The GitHub API `root`, `append --repo`, `sweep` and `backfill` read from.
     pub api_base: &'a str,
 }
 
 /// Runs `tool fact` on `argv`, the arguments after `tool fact`: `end ...` through [`end::run`],
-/// `sweep ...` through [`sweep::sweep`], `request ...` and `decision ...` through [`decision`], `root ...` and `append` with `--repo`
+/// `sweep ...` through [`sweep::sweep`], `backfill ...` through [`backfill::backfill`],
+/// `request ...` and `decision ...` through [`decision`], `root ...` and `append` with `--repo`
 /// through [`root`], anything else through [`run`] with `stdin` and the context's journal.
 pub fn dispatch(
     argv: &[OsString],
@@ -117,7 +126,10 @@ pub fn dispatch(
         Some((command, _)) => command.to_str().unwrap_or_default(),
         None => "",
     };
-    let checkout = matches!(subcommand, "end" | "sweep" | "root" | "append --repo");
+    let checkout = matches!(
+        subcommand,
+        "end" | "sweep" | "backfill" | "root" | "append --repo"
+    );
     let refusal = match (worktree, checkout) {
         (None, true) => Some(format!(
             "fact {subcommand} works on the job's checkout and needs --worktree DIR"
@@ -147,6 +159,15 @@ pub fn dispatch(
             end::run(rest, &context.end, worktree, origin, clock, stdout, stderr)
         }
         (Some((command, rest)), Some(worktree)) if command == "sweep" => sweep::sweep(
+            rest,
+            &context.end,
+            tracker(worktree),
+            origin,
+            clock,
+            stdout,
+            stderr,
+        ),
+        (Some((command, rest)), Some(worktree)) if command == "backfill" => backfill::backfill(
             rest,
             &context.end,
             tracker(worktree),
