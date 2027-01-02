@@ -6,8 +6,9 @@ package mintswarm.runner.local.v1;
 // directory, for the job MCP, the session MCP and `tool job-agent` (design
 // #1106, §6). It saves and recalls memories, binds a job's stages to the
 // memory store's revision, reports the project's facts and the runner's
-// status, passes a job branch's pushed heads to the plane, and decides and
-// requests a stage's permissions (#630 design §9).
+// status, passes a job branch's pushed heads to the plane, decides and
+// requests a stage's permissions (#630 design §9), and assesses an existing
+// memory change (#694 design §6).
 //
 // It is versioned like the runner protocol: methods, fields and enum values
 // are added, never renumbered, and a breaking change gets a `v2/` package
@@ -17,8 +18,8 @@ package mintswarm.runner.local.v1;
 // `x-mintswarm-step: <step>`. Each value is one path component under the
 // `RepoKey` rules. The metadata applies to `SaveMemory`, `Recall`,
 // `DecidePermission` and `RequestPermission`; `BindStage`, `EndJob`,
-// `ProjectFacts`, `Status` and `ReportPush` ignore it, and `BindStage` and
-// `EndJob` take the job in their requests.
+// `ProjectFacts`, `Status`, `ReportPush` and `AssessMemory` ignore it, and
+// `BindStage` and `EndJob` take the job in their requests.
 //
 // A malformed value, a job without a step, or a step without a job is
 // refused with `INVALID_ARGUMENT`. A job with no record, an unreadable record,
@@ -119,6 +120,17 @@ service JobToolsService {
   // binding metadata and the job's record, as the service says;
   // `UNAVAILABLE` when the daemon is not connected to the plane.
   rpc RequestPermission(RequestPermissionRequest) returns (RequestPermissionResponse);
+
+  // Assesses an existing memory change, used by `tool memory assess-open` and
+  // by the daemon for a `ProposeMemoryRemoval` directive (#694 design §6): it
+  // runs the memory assessment of the change at `path`, decides its outcome,
+  // and records it on the plane.
+  //
+  // Errors: `INVALID_ARGUMENT` for an unspecified kind or an empty path;
+  // `UNAVAILABLE` when the memory store or the plane cannot be reached, or
+  // the plane did not record the assessment. Until #2730 builds it, the
+  // daemon answers every call `UNIMPLEMENTED`.
+  rpc AssessMemory(AssessMemoryRequest) returns (AssessMemoryResponse);
 }
 
 // The scope of a memory: the whole project, one stage, or one component.
@@ -165,7 +177,8 @@ message SaveMemoryRequest {
   optional string evidence = 6;
 }
 
-// The answer to a save: accepted with a path, or refused with a reason.
+// The answer to a save: accepted with a path, refused with a reason, or
+// dropped by its memory assessment.
 message SaveMemoryResponse {
   // Exactly one outcome.
   oneof outcome {
@@ -173,6 +186,8 @@ message SaveMemoryResponse {
     MemoryAccepted accepted = 1;
     // The memory was refused.
     MemoryRefused refused = 2;
+    // The memory did not pass its assessment and will not be served.
+    MemoryDropped dropped = 3;
   }
 }
 
@@ -188,6 +203,12 @@ message MemoryRefused {
   MemoryRefusalReason reason = 1;
   // One line on what failed the check.
   string detail = 2;
+}
+
+// A memory its assessment dropped.
+message MemoryDropped {
+  // The memory's path, relative to the memory store's root.
+  string path = 1;
 }
 
 // Why a memory was refused by the memory output check.
@@ -241,6 +262,9 @@ message BindStageRequest {
   string job_id = 1;
   // The stage's step, one path component under the `RepoKey` rules.
   string step = 2;
+  // The components of the job's work item, as the project's configuration
+  // names them; a request without them reads as none.
+  repeated string components = 3;
 }
 
 // The answer to a binding.
@@ -382,3 +406,48 @@ message PermissionReject {
 
 // A suspended tool call; it has no fields.
 message PermissionSuspend {}
+
+// What a memory change does to its path in the memory store, this package's
+// copy of `mintswarm.runner.v1.MemoryChangeKind`.
+enum MemoryChangeKind {
+  // Unset; never sent.
+  MEMORY_CHANGE_KIND_UNSPECIFIED = 0;
+  // Adds a new memory file.
+  MEMORY_CHANGE_KIND_ADD = 1;
+  // Gives an existing path a new text.
+  MEMORY_CHANGE_KIND_EDIT = 2;
+  // Deletes an existing path.
+  MEMORY_CHANGE_KIND_REMOVE = 3;
+}
+
+// What a memory assessment decided for a memory change, this package's copy
+// of `mintswarm.runner.v1.MemoryAssessmentOutcome`.
+enum MemoryAssessmentOutcome {
+  // Unset; never sent.
+  MEMORY_ASSESSMENT_OUTCOME_UNSPECIFIED = 0;
+  // The change passes: it may land.
+  MEMORY_ASSESSMENT_OUTCOME_PASS = 1;
+  // The change is dropped: it does not land.
+  MEMORY_ASSESSMENT_OUTCOME_DROP = 2;
+}
+
+// An existing memory change to assess.
+message AssessMemoryRequest {
+  // What the change does.
+  MemoryChangeKind kind = 1;
+  // The path it touches, relative to the memory store's root.
+  string path = 2;
+  // The number of the pull request that proposes the change, when one does.
+  optional uint64 pull_request = 3;
+  // The id of the plane's record the assessment is for, such as a
+  // `ProposeMemoryRemoval` directive's, when there is one.
+  optional string record_id = 4;
+}
+
+// The answer to an assessment.
+message AssessMemoryResponse {
+  // What the assessment decided.
+  MemoryAssessmentOutcome outcome = 1;
+  // The id of the plane's memory assessment record.
+  string record_id = 2;
+}
