@@ -608,7 +608,8 @@ impl PgJobQueue {
     /// the `sessions.admin_window_opener` column of `20261230041118_admin_window_opener`, which
     /// the admin window reads, the `runner_telemetry` table of `20261230174646_runner_telemetry`,
     /// which the telemetry sink writes and reads, the `totals` table of `20261230183125_totals`,
-    /// which the totals flush writes and reads,
+    /// which the totals flush writes and reads, the `JOB_KIND_INTERACTION_DEADLINE` kind that
+    /// `20270102142449_interaction_deadline_kind` admits without a work item,
     /// the jobs' statuses stored by their
     /// generated `job/v1` names, and the
     /// migrations ledger's rows of `20261205103737_attempt_outcome_names` and
