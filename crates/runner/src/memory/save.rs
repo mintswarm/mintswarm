@@ -44,14 +44,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use mintswarm_config::RunnerConfig;
 use mintswarm_domain::hosting::{GitHost, Host, RemoteRepository};
 use mintswarm_domain::ids::RevId;
+use mintswarm_domain::memory::{Created, Memory, Provenance, Scope};
 use mintswarm_domain::vcs::{BranchName, Identity, RepoPath, Token as VcsToken};
 use mintswarm_github::Token;
 use mintswarm_proto::runner::v1::credential_request::Binding;
 use mintswarm_proto::runner::v1::{MemoryStoreLocation, OpenPullRequestBinding, PushBinding};
+use mintswarm_rules::memory::check::{self, Refusal};
+use mintswarm_rules::memory::{path_for, slug_from_title, write};
 
-use super::check::{self, Refusal};
 use super::store::{StoreClone, StoreCloneError, memory_store_request};
-use super::{Created, Memory, Provenance, Scope, path_for, slug_from_title, write};
 use crate::corpus::stored::sha256_hex;
 use crate::daemon::session::{CredentialError, Session};
 use crate::exec::git::{BranchPush, FileChange, GitError, GitStore};
@@ -270,6 +271,7 @@ fn pr_body(memory: &Memory, path: &str) -> String {
     let provenance = match &memory.provenance {
         Provenance::Session => "the session".to_owned(),
         Provenance::Job { job, step, pin } => format!("job `{job}`, step `{step}`, pin `{pin}`"),
+        Provenance::Person { login } => format!("the person `{login}`"),
     };
     format!(
         "Adds the memory `{path}`.\n\n- Applies when: {}\n- Provenance: {provenance}\n- Created: {}\n",

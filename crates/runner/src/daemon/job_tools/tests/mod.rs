@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex};
 
 use mintswarm_config::load_runner_config;
 use mintswarm_domain::hosting::GitHost;
+use mintswarm_domain::memory::Scope;
 use mintswarm_github::GITHUB_API;
 use mintswarm_github::test_fixtures::responder::Responder;
 use mintswarm_proto::fakes::plane::RunningFakePlane;
@@ -35,7 +36,6 @@ use crate::daemon::session::Facts;
 use crate::exec::git::GitHostSettings;
 use crate::exec::git::tests::tls::TlsGitServer;
 use crate::exec::store::{OutboxMode, Store, SystemClock};
-use crate::memory::Scope;
 use crate::memory::save::PullRequestHost;
 use crate::memory::store::StoreClone;
 use crate::memory::tests::{BOUND, Log, Source, clone_in, connected, memory, plane};

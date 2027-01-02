@@ -39,6 +39,7 @@ pub mod item_graph;
 pub mod key_store;
 pub mod landing_kinds;
 pub mod markup;
+pub mod memory;
 pub mod names;
 pub mod ownership;
 pub mod permissions;

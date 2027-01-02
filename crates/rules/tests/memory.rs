@@ -9,10 +9,10 @@
 
 use std::collections::BTreeSet;
 
-use mintswarm_runner::memory::check::{Reason, Refusal, check, rules};
-use mintswarm_runner::memory::{
-    Created, Memory, MemoryParseError, Provenance, Scope, parse, path_for, scope_path_matches,
-    slug_from_title, write,
+use mintswarm_domain::memory::{Created, Memory, Provenance, Scope};
+use mintswarm_rules::memory::check::{Reason, Refusal, check, rules};
+use mintswarm_rules::memory::{
+    MemoryParseError, parse, path_for, scope_path_matches, slug_from_title, write,
 };
 
 /// `2026-12-07T10:00:00Z`.
@@ -557,6 +557,7 @@ fn rule_table() {
         ("private-key", Reason::Secret),
         ("aws-key-id", Reason::Secret),
         ("absolute-path", Reason::Secret),
+        ("internal-host", Reason::Secret),
     ]
     .iter()
     .zip(rules())
@@ -565,8 +566,8 @@ fn rule_table() {
         row.0
     })
     .collect();
-    assert_eq!(rules().count(), 10);
-    assert_eq!(tested.len(), 10);
+    assert_eq!(rules().count(), 11);
+    assert_eq!(tested.len(), 11);
     assert_eq!(Reason::Format.as_str(), "format");
     assert_eq!(Reason::Scope.as_str(), "scope");
     assert_eq!(Reason::Secret.as_str(), "secret");
