@@ -185,7 +185,7 @@ pub fn settings_client_secret(name: &SecretRef) -> bool {
 pub struct InstallationContent {
     /// `providers`: further login providers by id, in the grammar of `providers` in
     /// `mintswarm.yaml`, except that an oidc entry's `client_secret` must name an entry under
-    /// [`SETTINGS_CLIENT_SECRET_PREFIX`]; empty when absent.
+    /// [`SETTINGS_CLIENT_SECRET_PREFIX`] and no entry is a proxy provider; empty when absent.
     pub providers: BTreeMap<ProviderId, ProviderSettings>,
 }
 
@@ -197,10 +197,11 @@ pub struct InstallationContent {
 /// host, the same repository ignoring ASCII case, the same ref and the same path. The message
 /// names `found` and its home. Then the text is parsed, a null document reading as an empty
 /// mapping, checked against the home table, a misplaced or unknown key being refused at the key,
-/// and its `providers` parsed as `mintswarm.yaml`'s are, except that an oidc entry's
-/// `client_secret` must name an entry under [`SETTINGS_CLIENT_SECRET_PREFIX`]: the first that
-/// does not is refused at `providers.<id>.client_secret`, with a message that never holds the
-/// name.
+/// and its `providers` parsed as `mintswarm.yaml`'s are, except that `kind: proxy` is refused at
+/// `providers.<id>.kind`, since trusted proxy addresses are the host's setting, and an oidc
+/// entry's `client_secret` must name an entry under [`SETTINGS_CLIENT_SECRET_PREFIX`]: the first
+/// that does not is refused at `providers.<id>.client_secret`, with a message that never holds
+/// the name.
 ///
 /// [`PlaneConfig::config_settings_location`]: crate::PlaneConfig::config_settings_location
 pub fn read_installation(
@@ -235,7 +236,7 @@ pub fn read_installation(
     })?;
     let providers = match value.get("providers") {
         None | Some(Value::Null) => BTreeMap::new(),
-        Some(value) => providers(value, &root.key("providers"))?,
+        Some(value) => providers(value, &root.key("providers"), ProvidersHome::Installation)?,
     };
     for (id, provider) in &providers {
         if let ProviderKind::Oidc(OidcSettings {
@@ -302,6 +303,138 @@ pub enum ProviderKind {
     Oidc(OidcSettings),
     /// `token`: sign-in with a token.
     Token,
+    /// `proxy`: sign-in in a browser from a header that trusted proxies set. Only
+    /// `mintswarm.yaml` defines one; the installation document refuses it.
+    Proxy(ProxySettings),
+}
+
+/// The header names a proxy provider refuses: the headers the plane reads itself, and the
+/// forwarding headers, which carry a client-address assertion that proxies append to rather
+/// than a person's identity.
+const REFUSED_PROXY_HEADERS: [&str; 10] = [
+    "authorization",
+    "cookie",
+    "host",
+    "origin",
+    "content-type",
+    "x-mintswarm-client",
+    "x-mintswarm-csrf",
+    "forwarded",
+    "x-forwarded-for",
+    "x-real-ip",
+];
+
+/// The prefix of the internal metadata a proxy provider's trusted value is passed on under; a
+/// proxy provider's header never starts with it.
+pub const PROXY_METADATA_PREFIX: &str = "x-mintswarm-proxy-";
+
+/// What a proxy provider takes: the header its trusted proxies set, and their addresses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProxySettings {
+    /// `header`: the header name, lowercased, a gRPC text metadata key.
+    pub header: String,
+    /// `trusted_proxies`: the addresses and ranges the header is read from, never empty.
+    pub trusted_proxies: Vec<TrustedProxy>,
+}
+
+impl ProxySettings {
+    /// Whether `peer` is a trusted proxy address; an IPv4-mapped IPv6 address counts as its
+    /// IPv4 address.
+    #[must_use]
+    pub fn trusts(&self, peer: IpAddr) -> bool {
+        let peer = peer.to_canonical();
+        self.trusted_proxies
+            .iter()
+            .any(|proxy| proxy.contains(peer))
+    }
+
+    /// The one value rule: the subject the header's `values` give for a request from `peer`.
+    ///
+    /// It is the value only when `peer` is present and trusted, there is exactly one value, the
+    /// value is non-empty, every byte is visible ASCII or a space (0x20 to 0x7E), and neither
+    /// the first nor the last byte is a space. Otherwise it is nothing, as if the header were
+    /// absent. Every such value is one gRPC text metadata can carry.
+    #[must_use]
+    pub fn subject(&self, peer: Option<IpAddr>, values: &[&[u8]]) -> Option<String> {
+        if !peer.is_some_and(|peer| self.trusts(peer)) {
+            return None;
+        }
+        let [value] = values else {
+            return None;
+        };
+        let (first, last) = (value.first()?, value.last()?);
+        if *first == b' ' || *last == b' ' || !value.iter().all(|byte| (0x20..=0x7e).contains(byte))
+        {
+            return None;
+        }
+        String::from_utf8(value.to_vec()).ok()
+    }
+}
+
+/// A trusted proxy address: an address and a prefix length, a bare address being a full-length
+/// prefix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrustedProxy {
+    /// The range's address, IPv4-mapped IPv6 ranges kept as IPv4.
+    pub address: IpAddr,
+    /// The prefix length, at most 32 for IPv4 and 128 for IPv6.
+    pub prefix: u8,
+}
+
+impl TrustedProxy {
+    /// `text`, an IP address or a CIDR range such as `172.30.87.0/24` or `fd00::/8`, or `None`
+    /// when it is neither.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        let (address, prefix) = match text.split_once('/') {
+            Some((address, prefix)) => {
+                if prefix.is_empty() || !prefix.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return None;
+                }
+                (
+                    address.parse::<IpAddr>().ok()?,
+                    Some(prefix.parse::<u8>().ok()?),
+                )
+            }
+            None => (text.parse::<IpAddr>().ok()?, None),
+        };
+        let width = if address.is_ipv4() { 32 } else { 128 };
+        let prefix = prefix.unwrap_or(width);
+        if prefix > width {
+            return None;
+        }
+        // An IPv4-mapped range whose prefix covers the mapping is the IPv4 range it maps.
+        match address {
+            IpAddr::V6(v6) if prefix >= 96 => match v6.to_ipv4_mapped() {
+                Some(v4) => Some(Self {
+                    address: IpAddr::V4(v4),
+                    prefix: prefix - 96,
+                }),
+                None => Some(Self { address, prefix }),
+            },
+            _ => Some(Self { address, prefix }),
+        }
+    }
+
+    /// Whether the range holds `peer`, an address already canonical.
+    #[must_use]
+    pub fn contains(&self, peer: IpAddr) -> bool {
+        match (self.address, peer) {
+            (IpAddr::V4(range), IpAddr::V4(peer)) => {
+                let mask = u32::MAX
+                    .checked_shl(32 - u32::from(self.prefix))
+                    .unwrap_or(0);
+                u32::from(range) & mask == u32::from(peer) & mask
+            }
+            (IpAddr::V6(range), IpAddr::V6(peer)) => {
+                let mask = u128::MAX
+                    .checked_shl(128 - u32::from(self.prefix))
+                    .unwrap_or(0);
+                u128::from(range) & mask == u128::from(peer) & mask
+            }
+            _ => false,
+        }
+    }
 }
 
 /// What an oidc provider takes: its issuer, its client at that issuer and its claim rule.
@@ -402,7 +535,7 @@ pub(crate) fn installation_sections(
     };
     let providers = match map.get("providers") {
         None | Some(Value::Null) => BTreeMap::new(),
-        Some(value) => providers(value, &root.key("providers"))?,
+        Some(value) => providers(value, &root.key("providers"), ProvidersHome::Plane)?,
     };
     let bootstrap_operators = match map.get("bootstrap_operators") {
         None | Some(Value::Null) => Vec::new(),
@@ -651,10 +784,26 @@ fn config_repository(
     }
 }
 
-/// The `providers` mapping at `path`, keyed by provider id.
-fn providers(value: &Value, path: &Path) -> Result<BTreeMap<ProviderId, ProviderSettings>, Error> {
+/// Where a `providers` mapping is read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProvidersHome {
+    /// `mintswarm.yaml`, which takes every kind.
+    Plane,
+    /// The installation document, which refuses `kind: proxy`: trusting a proxy address is the
+    /// host's setting.
+    Installation,
+}
+
+/// The `providers` mapping at `path`, keyed by provider id. A second proxy provider reading the
+/// header another one reads is refused at its `header`.
+fn providers(
+    value: &Value,
+    path: &Path,
+    home: ProvidersHome,
+) -> Result<BTreeMap<ProviderId, ProviderSettings>, Error> {
     let map = mapping(value, path)?;
     let mut providers = BTreeMap::new();
+    let mut headers: Vec<String> = Vec::new();
     for (id, entry) in map {
         let entry_path = path.key(id);
         if id.is_empty() {
@@ -663,7 +812,27 @@ fn providers(value: &Value, path: &Path) -> Result<BTreeMap<ProviderId, Provider
                 "a provider id must not be empty",
             ));
         }
-        providers.insert(ProviderId(id.clone()), provider(entry, &entry_path)?);
+        if home == ProvidersHome::Installation
+            && entry.get("kind").and_then(Value::as_str) == Some("proxy")
+        {
+            return Err(Error::schema(
+                &entry_path.key("kind"),
+                format!(
+                    "a proxy provider is defined only in mintswarm.yaml, never in {INSTALLATION_FILE}: its trusted proxy addresses are the host's setting"
+                ),
+            ));
+        }
+        let provider = provider(entry, &entry_path)?;
+        if let ProviderKind::Proxy(proxy) = &provider.kind {
+            if headers.contains(&proxy.header) {
+                return Err(Error::schema(
+                    &entry_path.key("header"),
+                    "another proxy provider reads this header, and each proxy provider's header is its own",
+                ));
+            }
+            headers.push(proxy.header.clone());
+        }
+        providers.insert(ProviderId(id.clone()), provider);
     }
     Ok(providers)
 }
@@ -673,10 +842,17 @@ fn provider(value: &Value, path: &Path) -> Result<ProviderSettings, Error> {
     let map = mapping(value, path)?;
     let kind_path = path.key("kind");
     let kind = match map.get("kind") {
-        Some(Value::String(kind)) if ["github", "oidc", "token"].contains(&kind.as_str()) => {
+        Some(Value::String(kind))
+            if ["github", "oidc", "token", "proxy"].contains(&kind.as_str()) =>
+        {
             kind.as_str()
         }
-        Some(_) => return Err(Error::schema(&kind_path, "must be github, oidc or token")),
+        Some(_) => {
+            return Err(Error::schema(
+                &kind_path,
+                "must be github, oidc, token or proxy",
+            ));
+        }
         None => return Err(Error::schema(&kind_path, "is missing")),
     };
     let kind = match kind {
@@ -689,6 +865,7 @@ fn provider(value: &Value, path: &Path) -> Result<ProviderSettings, Error> {
             ProviderKind::GitHub(admission_rule(admission, &admission_path)?)
         }
         "oidc" => ProviderKind::Oidc(oidc(map, path)?),
+        "proxy" => ProviderKind::Proxy(proxy(map, path)?),
         _ => {
             only_keys(map, path, &["kind", "session_limits"])?;
             ProviderKind::Token
@@ -702,6 +879,80 @@ fn provider(value: &Value, path: &Path) -> Result<ProviderSettings, Error> {
         kind,
         session_limits,
     })
+}
+
+/// What the proxy `providers` entry `map` at `path` takes: `header`, a gRPC text metadata key
+/// that is neither one the plane reads itself nor a forwarding header, and `trusted_proxies`, a
+/// non-empty list of IP addresses or CIDR ranges.
+fn proxy(map: &Map<String, Value>, path: &Path) -> Result<ProxySettings, Error> {
+    only_keys(
+        map,
+        path,
+        &["kind", "header", "trusted_proxies", "session_limits"],
+    )?;
+    let header_path = path.key("header");
+    let header = match map.get("header") {
+        None | Some(Value::Null) => return Err(Error::schema(&header_path, "is missing")),
+        Some(Value::String(header)) => proxy_header(header, &header_path)?,
+        Some(_) => return Err(Error::schema(&header_path, "must be a header name")),
+    };
+    let trusted_path = path.key("trusted_proxies");
+    let items = match map.get("trusted_proxies") {
+        None | Some(Value::Null) => &Vec::new(),
+        Some(value) => sequence(value, &trusted_path)?,
+    };
+    if items.is_empty() {
+        return Err(Error::schema(
+            &trusted_path,
+            "must list at least one trusted proxy address: a proxy provider trusts its header only from them",
+        ));
+    }
+    let trusted_proxies = items
+        .iter()
+        .enumerate()
+        .map(|(index, item)| {
+            item.as_str().and_then(TrustedProxy::parse).ok_or_else(|| {
+                Error::schema(
+                    &trusted_path.index(index),
+                    "must be an IP address or a CIDR range, such as 172.30.87.2 or 10.0.0.0/8",
+                )
+            })
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(ProxySettings {
+        header,
+        trusted_proxies,
+    })
+}
+
+/// A proxy provider's `header` at `path`, lowercased: a gRPC text metadata key (digits,
+/// letters, `_`, `-` and `.`, not ending in `-bin`), not one of [`REFUSED_PROXY_HEADERS`] and
+/// not starting with `grpc-` or [`PROXY_METADATA_PREFIX`].
+fn proxy_header(text: &str, path: &Path) -> Result<String, Error> {
+    let header = text.to_ascii_lowercase();
+    let key = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.');
+    if header.is_empty() || !header.bytes().all(key) {
+        return Err(Error::schema(
+            path,
+            "must be a header name of digits, letters, '_', '-' and '.'",
+        ));
+    }
+    if header.ends_with("-bin") {
+        return Err(Error::schema(
+            path,
+            "must not end in -bin, which names binary gRPC metadata",
+        ));
+    }
+    if REFUSED_PROXY_HEADERS.contains(&header.as_str())
+        || header.starts_with("grpc-")
+        || header.starts_with(PROXY_METADATA_PREFIX)
+    {
+        return Err(Error::schema(
+            path,
+            "must not be a header the plane reads itself, a forwarding header, or one starting with grpc- or x-mintswarm-proxy-",
+        ));
+    }
+    Ok(header)
 }
 
 /// What the oidc `providers` entry `map` at `path` takes.

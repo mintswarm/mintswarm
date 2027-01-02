@@ -172,8 +172,9 @@ pub struct PlaneConfig {
     /// in.
     pub installation: InstallationSettings,
     /// `providers`: the login providers by id, empty when absent. Checked at load; `serve`
-    /// serves the token and github entries through `AuthService`, whose session check and login
-    /// providers read them, the github ones with the sign-in App's `client_id`.
+    /// serves them through `AuthService`, whose session check and login providers read them,
+    /// the github ones with the sign-in App's `client_id`, and its listeners read each proxy
+    /// entry's header only from its trusted proxy addresses.
     pub providers: BTreeMap<ProviderId, ProviderSettings>,
     /// `bootstrap_operators`: the people who may administer the plane before the config
     /// repository's owners do, in the file's order, empty when absent. Checked at load; the admin
@@ -441,7 +442,7 @@ struct Override {
 /// `AuthService` and the availability loader read `installation.admin_window`, and the
 /// accepted-state recompute reads `installation.ownership`'s policy.
 ///
-/// A `providers` entry is a mapping of `kind`, `github`, `oidc` or `token`, and
+/// A `providers` entry is a mapping of `kind`, `github`, `oidc`, `token` or `proxy`, and
 /// `session_limits`, a mapping of `idle` and `absolute`, each whole seconds above 0, the
 /// [`SessionLimits`] default for each one absent. A `github` entry also requires `admission`, a
 /// mapping of `organisations` and `logins` (non-empty lists of non-empty strings) and `role`
@@ -450,7 +451,13 @@ struct Override {
 /// fragment, kept as written), `client_id` (a non-empty string) and `admission.claims` (a
 /// non-empty mapping of claim names to non-empty lists of non-empty strings), and takes
 /// `client_secret` (a reference into the store of secrets) and `scopes` (a non-empty list of
-/// non-empty strings, asked for beside `openid`). A `bootstrap_operators` entry is `github:<user id>`, a
+/// non-empty strings, asked for beside `openid`). A `proxy` entry requires `header` (a gRPC text
+/// metadata key of digits, letters, `_`, `-` and `.`, lowercased, not ending in `-bin`, not a
+/// header the plane reads itself or a forwarding header, not starting with `grpc-` or
+/// `x-mintswarm-proxy-`, and read by no other proxy entry) and `trusted_proxies` (a non-empty
+/// list of IP addresses or CIDR ranges): a proxy entry without trusted proxy addresses is
+/// refused, so `serve`, which loads this document before it binds anything, does not start. A
+/// `bootstrap_operators` entry is `github:<user id>`, a
 /// positive decimal, `token:<name>`, a non-empty name, or `oidc:<issuer>#<subject>`, an `http` or
 /// `https` issuer and a non-empty subject split at the first `#`.
 ///

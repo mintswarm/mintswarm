@@ -8,13 +8,14 @@
 #![cfg(test)]
 
 use std::ffi::OsString;
+use std::net::IpAddr;
 use std::time::Duration;
 
 use mintswarm_config::{
     BootstrapOperator, ClaimRule, Error, FORWARDING_INSTRUCTIONS, GitHubAdmission,
     INSTALLATION_FILE, LISTEN_ENV, OidcSettings, OwnershipSettings, PlaneConfig, ProviderKind,
-    SETTINGS_CLIENT_SECRET_PREFIX, StatedRules, WEBHOOK_PATH, WEBHOOK_ROLES, installation_path,
-    load_plane_config, read_installation, webhook_path,
+    ProxySettings, SETTINGS_CLIENT_SECRET_PREFIX, StatedRules, TrustedProxy, WEBHOOK_PATH,
+    WEBHOOK_ROLES, installation_path, load_plane_config, read_installation, webhook_path,
 };
 use mintswarm_domain::auth::{
     AcceptancePolicy, DEFAULT_ABSOLUTE_LIMIT, DEFAULT_ADMIN_WINDOW, DEFAULT_IDLE_LIMIT,
@@ -461,7 +462,7 @@ fn a_github_admission_takes_organisations_and_logins_and_needs_one_rule() {
         "providers.gh.admission",
     );
     schema_error_at(
-        local("providers:\n  gh:\n    kind: proxy\n"),
+        local("providers:\n  gh:\n    kind: saml\n"),
         "providers.gh.kind",
     );
     schema_error_at(local("providers:\n  gh: {}\n"), "providers.gh.kind");
@@ -1109,4 +1110,228 @@ fn the_installation_path_is_under_the_settings_location() {
         installation_path(&location("o/s", "mintswarm-settings", "")),
         "installation.yaml"
     );
+}
+
+/// A local plane with one proxy provider `proxy` whose entry is `body`, each line indented under
+/// it.
+fn proxy_provider(body: &str) -> Result<PlaneConfig, Error> {
+    let mut entry = String::from("providers:\n  proxy:\n    kind: proxy\n");
+    for line in body.lines() {
+        entry.push_str("    ");
+        entry.push_str(line);
+        entry.push('\n');
+    }
+    local(&entry)
+}
+
+/// The settings of the one proxy provider of `config`.
+fn proxy_settings(config: &PlaneConfig) -> &ProxySettings {
+    match &config.providers[&ProviderId("proxy".to_owned())].kind {
+        ProviderKind::Proxy(settings) => settings,
+        other => panic!("not a proxy provider: {other:?}"),
+    }
+}
+
+fn ip(text: &str) -> IpAddr {
+    text.parse().expect("an address")
+}
+
+/// The providers entry of the compose proxy example, as `docker/compose.proxy.yaml`'s header
+/// comment and the server README give it.
+const COMPOSE_PROXY_EXAMPLE: &str = "installation:
+  public_origin: http://localhost:8080
+providers:
+  proxy:
+    kind: proxy
+    header: X-Forwarded-User
+    trusted_proxies: [172.30.87.2]
+";
+
+#[test]
+fn the_compose_proxy_example_loads_with_its_trusted_address() {
+    let config = local(COMPOSE_PROXY_EXAMPLE).expect("loads");
+    let settings = proxy_settings(&config);
+    assert_eq!(settings.header, "x-forwarded-user");
+    assert_eq!(
+        settings.trusted_proxies,
+        vec![TrustedProxy {
+            address: ip("172.30.87.2"),
+            prefix: 32,
+        }]
+    );
+    assert!(settings.trusts(ip("172.30.87.2")));
+    assert!(!settings.trusts(ip("172.30.87.3")));
+    assert_eq!(
+        config.providers[&ProviderId("proxy".to_owned())].session_limits,
+        SessionLimits::default()
+    );
+}
+
+#[test]
+fn a_proxy_provider_without_trusted_proxy_addresses_is_refused() {
+    for trusted in ["", "trusted_proxies: ~\n", "trusted_proxies: []\n"] {
+        let error = schema_error_at(
+            proxy_provider(&format!("header: x-user\n{trusted}")),
+            "providers.proxy.trusted_proxies",
+        );
+        assert!(error.message().contains("trusted proxy address"), "{error}");
+    }
+    schema_error_at(
+        proxy_provider("header: x-user\ntrusted_proxies: 10.0.0.1\n"),
+        "providers.proxy.trusted_proxies",
+    );
+    for bad in [
+        "nowhere",
+        "10.0.0.0/33",
+        "fd00::/129",
+        "10.0.0.0/",
+        "10.0.0.0/+8",
+        "''",
+    ] {
+        schema_error_at(
+            proxy_provider(&format!(
+                "header: x-user\ntrusted_proxies: [10.0.0.1, {bad}]\n"
+            )),
+            "providers.proxy.trusted_proxies[1]",
+        );
+    }
+}
+
+#[test]
+fn a_proxy_provider_refuses_a_missing_or_unfit_header() {
+    const TRUSTED: &str = "trusted_proxies: [10.0.0.1]";
+    schema_error_at(proxy_provider(TRUSTED), "providers.proxy.header");
+    for header in [
+        "''",
+        "'x-user!'",
+        "'x user'",
+        "'x_user:a'",
+        "x-user-bin",
+        "Authorization",
+        "cookie",
+        "host",
+        "origin",
+        "content-type",
+        "x-mintswarm-client",
+        "x-mintswarm-csrf",
+        "forwarded",
+        "X-Forwarded-For",
+        "x-real-ip",
+        "grpc-user",
+        "x-mintswarm-proxy-user",
+        "[x-user]",
+    ] {
+        schema_error_at(
+            proxy_provider(&format!("header: {header}\n{TRUSTED}\n")),
+            "providers.proxy.header",
+        );
+    }
+    schema_error_at(
+        proxy_provider(&format!("header: x-user\n{TRUSTED}\nadmission: {{}}\n")),
+        "providers.proxy.admission",
+    );
+}
+
+#[test]
+fn two_proxy_providers_may_not_read_one_header() {
+    let error = schema_error_at(
+        local(
+            "providers:\n  a:\n    kind: proxy\n    header: X-User\n    trusted_proxies: [10.0.0.1]\n  b:\n    kind: proxy\n    header: x-user\n    trusted_proxies: [10.0.0.2]\n",
+        ),
+        "providers.b.header",
+    );
+    assert!(
+        error.message().contains("another proxy provider"),
+        "{error}"
+    );
+    local(
+        "providers:\n  a:\n    kind: proxy\n    header: x-user\n    trusted_proxies: [10.0.0.1]\n  b:\n    kind: proxy\n    header: x-person\n    trusted_proxies: [10.0.0.2]\n",
+    )
+    .expect("two headers load");
+}
+
+#[test]
+fn a_proxy_provider_trusts_its_ranges_and_mapped_addresses() {
+    let config = proxy_provider(
+        "header: x-user\ntrusted_proxies: [172.30.87.0/24, 'fd00:1::/32', '::ffff:10.1.2.3', 192.0.2.9/0]\n",
+    )
+    .expect("loads");
+    let settings = proxy_settings(&config);
+    assert_eq!(
+        settings.trusted_proxies[2],
+        TrustedProxy {
+            address: ip("10.1.2.3"),
+            prefix: 32,
+        }
+    );
+    for trusted in [
+        "172.30.87.2",
+        "172.30.87.255",
+        "::ffff:172.30.87.2",
+        "fd00:1::5",
+        "fd00:1:ffff::1",
+        "10.1.2.3",
+        "::ffff:10.1.2.3",
+        // A /0 range holds every IPv4 address.
+        "203.0.113.1",
+    ] {
+        assert!(settings.trusts(ip(trusted)), "{trusted}");
+    }
+    for untrusted in ["fd00:2::1", "::1", "fe80::1"] {
+        assert!(!settings.trusts(ip(untrusted)), "{untrusted}");
+    }
+
+    let narrow =
+        proxy_provider("header: x-user\ntrusted_proxies: [172.30.87.0/24]\n").expect("loads");
+    let settings = proxy_settings(&narrow);
+    assert!(!settings.trusts(ip("172.30.88.1")));
+    assert!(!settings.trusts(ip("::ffff:172.30.88.1")));
+    assert_eq!(settings.subject(None, &[b"alice"]), None);
+}
+
+#[test]
+fn the_value_rule_takes_one_visible_ascii_value_from_a_trusted_peer() {
+    let config = local(COMPOSE_PROXY_EXAMPLE).expect("loads");
+    let settings = proxy_settings(&config);
+    let trusted = Some(ip("172.30.87.2"));
+    assert_eq!(
+        settings.subject(trusted, &[b"alice"]),
+        Some("alice".to_owned())
+    );
+    assert_eq!(
+        settings.subject(trusted, &[b"Alice Smith <a@example.test>"]),
+        Some("Alice Smith <a@example.test>".to_owned())
+    );
+    assert_eq!(
+        settings.subject(Some(ip("::ffff:172.30.87.2")), &[b"alice"]),
+        Some("alice".to_owned())
+    );
+    assert_eq!(settings.subject(Some(ip("172.30.87.3")), &[b"alice"]), None);
+    assert_eq!(settings.subject(None, &[b"alice"]), None);
+    for values in [
+        &[][..],
+        &[&b"alice"[..], &b"alice"[..]][..],
+        &[&b""[..]][..],
+        &[&b" alice"[..]][..],
+        &[&b"alice "[..]][..],
+        &[&b"al\tice"[..]][..],
+        &["José".as_bytes()][..],
+        &[&b"al\x7fice"[..]][..],
+    ] {
+        assert_eq!(settings.subject(trusted, values), None, "{values:?}");
+    }
+}
+
+#[test]
+fn installation_yaml_refuses_a_proxy_provider() {
+    let home = location("o/s", "mintswarm-settings", "");
+    for entry in [
+        "providers:\n  proxy:\n    kind: proxy\n    header: x-user\n    trusted_proxies: [10.0.0.1]\n",
+        "providers:\n  proxy:\n    kind: proxy\n",
+    ] {
+        let error = read_installation(entry, &home, Some(&home)).expect_err("refused");
+        assert!(matches!(error, Error::Schema { .. }), "{error:?}");
+        assert_eq!(error.path(), "providers.proxy.kind", "{error}");
+        assert!(error.message().contains("mintswarm.yaml"), "{error}");
+    }
 }
