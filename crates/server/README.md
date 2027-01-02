@@ -1,6 +1,6 @@
 # mintswarm-server
 
-The control-plane server binary. `serve` runs the control plane, which receives the GitHub Apps' webhooks into its watch log, serves that log to watch clients and keeps each issue's `msw-state` in step from them, judges the approvals given on the tracker, merges the factory pull requests a person approved and, as the keeper, files the ticket drafts submitted through the Control API in each project's tracker repository; `state-sync` applies the `msw-state` rule once to the issues it is given, through a running `serve`; `approvals` judges the approvals of the issues and the pull requests it is given once, through a running `serve`, and `approvals commands` prints a package's Commands section; `migrate` applies its database migrations, and `migrate check` checks a branch's migration tree against its merge base without a database; `secret set` loads a file's bytes, such as an App's private key, as a new version of an entry in the SecretStore; `webhooks` receives the same webhooks and appends each verified delivery to a log file; `check` checks the plane's own files in the repository; `token` mints an installation token for one repository; `comment` posts a comment as the keeper; `assign` and `release` assign and release an issue's owner as the keeper; `request-review` requests a pull request's review from a covering set of its code owners as the keeper; `reclassify` re-types a split implementation issue as a plan, and checks a parent's type, as the keeper; `tool` runs the plane's jobs and built-ins for one subject, `tool file-tickets` filing an approved decomposition's children as the keeper, `tool land` landing a pull request as the keeper through the keeper's land operation, `tool close-issue` closing an issue a merged pull request delivered, or another issue replaced, as the keeper, and `tool settle-threads` resolving a pull request's settled review threads as the keeper before approval is asked; `cla rows`, `cla record` and `cla mark-evidence` move the plane's CLA records between its database and the files `tool cla check` reads and prints; `login-tokens create`, `login-tokens revoke`, `login-tokens remove` and `login-tokens list` manage the static login tokens of the plane's token login providers; `confirm` confirms an administration action on the plane's host with a one-time code; `project setup settings` fills in a project setup file's settings location and writes the default repository settings documents, after reading each code repository's fork status with the operator's own token; `project setup memories` creates the memory store branch as the bee and protects it with two rulesets made as the envoy's signed-in user; `project setup landing` requires `mintswarm/landing` and the always-run CI checks on a repository's work branch through a ruleset made as the envoy's signed-in user; and `project fields setup`, `project fields check` and `project fields status` create a tracker's missing issue fields and options, check its field roles and its settings location, and print its field roles' states, with the operator's own token.
+The control-plane server binary. `serve` runs the control plane, which receives the GitHub Apps' webhooks into its watch log, serves that log to watch clients and keeps each issue's `msw-state` in step from them, judges the approvals given on the tracker, merges the factory pull requests a person approved and, as the keeper, files the ticket drafts submitted through the Control API in each project's tracker repository; `state-sync` applies the `msw-state` rule once to the issues it is given, through a running `serve`; `approvals` judges the approvals of the issues and the pull requests it is given once, through a running `serve`, and `approvals commands` prints a package's Commands section; `migrate` applies its database migrations, and `migrate check` checks a branch's migration tree against its merge base without a database; `secret set` loads a file's bytes, such as an App's private key, as a new version of an entry in the SecretStore; `webhooks` receives the same webhooks and appends each verified delivery to a log file; `check` checks the plane's own files in the repository; `token` mints an installation token for one repository; `comment` posts a comment as the keeper; `assign` and `release` assign and release an issue's owner as the keeper; `request-review` requests a pull request's review from a covering set of its code owners as the keeper; `reclassify` re-types a split implementation issue as a plan, and checks a parent's type, as the keeper; `tool` runs the plane's jobs and built-ins for one subject, `tool file-tickets` filing an approved decomposition's children as the keeper, `tool land` landing a pull request as the keeper through the keeper's land operation, `tool close-issue` closing an issue a merged pull request delivered, or another issue replaced, as the keeper, `tool settle-threads` resolving a pull request's settled review threads as the keeper before approval is asked, and `tool tag-release` tagging a release on a commit of the work branch as the keeper; `cla rows`, `cla record` and `cla mark-evidence` move the plane's CLA records between its database and the files `tool cla check` reads and prints; `login-tokens create`, `login-tokens revoke`, `login-tokens remove` and `login-tokens list` manage the static login tokens of the plane's token login providers; `confirm` confirms an administration action on the plane's host with a one-time code; `project setup settings` fills in a project setup file's settings location and writes the default repository settings documents, after reading each code repository's fork status with the operator's own token; `project setup memories` creates the memory store branch as the bee and protects it with two rulesets made as the envoy's signed-in user; `project setup landing` requires `mintswarm/landing` and the always-run CI checks on a repository's work branch through a ruleset made as the envoy's signed-in user; and `project fields setup`, `project fields check` and `project fields status` create a tracker's missing issue fields and options, check its field roles and its settings location, and print its field roles' states, with the operator's own token.
 
 ## Running the control plane
 
@@ -88,7 +88,7 @@ Every subcommand writes each warning and error its code raises to stderr as one 
 - The `file` key store gives one warning at each read of a key.
 - A 5xx answer over HTTP JSON also gives a line whose target starts with `tower_http`, beside the warning that says what failed.
 - `serve` gives one warning at start, when a provider of kind `github` or `oidc` is configured and `installation.public_origin` is `http` on a host that is not a loopback address: it names `installation.public_origin` and says web sign-in needs `https`, since browsers drop the edge's `Secure` cookies there.
-- `serve` gives one warning at start, after its `listening on` and `serving the API on` lines, when `installation.public_origin` is a loopback address and an App role has no `installation.webhook_url`: it names the roles and points to [forwarding GitHub webhooks to a local plane](../../docs/architecture/authentication.md#forwarding-github-webhooks-to-a-local-plane).
+- `serve` gives one warning at start, after its `listening on` and `serving the API on` lines, when `installation.public_origin` is a loopback address and an App role has no `installation.webhook_url`: it names the roles and points to [forwarding GitHub webhooks to a local plane](../../docs/architecture/authentication.md#forwarding-github-webhooks-to-a-local-plane). It reflects only whether `installation.webhook_url` is set, not whether the App's hook was updated; [`setup apps webhook --check`](#setting-and-checking-an-apps-webhook-with-setup-apps-webhook) says that.
 
 ### The settings
 
@@ -186,7 +186,7 @@ apps:                           # optional: the installation's GitHub Apps by ro
     id: 103
     client_id: Iv23liAcme       # optional, sign-in only: the App's OAuth client id, which a github provider's device flow needs
     client_secret: envoy-client # optional, sign-in only: the SecretStore entry holding its client secret
-    private_key: envoy-key      # optional here: kept only for the App's own hook configuration (#663); nothing in serve reads it
+    private_key: envoy-key      # optional here: kept only for the App's own hook configuration (see setup apps webhook below); nothing in serve reads it
 secret_store:                   # required: the settings serve opens the SecretStore with, at start
   key:                          # required unless MINTSWARM_SECRET_STORE_KEY gives the key: the key-store entry holding the store's key
     store: file                 # required: keychain, secret-service, pass, systemd-creds or file
@@ -502,6 +502,27 @@ jq -c '{permissions, events}' answer.json | mintswarm-server setup app-fields di
 
 `setup app-fields` prints, one per line, the fields the `manifest invalid` and `permissions differ` reports list, from the same Rust checks, so such a tool never words or computes them itself. `manifest` gives the fields a manifest whose redirect a loopback listener takes is refused for: the name, the URLs and the hook as `setup apps` checks them, a `redirect_url` of `http://127.0.0.1:PORT/` with PORT from 1024 to 65535, and `public` false. `differences` reads an App record's `permissions` and `events` as JSON on stdin, and nothing else of the answer need be given, and prints those that differ from the manifest's `default_permissions` and `default_events`. It exits 0 with the fields, none when it passes, 3 when the record lists them in another shape (`permissions uncompared`), and 2 with one `mintswarm-server setup app-fields: ` line for a manifest or record that is not JSON of the expected shape.
 
+## Setting and checking an App's webhook with `setup apps webhook`
+
+```sh
+mintswarm-server setup apps webhook --config mintswarm.yaml [--role bee|keeper|sign-in] [--check]
+```
+
+It sets or changes an existing App's own webhook, its URL and its secret, without recreating the App: the other way to do the last step of [forwarding webhooks to a local plane](../../docs/architecture/authentication.md#forwarding-github-webhooks-to-a-local-plane), beside the by-hand update in the App's settings. It acts on the App `--role` names, or on every role with an `apps` entry, and prints a line for each role it skips. Each App's call is signed with that App's own JWT, from the key its `private_key` names in the SecretStore. The whole file must load, with the same overrides as `serve`, `MINTSWARM_SECRET_STORE_KEY` among them. The file is only read.
+
+- **The refusals.** Before it contacts GitHub at all, it refuses, with exit 2: settings that do not load, a loopback `installation.webhook_url` among them, named by its key; a role without a webhook URL, naming its `installation.webhook_url` key (`envoy` for the sign-in App); a role without `webhook_secret`, naming `apps.<role>.webhook_secret`, for a write; `--role sign-in` when `apps.sign-in` has no `private_key` (without `--role` that App is skipped); and a store entry with no version, an empty one, or a key that does not sign an App JWT, naming its settings key. The store is read in a transaction that is rolled back, and no migration runs.
+- **The write.** It sends `PATCH /app/hook/config` with the role's webhook URL and the webhook secret stored for the App, which `setup apps` generated when GitHub sent none. GitHub's API cannot mark a webhook active, so it then prints the one manual step: tick **Active** under **Webhook** in the App's settings on GitHub.
+- **The check.** With `--check` it only reads `GET /app/hook/config`, and prints, per App, whether the hook's URL matches, differs from or is not set against `installation.webhook_url`. It says that GitHub does not report whether the hook is active, and that the secret is masked, so it is not compared. It writes nothing to GitHub, the SecretStore or the settings. `serve`'s start-up warning says only whether `installation.webhook_url` is set, not whether the App's hook was updated; this check says that.
+
+No line holds a URL, a secret, a key or a JWT. A GitHub failure names the endpoint and its status, and the run goes on to the next App. It exits 0 when every App was set, or matches under `--check`, 2 for a refusal before GitHub, and 1 for a GitHub failure or a hook that does not match. Under [compose](#running-it-with-compose), run it on the `setup` service with its entrypoint replaced:
+
+```sh
+docker compose -f docker/compose.yaml run --rm --entrypoint mintswarm-server setup \
+  setup apps webhook --config /home/msw/.config/mintswarm/mintswarm.yaml --check
+```
+
+[Setting an App's webhook](../../docs/architecture/authentication.md#setting-an-apps-webhook-setup-apps-webhook) gives the order and R22's finding on the hook-config endpoints.
+
 ## Choosing the ownership policy with `setup ownership`
 
 ```sh
@@ -800,7 +821,7 @@ On success `assign` prints each login assigned and a newline on stdout, and `rel
 
 ## The record options
 
-Every keeper command (`comment`, `assign`, `release`, `pr snapshot|close|reopen`, `label add|remove`, `check-run`, `workflow-runs approve`, `review post`, `request-review`, `reclassify split|check-parent`, and `tool file-tickets`, `land`, `settle-threads` and `close-issue`) writes to a repository only when the project records name it, and never to a source tracker (`docs/architecture/projects.md`, "Tracker handles"). Each takes exactly one of two options, as `token` does; giving both is a usage error, exit 2:
+Every keeper command (`comment`, `assign`, `release`, `pr snapshot|close|reopen`, `label add|remove`, `check-run`, `workflow-runs approve`, `review post`, `request-review`, `reclassify split|check-parent`, and `tool file-tickets`, `land`, `settle-threads`, `close-issue` and `tag-release`) writes to a repository only when the project records name it, and never to a source tracker (`docs/architecture/projects.md`, "Tracker handles"). Each takes exactly one of two options, as `token` does; giving both is a usage error, exit 2:
 
 - `--project-setup PATH`: one project setup file, such as `.mintswarm/dogfood/project-setup.yaml`, read as `load_project_setup` reads it, and its project record.
 - `--config PATH`: the plane's `mintswarm.yaml`: the `projects` it holds, and the trackers its `database` holds in `project_trackers`, each with its role. The store is read once, waiting at most 30 s for the connection and the answer.
@@ -1128,6 +1149,55 @@ Neither the token, the App JWT nor any part of the private key appears on stdout
 - `2`: a bad argument, records that refuse the repository as [the record options](#the-record-options) say, an unusable setup file, a repository the setup file does not name, or a keeper config refused before any request. Nothing is sent.
 
 Every exit but `0` prints nothing on stdout and one `mintswarm-server tool close-issue: ` line on stderr.
+
+### Tagging a release as the keeper: `tool tag-release`
+
+```sh
+mintswarm-server tool tag-release TAG --commit SHA --issue N --repo OWNER/NAME (--config PATH | --project-setup PATH) --setup FILE --record-url URL
+```
+
+It runs the keeper's release tag (`mintswarm_core::keeper::release_tag`), as the keeper of the config `MSW_KEEPER_CONFIG` names: the annotated tag `TAG` on commit `SHA` of the work branch. The session runs it after it posts a keeper Q&A record of the maintainer's request to tag a release or a pre-release.
+
+- `TAG`: the tag, `vX.Y.Z` or `vX.Y.Z-PRE`: `v` and a SemVer version, numeric parts with no leading zeros, an optional pre-release of dot-separated identifiers of `[0-9A-Za-z-]`, and no build metadata.
+- `--commit SHA`: the commit to tag, a full commit id.
+- `--issue N`: the issue the result note is posted on, 1 or more, such as the release's version issue.
+- `--repo OWNER/NAME`: the repository to tag.
+- `--config PATH` or `--project-setup PATH`, exactly one of them: the [record options](#the-record-options), the project records the repository is checked against before anything is sent.
+- `--setup FILE`: the project setup file the work branch of `OWNER/NAME` is read from, as for `tool close-issue`.
+- `--record-url URL`: the keeper's Q&A record of the maintainer's request, `https://github.com/OWNER/NAME/issues/M#issuecomment-ID` or `https://github.com/OWNER/NAME/pull/M#issuecomment-ID`, in `OWNER/NAME`, on `N` or on another item.
+
+Before anything is minted it checks the arguments and reads the work branch. It then builds the keeper's client once the records resolve the repository: the keeper's config is checked first, as the other keeper subcommands do, and the bee configs are then read only for the client's own logins, a missing or unloadable one skipped and refusing nothing. It then checks, in this order, and writes nothing until every check holds:
+
+1. The record: the comment of the URL's id must be at that URL, by the keeper, with the steer marker on a line of its own.
+2. Issue `N` must exist.
+3. The tag must not exist, lightweight or annotated, even on `SHA`; the refusal names the commit it marks.
+4. `SHA` must be on the work branch: the branch's head is `SHA` or descends from it. A commit GitHub does not show, and one that shares no history with the head, are refused too.
+5. The root `Cargo.toml` at `SHA` must have a `[workspace.package] version` equal to `TAG` without its `v`.
+
+It then creates the tag object, whose message is `TAG` and which names no tagger, so GitHub records the keeper's App, and the ref `refs/tags/TAG` pointing at it; a lost answer on the ref is settled by reading the ref back. Creating the ref starts the release workflow, `.github/workflows/release.yml`, which then waits on the `release` environment's approval. It then posts a keeper note on `N`, keyed by `<!-- mintswarm: release tagged -->` after the note marker, citing the tag, the commit, the work branch, the tag object and the record. A run again after the tag landed is refused as an existing tag.
+
+It prints:
+
+```text
+tagged: TAG on SHA
+tag: <the tag object>
+comment: <the note's URL>
+```
+
+The tokens are minted in process from the keeper's config, and an inherited `MSW_TOKEN` is never read:
+
+- the record and issue reads mint the issues-read set: `issues` and `metadata` read (`GitHubTracker::issue_read_permissions`);
+- the tag, branch, comparison and `Cargo.toml` reads mint `contents` and `metadata` read (`GitHubRepoReads::permissions`);
+- the tag object and its ref mint `contents` write and `metadata` read (`GitDataWrites::permissions`);
+- the note mints the keeper's write set, `issues` and `pull_requests` write and `metadata` read (`KeeperClient::write_permissions`).
+
+Neither the token, the App JWT nor any part of the private key appears on stdout or stderr. Exit codes:
+
+- `0`: tagged.
+- `1`: a check refused, one `mintswarm-server tool tag-release: refused: ` line on stderr; reaching GitHub failed or GitHub refused; or the note failed after the tag was made, in a line naming the tag, the commit and the tag object, which the session records since a run again is refused.
+- `2`: a bad argument, records that refuse the repository as [the record options](#the-record-options) say, an unusable setup file, a repository the setup file does not name, or a keeper config or token refused before any request. Nothing is sent.
+
+Every exit but `0` prints nothing on stdout and one `mintswarm-server tool tag-release: ` line on stderr.
 
 ## Proposing the settings location and writing the default repository settings
 

@@ -11,9 +11,11 @@
 //! secrets, permissions and events, once and with no credential; [`public_app`] tells whether a
 //! public App holds a slug, [`authenticated_app`] reads an App's own record under a JWT its
 //! client id issues, and [`set_webhook_secret`] sets only its webhook secret, each once.
-//! [`app_creation`] is the one model of the manifest flow's creation steps: each step's report,
-//! done, waiting or failed, with its reason, what exists on GitHub and here, and the next safe
-//! action, in the same words for every tool that creates or recovers an App. [`FieldClient`]
+//! [`read_hook_config`] and [`update_hook_config`] read and change an App's own webhook
+//! configuration with its JWT, once each, with no retry. [`app_creation`] is the one model of
+//! the manifest flow's creation steps: each step's report, done, waiting or failed, with its
+//! reason, what exists on GitHub and here, and the next safe action, in the same words for every
+//! tool that creates or recovers an App. [`FieldClient`]
 //! and [`GitHubFieldCatalogue`] read and write a role's issue field or labels with a token their
 //! caller passes in, and [`FieldPass::read_named`] reads any field's raw value by its name.
 //! [`IssueFieldWrites`] creates an organisation's issue fields and adds options to them with the
@@ -139,7 +141,9 @@
 //! [`BranchRule`]s that apply to a branch with the id of the ruleset each comes from.
 //! [`UserInstallationReads`] lists, with a person's user token, the installations it reaches as
 //! [`UserInstallation`]s with each App's id and granted permissions, and each one's
-//! repositories.
+//! repositories. For the keeper, [`GitDataWrites`] also reads a release tag, peeling an annotated
+//! one to its commit, and creates an annotated release tag: the tag object, then its ref, probed
+//! by reading the ref back.
 //!
 //! [`RepoAdmin`], [`OrgAdmin`] and [`SettingsWrites`] declare the permissions of repository
 //! administration, organisation administration and the keeper's settings-branch write (R12).
@@ -177,9 +181,10 @@
 //!
 //! Every request to GitHub's API goes through one retry layer: a transient failure is retried
 //! within a [`RetryPolicy`], with bounded, jittered backoff and the waits a rate limit names, and
-//! a call whose retries run out ends in [`Exhausted`]. The one exception is
+//! a call whose retries run out ends in [`Exhausted`]. The exceptions are
 //! [`UserTokenClient`]'s grant revocation, sent once with the App's client credentials, since
-//! a single-use credential must not be sent again.
+//! a single-use credential must not be sent again, and the host commands' one-shot calls,
+//! [`convert_manifest`] and the hook-config calls.
 //!
 //! A [`Meter`] counts the requests of the work run in its scope and keeps the quota GitHub says is
 //! left, per resource, as [`Metered`].
@@ -195,6 +200,7 @@
 
 mod admin;
 pub mod app_creation;
+mod app_hook;
 mod app_manifest;
 mod assignees;
 mod branch_protection;
@@ -255,6 +261,10 @@ mod workflow_runs;
 mod writes;
 
 pub use admin::{OrgAdmin, RepoAdmin, SettingsWrites};
+pub use app_hook::{
+    HOOK_CONFIG_READ, HOOK_CONFIG_UPDATE, HookConfig, HookConfigError, read_hook_config,
+    update_hook_config,
+};
 pub use app_manifest::{
     APP_ENDPOINT, AppCallError, AppOwner, AppPermissions, AuthenticatedApp, CONVERSION_ENDPOINT,
     ConversionError, ConvertedApp, Grants, HOOK_CONFIG_ENDPOINT, ManifestCode, PUBLIC_APP_ENDPOINT,

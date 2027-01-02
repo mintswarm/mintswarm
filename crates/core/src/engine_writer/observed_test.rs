@@ -513,7 +513,7 @@ impl Observing {
                 );
             }
         }
-        result
+        result.map_err(|failed| failed.failure)
     }
 
     /// The one ready `reconcile_pull`, leased.

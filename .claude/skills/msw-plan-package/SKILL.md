@@ -20,6 +20,8 @@ Run it only after `msw-save-output plan-floor` has run on the plan that left the
 
 A job without `inputs/artefacts/analysis.result.json` fails before the script publishes or posts anything.
 
+**The review line:** the package shows the review line from `outputs/review-line.json` of the job, which the session writes when the plan's review rounds end (Session procedure, step 23, "The review line"), bound by its `sha256` to the laid-out `inputs/artefacts/plan.md`. Right after the analysis record's check, `package.py review JOB plan` checks it: when it is missing, malformed or of another plan revision, the script fails naming the file, before the decision, any publish, the shadow record or the TL;DR comment. Write the file from the published rounds, then run the skill again.
+
 **Wording:** the package's text and order are the template `.mintswarm/pipelines/templates/packages/plan.md` of this checkout, rendered over the data `package.py plan` gathers; edit the template to change them. The blocks it shares with the design and decomposition packages are in `parts.md` beside it, and the TL;DR comment is the template `tldr.md` there. The script writes the lines the plane reads: those down to the end of the binding list, the Mode line and the Commands section `mintswarm-server approvals commands plan` prints.
 
 **What a remark may not hold**, since it could end its block early, hide what follows or hold words Markdown does not show:

@@ -35,7 +35,9 @@
 //! GitHub's manifest flow, stores its secrets in the SecretStore and writes their references into
 //! the plane's settings, which the `setup apps` subcommand does, with a report for each creation
 //! step and `--recover` for an App left without stored credentials or settings; `setup
-//! app-report` prints one such report for the dogfood script. [`setup_ownership`] shows a
+//! app-report` prints one such report for the dogfood script. [`setup_apps_webhook`] sets or
+//! checks each App's own webhook URL and secret, which the `setup apps webhook` subcommand does,
+//! and [`setup_ownership`] shows a
 //! branch's rules and the config owners, then writes `installation.ownership` and records the
 //! first accepted state once the host operator types `yes`, which the `setup ownership`
 //! subcommand does. [`cla`] moves the plane's CLA records between its database and the files
@@ -53,8 +55,9 @@
 //! runs the plane's jobs and built-ins for one subject, as the keeper
 //! where they write: `tool file-tickets` files an approved decomposition's children, `tool
 //! land`, through [`land`], lands a pull request through the keeper's land operation, `tool
-//! close-issue` closes an issue a merged pull request delivered or another issue replaced, and
-//! `tool settle-threads` resolves a pull request's settled review threads before approval is asked.
+//! close-issue` closes an issue a merged pull request delivered or another issue replaced, `tool
+//! settle-threads` resolves a pull request's settled review threads before approval is asked, and
+//! `tool tag-release` tags a release on a commit of the work branch.
 //! Every subcommand writes the warnings raised while it runs to stderr, through
 //! [`mintswarm_domain::process_log`]. [`build_commit`] checks the build commit the binary was
 //! built from, which [`BUILD_COMMIT`] holds and [`VERSION`], the version output, shows.
@@ -83,6 +86,7 @@ pub mod secret;
 pub mod serve;
 pub mod setup;
 pub mod setup_apps;
+pub mod setup_apps_webhook;
 mod setup_envoy;
 pub mod setup_fork;
 pub mod setup_landing;

@@ -13,8 +13,8 @@ use rustix::io::Errno;
 use super::super::work_root::clone::{clone_file, clone_refused};
 use super::super::work_root::move_tree::apply;
 use super::super::{
-    CloneMode, CloneReport, GitError, GitStore, Snapshots, WorkName, WorkRoot, move_tree,
-    snapshots_path,
+    CloneMode, CloneReport, DefinitionsSource, GitError, GitStore, Snapshots, WorkName, WorkRoot,
+    move_tree, snapshots_path,
 };
 use super::{Fixture, GITLINK, fixture_command, hostile, mktree, run_fixture, text};
 
@@ -104,10 +104,12 @@ fn blob(fx: &Fixture, data: &[u8]) -> String {
 /// A local edit of a tree, at its path.
 type LocalEdit = dyn Fn(&Path);
 
-/// A fixture store, the runner directory it lives in and its snapshots.
+/// A fixture store, the runner directory it lives in and its snapshots, and a store the roots'
+/// definitions are read from.
 struct World {
     fx: Fixture,
     store: GitStore,
+    definitions: GitStore,
     runner: PathBuf,
     key: RepoKey,
     snapshots: Snapshots,
@@ -117,15 +119,27 @@ impl World {
     fn new() -> World {
         let fx = Fixture::new();
         let store = fx.store("work");
+        let definitions = fx.fetched_store("definitions");
         let runner = fx.dir.path().join("state");
         let key = RepoKey::new("work").unwrap();
         let snapshots = Snapshots::open(&snapshots_path(&runner, &key)).unwrap();
         World {
             fx,
             store,
+            definitions,
             runner,
             key,
             snapshots,
+        }
+    }
+
+    /// The definitions of every root: `dir` of the fixture's `side`, `deep.txt` and
+    /// `nested.txt`.
+    fn source(&self) -> DefinitionsSource<'_> {
+        DefinitionsSource {
+            store: &self.definitions,
+            rev: self.fx.side.clone(),
+            path: "dir".to_owned(),
         }
     }
 
@@ -135,6 +149,7 @@ impl World {
             &self.runner,
             &WorkName::new(name).unwrap(),
             std::slice::from_ref(&self.key),
+            &self.source(),
         )
         .unwrap()
     }
@@ -245,11 +260,30 @@ impl World {
 fn work_root_has_its_directories() {
     let world = World::new();
     let name = WorkName::new("job-1").unwrap();
-    let root = WorkRoot::create(&world.runner, &name, std::slice::from_ref(&world.key)).unwrap();
+    let root = WorkRoot::create(
+        &world.runner,
+        &name,
+        std::slice::from_ref(&world.key),
+        &world.source(),
+    )
+    .unwrap();
     let path = world.runner.join("worktrees/job-1");
     assert_eq!(root.path(), path);
     assert_eq!(WorkRoot::path_in(&world.runner, &name), path);
-    let tree = walk(&path);
+    let mut tree = walk(&path);
+    assert_eq!(
+        tree.remove(&b"definitions"[..]),
+        Some(Node::Dir(0o555)),
+        "definitions/ is read-only"
+    );
+    assert_eq!(
+        tree.remove(&b"definitions/deep.txt"[..]),
+        Some(Node::File(0o444, b"d\n".to_vec()))
+    );
+    assert_eq!(
+        tree.remove(&b"definitions/nested.txt"[..]),
+        Some(Node::File(0o444, b"n\n".to_vec()))
+    );
     let names: Vec<&[u8]> = tree.keys().map(Vec::as_slice).collect();
     assert_eq!(
         names,
@@ -266,6 +300,7 @@ fn work_root_has_its_directories() {
     assert!(tree.values().all(|node| *node == Node::Dir(0o755)));
     assert_eq!(root.repo(&world.key), path.join("repos/work"));
     for (dir, part) in [
+        (root.definitions(), "definitions"),
         (root.inputs(), "inputs"),
         (root.outputs(), "outputs"),
         (root.scratch(), "scratch"),
@@ -281,7 +316,7 @@ fn work_root_has_its_directories() {
     assert_eq!(worktrees, [OsStr::new("job-1")], "no temporary is left");
 
     assert!(matches!(
-        WorkRoot::create(&world.runner, &name, &[]),
+        WorkRoot::create(&world.runner, &name, &[], &world.source()),
         Err(GitError::Exists(_))
     ));
     for refused in ["", ".x", "..", "a/b", "a\0b"] {
@@ -720,6 +755,11 @@ fn remove_leaves_nothing() {
     read_only(&tree.path.join("dir/deep"), 0o555);
     read_only(&tree.path.join("dir"), 0o555);
     std::os::unix::fs::symlink(&outside, root.outputs().join("outside")).unwrap();
+    assert_eq!(
+        mode(&std::fs::symlink_metadata(root.definitions()).unwrap()),
+        0o555,
+        "the root's read-only definitions/ is removed too"
+    );
 
     let name = WorkName::new("gone").unwrap();
     WorkRoot::remove(&world.runner, &name).unwrap();
@@ -730,7 +770,7 @@ fn remove_leaves_nothing() {
         .collect();
     assert_eq!(left, [OsStr::new("other")]);
     assert_eq!(std::fs::read(outside.join("kept")).unwrap(), b"kept\n");
-    assert_eq!(walk(other.path()).len(), 7);
+    assert_eq!(walk(other.path()).len(), 10);
     WorkRoot::remove(&world.runner, &name).unwrap();
 }
 

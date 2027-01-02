@@ -24,6 +24,10 @@
 #   lines; plan_decide publishes the analysis again from inputs/artefacts/analysis.result.json,
 #   which reuses its round, before any comment is posted. A job without that record fails before
 #   anything is published or posted.
+#   Right after that, `package.py review` checks outputs/review-line.json, the review file the session
+#   writes when the plan's review rounds end: a missing file, a malformed one or one of another plan
+#   revision fails, naming the file, before the decision, any publish, the shadow record or the TL;DR
+#   comment. The package shows it as its review line.
 #   Last, it records the package's decision_requested (plan_approval) with msw_fact and imports the
 #   journal into the plane's facts table (msw_facts_import), so the plane's approvals find the
 #   request, its run and the plan judge's confidence_scored there; it exits 1 (fact-not-recorded)
@@ -54,6 +58,8 @@ fi
 job="$(msw_job_dir "$issue" "$slug")"
 msw_refuse_open_return "$issue" "$slug" plan
 [ -f "$job/inputs/artefacts/analysis.result.json" ] || msw_fail "no inputs/artefacts/analysis.result.json in the job"
+review="$(python3 -I "$(msw_helper package.py)" review "$job" plan 2>&1)" ||
+    msw_fail "the plan package is not posted: ${review#package.py: }"
 approval_mode="$(msw_plan_mode "$issue" "$slug")"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
