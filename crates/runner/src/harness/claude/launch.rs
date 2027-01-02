@@ -1,7 +1,8 @@
 //! The launch of a Claude Code stage session: its environment, its program and its arguments.
 //!
 //! - **Environment.** Built from empty: [`ENVIRONMENT`], each variable only when the parent has
-//!   it, and `PATH` as the attempt's tool directory followed by the parent's `PATH`. No token, SSH
+//!   it, [`FIXED_ENVIRONMENT`] always, whatever the parent holds, so native harness memory is off,
+//!   and `PATH` as the attempt's tool directory followed by the parent's `PATH`. No token, SSH
 //!   agent, git variable or variable of mintswarm's own reaches the session.
 //! - **Program.** `claude`, resolved against that `PATH`; the worktree is the working directory.
 //! - **Arguments.** Each pinned flag as the newest pin in `versions.toml` spells it ([`Pins`]),
@@ -47,6 +48,10 @@ pub const ENVIRONMENT: [&str; 7] = [
     "CLAUDE_CONFIG_DIR",
 ];
 
+/// The variables every session gets whatever the parent holds: they keep Claude Code's auto
+/// memory off, so that no lesson outside the memory store reaches a stage (design section 11, B5).
+pub const FIXED_ENVIRONMENT: [(&str, &str); 1] = [("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1")];
+
 /// The flag that limits the setting sources; the launch gives it an empty value, so that no
 /// user, project or local settings load.
 pub const SETTING_SOURCES: &str = "--setting-sources";
@@ -84,7 +89,8 @@ pub fn build(
     })
 }
 
-/// The session's environment: [`ENVIRONMENT`] from `parent`, and `PATH` starting at `tool_dir`.
+/// The session's environment: [`ENVIRONMENT`] from `parent`, [`FIXED_ENVIRONMENT`] over any
+/// parent value, and `PATH` starting at `tool_dir`.
 fn environment(
     parent: &BTreeMap<OsString, OsString>,
     tool_dir: &Path,
@@ -97,6 +103,9 @@ fn environment(
                 .map(|value| (OsString::from(name), value.clone()))
         })
         .collect();
+    for (name, value) in FIXED_ENVIRONMENT {
+        env.insert(OsString::from(name), OsString::from(value));
+    }
     let rest = parent
         .get(OsStr::new("PATH"))
         .map(|path| std::env::split_paths(path).collect::<Vec<_>>())

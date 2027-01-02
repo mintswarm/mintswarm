@@ -49,7 +49,7 @@ The attempt supervisor, `exec::attempt::run`, owns one attempt's harness process
 
 ## The Claude Code launch
 
-**Environment.** Built from empty: `HOME`, `USER`, `LOGNAME`, `LANG`, `TERM`, `TMPDIR` and `CLAUDE_CONFIG_DIR`, each only when the parent has it, and `PATH` as the attempt's tool directory followed by the parent's `PATH`; a tool directory that cannot go on `PATH`, such as one holding a `:`, fails the launch. Nothing else passes, so no `GH_TOKEN`, `GITHUB_TOKEN`, `SSH_AUTH_SOCK`, `GIT_*`, `MSW_*` or `ANTHROPIC_API_KEY` reaches the session. The session uses the operator's `HOME` or `CLAUDE_CONFIG_DIR` for its login; per-attempt harness homes are planned ([#1019](https://github.com/mintswarm/mintswarm/issues/1019)).
+**Environment.** Built from empty: `HOME`, `USER`, `LOGNAME`, `LANG`, `TERM`, `TMPDIR` and `CLAUDE_CONFIG_DIR`, each only when the parent has it, and `PATH` as the attempt's tool directory followed by the parent's `PATH`; a tool directory that cannot go on `PATH`, such as one holding a `:`, fails the launch. Every launch, its corrective turn included, also sets `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`, whatever the parent holds, so Claude Code's auto memory is off for stage sessions and no lesson outside the memory store reaches a stage. Nothing else passes, so no `GH_TOKEN`, `GITHUB_TOKEN`, `SSH_AUTH_SOCK`, `GIT_*`, `MSW_*` or `ANTHROPIC_API_KEY` reaches the session. The session uses the operator's `HOME` or `CLAUDE_CONFIG_DIR` for its login; per-attempt harness homes are planned ([#1019](https://github.com/mintswarm/mintswarm/issues/1019)).
 
 **Program.** `claude`, resolved against that `PATH`; a launch without it fails as missing. The worktree is the working directory.
 
