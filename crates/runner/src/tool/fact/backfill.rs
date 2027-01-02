@@ -1,11 +1,17 @@
 //! `mintswarm-runner tool fact --worktree DIR backfill --repo OWNER/NAME --base COMMIT --since
-//! DATE --transcripts DIR [--transcripts DIR ...] [--jobs DIR ...] [--rounds DIR ...]`: the fact
-//! backfill, which writes reconstructed stage runs, with the outcomes and rounds their records
-//! give, and judges' confidence scores from backed-up transcripts, job records and kept rounds,
-//! `docs/architecture/metrics.md` "Fact backfill".
+//! DATE [--transcripts DIR ...] [--jobs DIR ...] [--rounds DIR ...] [--github --work-branch
+//! BRANCH]`: the fact backfill, `docs/architecture/metrics.md` "Fact backfill". Its local pass
+//! writes reconstructed stage runs, with the outcomes and rounds their records give, and judges'
+//! confidence scores from backed-up transcripts, job records and kept rounds; its GitHub pass,
+//! with `--github`, writes decisions, pull request facts, confidence scores, interventions, links,
+//! reverts and regression links from the GitHub trail, in [`super::github`].
 //!
-//! `--since` is required, in the form [`super::sweep`] reads, and so is at least one
-//! `--transcripts`. Every root is used as given, with no default location. In order, the tool:
+//! `--since` is required, in the form [`super::sweep`] reads. `--github` is a switch, with no
+//! value, and requires `--work-branch`, the branch whose pull requests and commits the GitHub
+//! pass reads; without `--github`, at least one `--transcripts` is required. Every root is used as
+//! given, with no default location. The local pass runs first, when any root is given, and
+//! writes its facts; the GitHub pass runs after it, reading the journal again, and writes only
+//! once every read of it is done. In order, the local pass:
 //!
 //! 1. **Journal:** reads the journal once into the sweep's index: per run id the started record,
 //!    the `stage_run` span the ledger fold would keep (a live copy over a reconstructed one,
@@ -67,10 +73,12 @@
 //! `label_inferred` for an inferred label. Every score is `reconstructed` from `job_record`, with
 //! no gaps.
 //!
-//! **Exits.** 0 once every run and score is written or skipped, so a second pass over the same
-//! inputs writes nothing. 2, with one `fact backfill: ` line on stderr, for wrong arguments, a
-//! missing root, a journal that cannot be resolved, read or written, a config that cannot be
-//! read, no config at `--base` and a worktree list that cannot be read.
+//! **Exits.** 0 once every run, score and trail fact is written or skipped, so a second pass over
+//! the same inputs writes nothing. 2, with one `fact backfill: ` line on stderr, for wrong
+//! arguments (`--github` without `--work-branch` among them), a missing root, a journal that
+//! cannot be resolved, read or written, a config that cannot be read, no config at `--base`, a
+//! worktree list that cannot be read, and, for the GitHub pass, a missing token or App config and
+//! a read of the trail that fails, with nothing of the GitHub pass written.
 //!
 //! [`run_facts`]: mintswarm_rules::run_facts
 
@@ -97,18 +105,26 @@ use mintswarm_rules::output::{canonical, capture_transcript, read_record};
 use mintswarm_rules::run_facts::OUTCOME_UNKNOWN;
 use serde_json::Value;
 
+use mintswarm_config::RepoConfig;
+use mintswarm_domain::time::format_utc_seconds;
+use mintswarm_domain::vcs::BranchName;
+
 use super::end::{self, Meta};
+use super::github;
 use super::item;
 use super::root::Tracker;
 use super::sweep::{self, Candidate, Transcript};
 use super::{Flags, Stopped, now_nanos};
 use crate::journal;
-use crate::tool::tracker::split_repo;
+use crate::tool::tracker::{runtime, split_repo};
 
 /// The usage line.
 pub const USAGE: &str = "usage: mintswarm-runner tool fact --worktree DIR backfill --repo \
-                         OWNER/NAME --base COMMIT --since DATE --transcripts DIR [--transcripts \
-                         DIR ...] [--jobs DIR ...] [--rounds DIR ...]";
+                         OWNER/NAME --base COMMIT --since DATE [--transcripts DIR ...] [--jobs \
+                         DIR ...] [--rounds DIR ...] [--github --work-branch BRANCH]";
+
+/// The switch that runs the GitHub pass.
+const GITHUB: &str = "--github";
 
 /// The prefix of the backfill's lines.
 const PREFIX: &str = "fact backfill";
@@ -157,17 +173,101 @@ fn run(
     clock: &impl Fn() -> SystemTime,
     stderr: &mut impl Write,
 ) -> Result<Vec<String>, Stopped> {
+    let github = argv.iter().any(|arg| arg == GITHUB);
+    let argv: Vec<OsString> = argv.iter().filter(|arg| *arg != GITHUB).cloned().collect();
     let flags = Flags::parse(
-        argv,
-        &["--repo", "--base", "--since", "--transcripts"],
-        &["--jobs", "--rounds"],
+        &argv,
+        &["--repo", "--base", "--since"],
+        &["--transcripts", "--jobs", "--rounds", "--work-branch"],
         &["--transcripts", "--jobs", "--rounds"],
         USAGE,
     )?;
+    let work_branch = flags.get("--work-branch");
+    if github && work_branch.is_none() {
+        return Err(Unusable::new(format!("--github needs --work-branch BRANCH; {USAGE}")).into());
+    }
+    if !github && work_branch.is_some() {
+        return Err(Unusable::new(format!("--work-branch needs --github; {USAGE}")).into());
+    }
+    if !github && flags.all("--transcripts").is_empty() {
+        return Err(Unusable::new(format!("missing --transcripts; {USAGE}")).into());
+    }
     let (owner, repo) =
         split_repo(flags.required("--repo")).map_err(|e| Unusable::new(format!("{e}; {USAGE}")))?;
     let since = sweep::parse_since(flags.required("--since"), USAGE)?;
-    let transcript_roots = roots(&flags, "--transcripts")?;
+    let dir = context
+        .journal
+        .as_ref()
+        .map_err(|e| Unusable::new(e.to_string()))?
+        .clone();
+    let (trust, config) = runtime()
+        .map_err(Unusable::new)?
+        .block_on(item::base_intake(
+            tracker.worktree,
+            flags.required("--base"),
+        ))
+        .map_err(Unusable::new)?;
+    let local = ["--transcripts", "--jobs", "--rounds"]
+        .iter()
+        .any(|flag| !flags.all(flag).is_empty());
+    let mut printed = Vec::new();
+    if local {
+        let roots = Local {
+            flags: &flags,
+            owner,
+            repo,
+            since,
+            dir: &dir,
+            config: &config,
+        };
+        printed.extend(local_pass(&roots, tracker, origin, clock, stderr)?);
+    }
+    if let Some(branch) = work_branch {
+        let pass = github::Pass {
+            owner,
+            repo,
+            since: format_utc_seconds(since / 1_000_000_000),
+            work_branch: BranchName(branch.to_owned()),
+            config: &config,
+            trust: &trust,
+        };
+        let written = github::pass(&pass, tracker, &dir, origin, PREFIX, stderr)?;
+        for line in &written.lines {
+            journal::append(&dir, line, clock).map_err(|e| Unusable::new(e.to_string()))?;
+        }
+        printed.extend(written.printed);
+    }
+    Ok(printed)
+}
+
+/// What the local pass reads besides the tool's context.
+struct Local<'a> {
+    flags: &'a Flags,
+    owner: &'a str,
+    repo: &'a str,
+    since: u64,
+    dir: &'a Path,
+    config: &'a RepoConfig,
+}
+
+/// The local pass over the roots, steps 1 to 7 of the module doc: its printed lines, once its
+/// facts are appended.
+fn local_pass(
+    roots_of: &Local<'_>,
+    tracker: Tracker<'_>,
+    origin: &Origin,
+    clock: &impl Fn() -> SystemTime,
+    stderr: &mut impl Write,
+) -> Result<Vec<String>, Stopped> {
+    let Local {
+        flags,
+        owner,
+        repo,
+        since,
+        dir,
+        config,
+    } = *roots_of;
+    let transcript_roots = roots(flags, "--transcripts")?;
     for root in &transcript_roots {
         let projects = root.join("projects");
         if !projects.is_dir() {
@@ -176,17 +276,10 @@ fn run(
             );
         }
     }
-    let jobs = roots(&flags, "--jobs")?;
-    let rounds = roots(&flags, "--rounds")?;
-    let dir = context
-        .journal
-        .as_ref()
-        .map_err(|e| Unusable::new(e.to_string()))?
-        .clone();
+    let jobs = roots(flags, "--jobs")?;
+    let rounds = roots(flags, "--rounds")?;
     let rules = end::activity_rules(tracker.worktree)?;
-    let config =
-        item::base_config(tracker.worktree, flags.required("--base")).map_err(Unusable::new)?;
-    let index = sweep::read_index(&dir, PREFIX, stderr)?;
+    let index = sweep::read_index(dir, PREFIX, stderr)?;
     let worktrees = sweep::worktree_projects(tracker.worktree)?;
     let now = now_nanos(clock())?;
     let in_limit = |project: &str| {
@@ -321,7 +414,7 @@ fn run(
         .iter()
         .filter_map(|b| b.candidate.labelled.map(|(issue, _)| issue))
         .collect();
-    let items = sweep::read_items(&issues, &config, tracker, owner, repo);
+    let items = sweep::read_items(&issues, config, tracker, owner, repo);
     let mut printed = Vec::new();
     let mut lines = Vec::new();
     let mut written: HashMap<String, SpanFact<kinds::StageRun>> = HashMap::new();
@@ -416,7 +509,7 @@ fn run(
     }
 
     for line in &lines {
-        journal::append(&dir, line, clock).map_err(|e| Unusable::new(e.to_string()))?;
+        journal::append(dir, line, clock).map_err(|e| Unusable::new(e.to_string()))?;
     }
     Ok(printed)
 }

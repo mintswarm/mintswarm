@@ -1,12 +1,13 @@
 //! `mintswarm-runner tool fact append [--json TEXT] | mintswarm-runner tool fact --worktree DIR end
 //! --run ID --outcome PATH | mintswarm-runner tool fact --worktree DIR sweep --repo OWNER/NAME
 //! --base COMMIT [--since DATE] | mintswarm-runner tool fact --worktree DIR backfill --repo
-//! OWNER/NAME --base COMMIT --since DATE --transcripts DIR [--transcripts DIR ...] [--jobs DIR
-//! ...] [--rounds DIR ...]`: `append` appends one fact to the fact journal and prints its id;
-//! `end`, in [`end`], writes a stage run's spans from its transcript; `sweep`, in [`sweep`],
-//! writes reconstructed stage runs for the transcripts of runs with no end; `backfill`, in
-//! [`backfill`], writes reconstructed stage runs and judges' scores from backed-up transcripts,
-//! job records and kept rounds.
+//! OWNER/NAME --base COMMIT --since DATE [--transcripts DIR ...] [--jobs DIR ...] [--rounds DIR
+//! ...] [--github --work-branch BRANCH]`: `append` appends one fact to the fact journal and prints
+//! its id; `end`, in [`end`], writes a stage run's spans from its transcript; `sweep`, in
+//! [`sweep`], writes reconstructed stage runs for the transcripts of runs with no end;
+//! `backfill`, in [`backfill`], writes reconstructed stage runs and judges' scores from backed-up
+//! transcripts, job records and kept rounds, and, with `--github`, the facts of the GitHub
+//! trail.
 //!
 //! The rest of this page describes `append`.
 //!
@@ -31,7 +32,8 @@
 //! request, its wait, the decision taken and the human wait span; `tool fact root` and `tool fact
 //! append --repo --issue --base` through [`root`], which read the issue from GitHub; and every
 //! other command line through [`run`]. Every writer appends through [`journal::append`], most
-//! through [`write`]. Only `root`, `append --repo`, `sweep` and `backfill` read `MSW_TOKEN`.
+//! through [`write`]. Only `root`, `append --repo`, `sweep` and `backfill` read `MSW_TOKEN`, and
+//! only `backfill --github` the App configs.
 //!
 //! `end`, `sweep`, `backfill`, `root` and `append --repo` work on a job's checkout: they require
 //! `--worktree DIR` before the subcommand, whose repository holds the base commit and whose
@@ -57,6 +59,7 @@ use crate::tool::run_gates::Env;
 pub mod backfill;
 pub mod decision;
 pub mod end;
+mod github;
 pub mod item;
 pub mod root;
 pub mod sweep;
@@ -67,7 +70,7 @@ pub const USAGE: &str = "usage: mintswarm-runner tool fact append [--json TEXT] 
                          mintswarm-runner tool fact --worktree DIR append --repo OWNER/NAME --issue N --base COMMIT [--json TEXT] | \
                          mintswarm-runner tool fact --worktree DIR end --run ID --outcome PATH | \
                          mintswarm-runner tool fact --worktree DIR sweep --repo OWNER/NAME --base COMMIT [--since DATE] | \
-                         mintswarm-runner tool fact --worktree DIR backfill --repo OWNER/NAME --base COMMIT --since DATE --transcripts DIR [--transcripts DIR ...] [--jobs DIR ...] [--rounds DIR ...] | \
+                         mintswarm-runner tool fact --worktree DIR backfill --repo OWNER/NAME --base COMMIT --since DATE [--transcripts DIR ...] [--jobs DIR ...] [--rounds DIR ...] [--github --work-branch BRANCH] | \
                          mintswarm-runner tool fact request ... | \
                          mintswarm-runner tool fact decision ... | \
                          mintswarm-runner tool fact --worktree DIR root ...";

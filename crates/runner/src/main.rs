@@ -627,7 +627,7 @@ enum Tool {
                           mintswarm-runner tool fact --worktree DIR append --repo OWNER/NAME --issue N --base COMMIT [--json TEXT]\n       \
                           mintswarm-runner tool fact --worktree DIR end --run ID --outcome PATH\n       \
                           mintswarm-runner tool fact --worktree DIR sweep --repo OWNER/NAME --base COMMIT [--since DATE]\n       \
-                          mintswarm-runner tool fact --worktree DIR backfill --repo OWNER/NAME --base COMMIT --since DATE --transcripts DIR [--transcripts DIR ...] [--jobs DIR ...] [--rounds DIR ...]\n       \
+                          mintswarm-runner tool fact --worktree DIR backfill --repo OWNER/NAME --base COMMIT --since DATE [--transcripts DIR ...] [--jobs DIR ...] [--rounds DIR ...] [--github --work-branch BRANCH]\n       \
                           mintswarm-runner tool fact request --repo OWNER/NAME --issue N --kind K --stage S [--stage S ...] [--url U] [--time RFC3339] [--where github|session]\n       \
                           mintswarm-runner tool fact decision --repo OWNER/NAME --issue N --kind K --stage S [--stage S ...] [--url U] [--request-url R] --time RFC3339 --actor-kind A --actor LOGIN --verdict V [--where github|session]\n       \
                           mintswarm-runner tool fact --worktree DIR root --repo OWNER/NAME --issue N --base COMMIT --outcome merged|decomposed|closed --end RFC3339 [--landed-by PR] [--require-kind KIND]"

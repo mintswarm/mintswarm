@@ -138,7 +138,9 @@
 //! and reconstructs, from their transcripts, the stage runs with no end in the journal.
 //! [`fact::backfill`], `fact backfill`, writes through [`crate::journal`] over the sweep's code
 //! too: it reconstructs stage runs and judges' scores from backed-up transcripts, job records and
-//! kept rounds. All four are checked by `rust-test` rather than a self-test.
+//! kept rounds, and, with `--github`, decisions, pull request facts, confidence scores,
+//! interventions, links, reverts and regression links from the GitHub trail, over
+//! [`mintswarm_rules::trail`]. All four are checked by `rust-test` rather than a self-test.
 //!
 //! [`metrics`] has no Python counterpart: `metrics report` reads the fact journal through
 //! [`crate::journal`], writing nothing, and prints a window's figures in Markdown, JSON Lines or
