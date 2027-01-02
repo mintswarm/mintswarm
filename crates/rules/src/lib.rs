@@ -69,6 +69,10 @@
 //!   approver, and whether a pull request's approvals cover its CODEOWNERS approval groups.
 //! - [`activity`]: the activity a tool call belongs to, by the default and project activity
 //!   rules, with the shell normaliser that finds a command's program.
+//! - [`trail`]: the GitHub trail's facts for the fact backfill's GitHub pass, each comment read
+//!   by its record form, with the live writers' ids and the write rule that makes a rerun write
+//!   nothing; [`branch`]: the factory branch rule, the issue a `mintswarm/<N>-<slug>` branch
+//!   names, which the keeper shares.
 //! - [`decision_facts`]: a decision's request with its wait, and the decision taken with the
 //!   `human` wait span, from the facts recorded about the item, which `tool fact request`,
 //!   `tool fact decision` and the plane's merge share.
@@ -88,6 +92,7 @@
 pub mod activity;
 pub mod approver;
 pub mod binding;
+pub mod branch;
 pub mod check_verdict;
 pub mod children;
 pub mod cla;
@@ -125,3 +130,4 @@ pub mod size;
 pub mod template;
 #[cfg(feature = "test-fixtures")]
 pub mod test_fixtures;
+pub mod trail;
