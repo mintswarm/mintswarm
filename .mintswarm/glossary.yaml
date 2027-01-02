@@ -3554,9 +3554,9 @@ terms:
   - term: "login provider"
     aliases: ["provider definition"]
     definition: >-
-      A way of signing in to the control plane, such as github, oidc or token, with its
-      admission rule and session limits, defined under providers in mintswarm.yaml or in the
-      installation document.
+      A way of signing in to the control plane, such as github, oidc, token or proxy, with its
+      admission rule and session limits, defined under providers in mintswarm.yaml or, except
+      for proxy, in the installation document.
     kind: "project"
     see: ["login admission", "session limits", "bootstrap operator", "installation document"]
     refs: ["docs/architecture/authentication.md"]
@@ -5534,3 +5534,11 @@ terms:
     kind: "project"
     see: ["service job", "auto-acceptance", "question set"]
     refs: ["docs/architecture/job-queue.md"]
+
+  - term: "trusted proxy address"
+    definition: >-
+      An IP address or range from which a proxy login provider accepts its identity header; the
+      header from any other peer is ignored and counts as absent.
+    kind: "domain"
+    see: ["login provider"]
+    refs: ["docs/architecture/authentication.md"]
