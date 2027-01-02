@@ -67,6 +67,7 @@ pub mod squash;
 pub mod tenets;
 pub mod time;
 pub mod tracker;
+pub mod trail;
 pub mod vcs;
 
 pub use access_request::AccessRequestData;

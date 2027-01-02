@@ -1071,6 +1071,35 @@ impl GitHubReads {
             .items)
     }
 
+    /// The items of the list at `path`, read as [`GitHubReads::get_paged`] reads them, up to and
+    /// including the first page that holds an item `last` is true of: no later page is asked
+    /// for. A list that goes on after page [`MAX_PAGES`] with no such item is refused.
+    pub(crate) async fn get_paged_until(
+        &self,
+        token: &Token,
+        path: &str,
+        last: impl Fn(&Value) -> bool,
+    ) -> Result<Vec<Value>, ReadError> {
+        let separator = if path.contains('?') { '&' } else { '?' };
+        let mut all = Vec::new();
+        for number in 1..=MAX_PAGES {
+            let page_path = format!("{path}{separator}per_page={PER_PAGE}&page={number}");
+            let (page, _) = self.get_page(Some(token), &page_path).await?;
+            let list = page
+                .body
+                .as_array()
+                .ok_or_else(|| unexpected(&format!("GET {page_path}")))?;
+            all.extend(list.iter().cloned());
+            let end = !page.next.unwrap_or(list.len() >= PER_PAGE);
+            if end || list.iter().any(&last) {
+                return Ok(all);
+            }
+        }
+        Err(ReadError::TooManyPages {
+            endpoint: format!("GET {path}"),
+        })
+    }
+
     /// Up to `max_pages` pages of the list at `path`, [`PER_PAGE`] a page, as
     /// [`GitHubReads::get_paged`] describes, and whether the list goes on after them.
     async fn get_pages(

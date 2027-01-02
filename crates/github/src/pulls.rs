@@ -571,7 +571,7 @@ impl GitHubReads {
 }
 
 /// One entry of a pull request listing as a [`PullSummary`].
-fn map_pull_summary(body: &Value, endpoint: &str) -> Result<PullSummary, ReadError> {
+pub(crate) fn map_pull_summary(body: &Value, endpoint: &str) -> Result<PullSummary, ReadError> {
     let head = body.get("head").ok_or_else(|| unexpected(endpoint))?;
     let state = match str_at(body, "state", endpoint)?.as_str() {
         "open" => PullState::Open,

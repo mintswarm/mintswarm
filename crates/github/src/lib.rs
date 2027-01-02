@@ -34,7 +34,11 @@
 //! [`GitHubReads::read_label_setters`] who set the labels of one issue, from its label events.
 //! [`GitHubReads::read_issue_text`] reads an issue's title, body and labels with the label events,
 //! title changes and body edits that say who made them what they are, in the same query.
-//! [`comment_mark`] tells steers and notes from other comments. For the tracker corpus, [`GitHubReads::list_corpus_items`] lists issues
+//! [`comment_mark`] tells steers and notes from other comments. For the fact backfill,
+//! [`GitHubReads::read_link_events`] reads an issue's sub-issue and blocked-by link events from
+//! its timeline, [`GitHubReads::list_pulls_since`] the pull requests into a base branch updated
+//! since a time, and [`GitHubReads::list_branch_commits`] a branch's commits since a time, as
+//! [`mintswarm_domain::trail`] types. For the tracker corpus, [`GitHubReads::list_corpus_items`] lists issues
 //! and pull requests since a time, [`GitHubReads::list_corpus_comments`] the repository's
 //! comments since a time, both on every page and outside the ETag cache, and
 //! [`GitHubReads::read_corpus_item`] one item with its comments, as [`CorpusItem`] and
@@ -244,6 +248,7 @@ mod teams;
 #[cfg(feature = "test-fixtures")]
 pub mod test_fixtures;
 mod token;
+mod trail;
 mod user_token;
 mod workflow_runs;
 mod writes;

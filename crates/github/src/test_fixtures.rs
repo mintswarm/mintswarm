@@ -40,6 +40,20 @@ pub mod reads {
     pub const ISSUE_TEXT: &str = include_str!("../tests/fixtures/reads/issue-text.json");
     /// A merged pull request with its merge commit.
     pub const PULL_MERGED: &str = include_str!("../tests/fixtures/reads/pull-merged.json");
+    /// The sub-issue timeline of a parent issue: sub-issue events and a label event.
+    pub const SUB_ISSUE_TIMELINE: &str =
+        include_str!("../tests/fixtures/reads/sub-issue-timeline.json");
+    /// The timeline of a blocked issue: blocked-by events, a removal among them, and a label
+    /// event.
+    pub const BLOCKED_BY_TIMELINE: &str =
+        include_str!("../tests/fixtures/reads/blocked-by-timeline.json");
+    /// A timeline holding sub-issue removals and a blocker-side removal.
+    pub const LINK_REMOVED_TIMELINE: &str =
+        include_str!("../tests/fixtures/reads/link-removed-timeline.json");
+    /// One page of the pull requests into `master`, most recently updated first.
+    pub const PULLS_WINDOW: &str = include_str!("../tests/fixtures/reads/pulls-window.json");
+    /// One page of `master`'s commits since a time.
+    pub const BRANCH_COMMITS: &str = include_str!("../tests/fixtures/reads/branch-commits.json");
 }
 
 /// Keyed comment records, under `tests/fixtures/comments/`.
