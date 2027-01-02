@@ -9,7 +9,7 @@ allowed-tools: Bash(bash .claude/skills/msw-message/message.sh *)
 Write the kind's data file outside the repository, then run:
 
 ```
-bash .claude/skills/msw-message/message.sh KIND NUMBER DATA_FILE [--again]
+bash .claude/skills/msw-message/message.sh KIND NUMBER DATA_FILE [--again | --edit URL]
 ```
 
 `NUMBER` is the issue or the pull request the comment goes on. The script gathers the data, renders the template, checks the result, looks for the same text on `NUMBER` and posts it. It prints the comment's URL and nothing else on stdout.
@@ -43,7 +43,7 @@ bash .claude/skills/msw-message/message.sh KIND NUMBER DATA_FILE [--again]
   {"steps": [{"text": "Create the ruleset.", "details": "```sh\nscripts/rules.sh\n```"}], "pr": "https://example.invalid/pull/17", "plan": "https://example.invalid/issues/1/artifacts/4"}
   ```
 
-- `qa-record`: `answers` (each `answer` with either `artefact` and `id`, which read the question from the saved artefact, or `question`), `answered` (`by`, and `url` of the comment for an answer on the tracker or `date`, `YYYY-MM-DD`, for one in the session), `about?`, `asked?` (`label` and `url` of where it was asked), `notes?` (a list). Prefer `artefact` and `id`: `preconditions.py` looks for the question word for word. For an answer to a review-cap comment, link that comment in `asked` and say in `notes` what it does not approve; for an `accept`, `notes` also list each accepted open finding, by id and severity, as a documented limit.
+- `qa-record`: `answers` (each `answer` with either `artefact` and `id`, which read the question from the saved artefact, or `question`), `answered` (`by`, and `url` of the comment for an answer on the tracker or `date`, `YYYY-MM-DD`, for one in the session), `about?`, `asked?` (`label` and `url` of where it was asked), `notes?` (a list). Prefer `artefact` and `id`: `preconditions.py` looks for the question word for word. For an answer to a review-cap comment, link that comment in `asked` and say in `notes` what it does not approve; for an `accept`, `notes` also list each accepted open finding, by id and severity, as a documented limit. The decision notes go into a posted record with `--edit` (**Adding the decision notes**).
 
   ```json
   {"answers": [{"artefact": ".mintswarm/worktrees/mintswarm-1-x/.mintswarm/job/outputs/plan.md", "id": "q1", "answer": "Per user."}], "answered": {"by": "the maintainer", "date": "2026-12-20"}}
@@ -62,6 +62,8 @@ bash .claude/skills/msw-message/message.sh KIND NUMBER DATA_FILE [--again]
 **Wording:** the text and the order are the templates of the same names under `.mintswarm/pipelines/templates/messages/` of this checkout; edit one to change the next such message. Code writes the marker lines.
 
 **The same text again.** `refused: already-posted` (exit 1) means that a comment with the same text stands on `NUMBER`, whoever wrote it, and names the newest one's URL, author and time. After a run whose answer was lost, that is the comment you wanted. When it is a new message in the same words, run the command with `--again`, which does not look and posts it once more. A comment that was edited, or one rendered before the template or the data changed, is no longer the same text: look at the issue yourself before you repeat a run in those cases, or a second comment is posted.
+
+**Adding the decision notes.** For `qa-record` only, `--edit URL` posts nothing: it re-renders the record from the data file that posted it, with a `filed as Decision #N` note added to its `notes` for each decision filed from it (`<label>: filed as Decision #N`, with the decision's part label, when the record yields more than one decision), and edits the keeper's record at `URL` on `NUMBER` in place, as the keeper (Session procedure, step 25). It refuses `not-editable` (exit 1), and writes nothing, unless that comment is the keeper's, opens with the steer marker and differs from the render only by those note lines after its text. When the record already has the render's text, it writes nothing and prints `URL`. A failed or unconfirmed edit exits 2: run the same command again, which writes nothing when the edit landed after all.
 
 **When it fails.** Exit 2 names the cause on stderr. Bad data, a failed render, a refused check, or a failed read or close post nothing: mend what it names and run it again. When the post itself failed, the comment may stand there all the same: run the same command again, without `--again`. `glossary-replaced` on a PR that is closed already does not close it twice, and on a merged PR posts nothing.
 

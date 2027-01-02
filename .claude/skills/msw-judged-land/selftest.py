@@ -163,7 +163,9 @@ It checks, with no network and no credential:
   random words that would forge a marker or a landing approval, close a fold or hide what follows; and
   `message.sh` over a stubbed GitHub, for who posts each kind, the line code writes above it, the cap of each
   review stage, every failure that posts nothing, a post whose answer was lost, the same text a second time
-  with and without `--again`, and the states of the PR `glossary-replaced` closes;
+  with and without `--again`, the states of the PR `glossary-replaced` closes, and the decision notes that
+  `message.py edit` and `message.sh qa-record --edit` add to the keeper's posted Q&A record, refusing any other
+  change, and an edit that failed or lost its answer, which the next run finishes;
 - the templates' directories in the `paths` of both gates that run this file;
 - `.claude/settings.json`: its top-level keys are only `permissions`, holding only the allow list,
   `extraKnownMarketplaces`, and `enabledPlugins`, which enables only the session plugin; and its
@@ -182,7 +184,7 @@ template alone, with a missing value and a syntax fault in each, and on a round 
 another wording; the message template cases: each template under
 `.mintswarm/pipelines/templates/messages/` over its example data, for what is visible, and `message.sh` with
 that render, for the steer marker without a sentence of the template, hostile words kept, a posted Q&A record that
-`preconditions.py plan` reads, and an edit of and a fault in each template alone; the judged-80 record cases:
+`preconditions.py plan` reads, before and after `--edit` adds its decision notes, and an edit of and a fault in each template alone; the judged-80 record cases:
 `judged-plan.sh` with the real `tool approval-record`, where an edited `judged-record.md` placed only in the job
 worktree leaves the posted record the default, one in the session checkout changes it, and a broken one leaves the
 default while the plan is still approved; and the package template cases:
@@ -2113,8 +2115,8 @@ msw_stub_tickets() {
 # printed, and $MSW_STUB_NO_MODE leaves out mode_line. A render of a template under pull-request/ is logged as
 # `render <file name>`, and with --each it prints one text per located finding of the data bound as
 # `review=FILE`: the title line, then the finding's claim_text. A template under messages/ is logged and fails
-# likewise, and prints the title line, then the question and answer blocks and the words of the data bound as
-# `message=FILE`, a blank line between them.
+# likewise, and prints the title line, then the question and answer blocks, the words and each note, as `- <note>`,
+# of the data bound as `message=FILE`, a blank line between them.
 # Either way the session data bound as `session=FILE` goes to $MSW_STUB/sessions.jsonl and the
 # package data to $MSW_STUB/packages.jsonl, as one compact line.
 msw_stub_template() {
@@ -2153,7 +2155,7 @@ msw_stub_template() {
         ;;
     */messages/*)
         tail -1 "$MSW_STUB/packages.jsonl" | jq -r --arg title "title of $(basename "$template")" \
-            '[$title, (.answers // [] | .[] | .question, .answer), .words // empty] | join("\n\n")'
+            '[$title, (.answers // [] | .[] | .question, .answer), .words // empty, (.notes // [] | .[] | "- \(.)")] | join("\n\n")'
         return
         ;;
     esac
@@ -8102,6 +8104,20 @@ msw_stub_post() {
     echo "$url"
 }
 msw_comment() { msw_stub_log "comment $1"; msw_stub_post bee "$2"; }
+# msw_keeper api -X PATCH repos/{owner}/{repo}/issues/comments/ID -F body=@FILE --jq .html_url: logged without
+# its last four words, it replaces comment ID's body with FILE and prints its URL. $MSW_STUB_EDIT_FAIL `before`
+# fails with nothing changed, and `after` changes it and fails.
+msw_keeper() {
+    [ "$1 $2 $3 ${4%/*} $5 ${6%%@*} $7 $8" = "api -X PATCH repos/{owner}/{repo}/issues/comments -F body= --jq .html_url" ] ||
+        msw_fail "unstubbed msw_keeper $*"
+    msw_stub_log "keeper $1 $2 $3 $4"
+    if [ "${MSW_STUB_EDIT_FAIL:-}" = before ]; then echo "stub: GitHub did not answer" >&2; return 1; fi
+    jq --rawfile body "${6#body=@}" --argjson id "${4##*/}" 'map(if .id == $id then .body = $body else . end)' \
+        "$MSW_STUB/thread.json" >"$MSW_STUB/thread.new"
+    mv "$MSW_STUB/thread.new" "$MSW_STUB/thread.json"
+    if [ "${MSW_STUB_EDIT_FAIL:-}" = after ]; then echo "stub: the answer was lost" >&2; return 1; fi
+    jq -r --argjson id "${4##*/}" '.[] | select(.id == $id) | .html_url' "$MSW_STUB/thread.json"
+}
 # mintswarm-server comment --repo R --project-setup SETUP --issue N --body-file FILE --marker steer, SETUP the
 # dogfood's project setup file: the marker above FILE, as with_marker of crates/server/src/comment.rs writes it; a
 # blank FILE is refused.
@@ -8280,6 +8296,42 @@ def test_message_data(tmp: Path):
     same = [c["id"] for c in m.equal_comments(pages, f"{NOTE}\nA\n\n")]
     check("equal finds the same text on every page, whatever its line ends and author", same == [1, 2], str(same))
 
+    record = f"{P.STEER}\r\n**Q&A record**\r\n\r\n> Which?\r\n\r\n> Yes.\r\n\r\nAnswered.\r\n"
+    url = "https://example.invalid/c7"
+    pages = [[{"id": 6, "body": "Other.", "html_url": "https://example.invalid/c6", "user": {"login": "x"}}],
+             [{"id": 7, "body": record, "html_url": url, "user": {"login": "Keeper"}}]]  # fmt: skip
+    kept = record.replace("\r\n", "\n")
+    noted = f"{kept}\n- filed as Decision #7\n"
+    check("edit finds a record that already has the text", m.edit_target(pages, "keeper", url, f"{kept}\n\n") == "same")
+    check("edit names the keeper's record that only gains a decision note",
+          m.edit_target(pages, "keeper", url, noted) == "edit 7")  # fmt: skip
+    check("edit takes a decision note with a part label and blank lines",
+          m.edit_target(pages, "keeper", url, f"{kept}\n\n- q1-2: filed as Decision #8\n\n- a2: filed as Decision #9") == "edit 7")  # fmt: skip
+    for name, where, body, login in (
+        ("a URL no comment has", "https://example.invalid/c9", noted, "keeper"),
+        ("a comment of another author", url, noted, "bee"),
+        (
+            "a comment without the steer marker first",
+            "https://example.invalid/c6",
+            "Other.\n- filed as Decision #7",
+            "x",
+        ),
+        ("a changed answer block", url, noted.replace("> Yes.", "> No."), "keeper"),
+        ("an added line that is no decision note", url, f"{kept}\n- filed as Decision #7, and approved", "keeper"),
+        ("a note of no number", url, f"{kept}\n- filed as Decision #07", "keeper"),
+        (
+            "a note added above the text's end",
+            url,
+            kept.replace("Answered.", "- filed as Decision #7\nAnswered."),
+            "keeper",
+        ),
+    ):
+        try:
+            found = m.edit_target(pages, login, where, body)
+        except m.NotEditable:
+            found = None
+        check(f"edit refuses {name}", found is None, str(found))
+
     case = MessageCase(tmp)
     with show_with(show_binary(tmp)):
         data = m.needs_input(case.valid["needs-input"])
@@ -8362,7 +8414,7 @@ def test_message_script(tmp: Path):
     def nothing(name: str, kind: str, *options: str, code: int = 2, stderr: str = "", **more):
         before = case.thread.read_text()
         done, log = case.run(kind, *options, **more)
-        left = not any(line.startswith(("comment", "server", "pr close")) for line in log.splitlines())
+        left = not any(line.startswith(("comment", "server", "keeper", "pr close")) for line in log.splitlines())
         check(f"message.sh {name} posts nothing", done.returncode == code and left and case.thread.read_text() == before
               and stderr in done.stderr and done.stdout == "", shown(done, log))  # fmt: skip
 
@@ -8431,6 +8483,50 @@ def test_message_script(tmp: Path):
     done, log = case.run("steer")
     check("an edited comment is another text, so the next run posts", done.returncode == 0 and len(case.comments()) == 2,
           shown(done, log))  # fmt: skip
+
+    record, url = case.valid["qa-record"], "https://example.invalid/c1"
+    noted = record | {"notes": ["filed as Decision #7"]}
+    case.empty()
+    case.run("qa-record")
+    (posted,) = case.comments()
+    done, log = case.run("qa-record", "--edit", url, data=noted)
+    (comment,) = case.comments() or [{"body": ""}]
+    check("--edit adds the decision note to the keeper's record in place, as the keeper", done.returncode == 0
+          and done.stdout == f"{url}\n" and comment.get("id") == 1 and comment.get("user") == {"login": "keeper"}
+          and comment["body"].rstrip() == posted["body"].rstrip() + "\n\n- filed as Decision #7"
+          and log == "render qa-record.md\nread 1\nkeeper api -X PATCH repos/{owner}/{repo}/issues/comments/1\n", shown(done, log))  # fmt: skip
+    edited = case.thread.read_text()
+    done, log = case.run("qa-record", "--edit", url, data=noted)
+    check("--edit again writes nothing and prints the URL", done.returncode == 0 and done.stdout == f"{url}\n"
+          and "keeper" not in log and case.thread.read_text() == edited, shown(done, log))  # fmt: skip
+    for name, where, data in (
+        ("a note that is no decision note", url, noted | {"notes": ["filed as Decision #7", "Approved."]}),
+        ("a changed answer", url, noted | {"answers": [record["answers"][0] | {"answer": "No."}]}),
+        ("a URL no comment has", "https://example.invalid/c9", noted),
+    ):
+        nothing(f"--edit with {name}", "qa-record", "--edit", where, code=1, data=data, stderr="refused: not-editable")
+        check(f"--edit with {name} writes no comment", case.thread.read_text() == edited, case.thread.read_text())
+    case.run("steer")
+    nothing("--edit of a steer comment", "qa-record", "--edit", "https://example.invalid/c2", code=1, data=noted,
+            stderr="refused: not-editable")  # fmt: skip
+    for name, kind, options in (
+        ("--edit on a steer message", "steer", ("--edit", url)),
+        ("--again with --edit", "qa-record", ("--again", "--edit", url)),
+        ("--edit without a URL", "qa-record", ("--edit",)),
+        ("--edit with a URL that is none", "qa-record", ("--edit", "example.invalid/c1")),
+    ):
+        nothing(f"with {name}", kind, *options, data=noted, stderr="usage: message.sh")
+    for fault, first_run in (("failed before it landed", "before"), ("lost its answer", "after")):
+        case.empty()
+        case.run("qa-record")
+        done, log = case.run("qa-record", "--edit", url, data=noted, MSW_STUB_EDIT_FAIL=first_run)
+        check(f"an edit that {fault} exits 2 and says to run it again", done.returncode == 2 and done.stdout == ""
+              and "run the same command again" in done.stderr and log.count("keeper api") == 1, shown(done, log))  # fmt: skip
+        done, log = case.run("qa-record", "--edit", url, data=noted)
+        (comment,) = case.comments() or [{"body": ""}]
+        check(f"the next run finishes the edit that {fault}", done.returncode == 0 and done.stdout == f"{url}\n"
+              and comment["body"].rstrip().endswith("\n\n- filed as Decision #7")
+              and log.count("keeper api") == (first_run == "before"), shown(done, log))  # fmt: skip
 
     kind = "glossary-replaced"
     case.empty()
@@ -8653,6 +8749,14 @@ def test_messages_real(tmp: Path):
     body = case.posted("qa-record", {"answers": answers, "answered": by})
     found = record_check(tmp, REAL_QUESTIONS, body)
     check("rust: preconditions.py plan finds every question of a posted record", found is None, str(found))
+    noted = {"answers": answers, "answered": by, "notes": ["filed as Decision #7", "q2: filed as Decision #8"]}
+    done, log = case.run("qa-record", "--edit", "https://example.invalid/c1", data=noted)
+    (comment,) = case.comments() or [{"body": ""}]
+    check("rust: --edit adds the decision notes to a posted record and keeps the rest of it",
+          done.returncode == 0 and comment["body"].startswith(body.rstrip()) and comment["body"] != body
+          and comment["body"].rstrip().endswith("- q2: filed as Decision #8") and "keeper api -X PATCH" in log, shown(done, log))  # fmt: skip
+    found = record_check(tmp, REAL_QUESTIONS, comment["body"])
+    check("rust: preconditions.py plan still reads the edited record", found is None, str(found))
     for question in REAL_QUESTIONS:
         changed = body.replace(question, question.replace(question.split()[-1], "altered?"))
         found = record_check(tmp, REAL_QUESTIONS, changed)

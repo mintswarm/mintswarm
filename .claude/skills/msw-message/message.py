@@ -5,6 +5,7 @@
     message.py data KIND DATA_FILE [CAP]  the data of a message of KIND, as JSON; CAP for review-cap only
     message.py check KIND DATA BODY       exit 1 unless the rendered BODY keeps what DATA quotes
     message.py equal BODY                 the comments on stdin whose text is BODY's: the newest and the count
+    message.py edit LOGIN URL BODY        whether the comment at URL on stdin may become BODY: `same` or `edit ID`
 
 The templates under .mintswarm/pipelines/templates/messages/ hold the wording; this file gathers the data.
 Every key is always there, an absent value as null or [], since a strict render faults on a missing one.
@@ -24,6 +25,11 @@ directory, and frontmatter only through `tool frontmatter show`.
 - `equal` reads the pages of `gh api --paginate --slurp` and compares whole texts, a CRLF read as LF and
   trailing space trimmed. It prints nothing without an equal comment, else the number of them and the URL,
   the author and the time of the newest.
+- `edit` reads the same pages and finds the comment whose `html_url` is URL, the Q&A record that the decision
+  notes go into. It prints `same` when its text is BODY's, compared as `equal` compares, else `edit <its id>`.
+  It exits 1 with the reason on stderr when no comment has that URL, when LOGIN did not write it, when its first
+  line is not the steer marker, or when BODY is not its text with only decision notes added: after its lines,
+  blank lines and lines `- filed as Decision #N`, each perhaps with a part label, `- q1-2: filed as Decision #8`.
 
 Exits 2 on usage and on input that gives no data.
 """
@@ -40,6 +46,8 @@ FORMATTER = Path(__file__).resolve().parents[1] / "msw-post-review" / "fmt-revie
 TITLE = re.compile(r"# (?:(Plan|Design|Decomposition) review|Review) round ([1-9][0-9]*):")
 # Wider than any reader's own comparison, so that no spacing or case of a marker gets past it.
 MARKER_LINE = re.compile(r"[\s\ufeff]*<!--\s*mintswarm", re.I)
+STEER = "<!-- mintswarm: steer -->"
+DECISION_NOTE = re.compile(r"- (?:[A-Za-z0-9_.-]+: )?filed as Decision #[1-9][0-9]*")
 
 
 def load_formatter():
@@ -327,26 +335,70 @@ KINDS = {
 # --- the same text a second time -----------------------------------------------
 
 
+def comment_text(value) -> str:
+    """A comment's text as `equal` compares it: a CRLF read as LF, trailing space trimmed."""
+    return str(value or "").replace("\r\n", "\n").rstrip()
+
+
+def all_comments(pages) -> list:
+    """The comments of `gh api --paginate --slurp` pages."""
+    if not isinstance(pages, list):
+        raise P.DataError("the comments are not a list")
+    return [comment for page in pages for comment in (page if isinstance(page, list) else [page])]
+
+
 def equal_comments(pages, body: str) -> list:
     """The comments of `gh api --paginate --slurp` pages whose text is body, the newest last."""
-
-    def text(value) -> str:
-        return str(value or "").replace("\r\n", "\n").rstrip()
-
-    comments = [comment for page in pages for comment in (page if isinstance(page, list) else [page])]
-    same = [comment for comment in comments if text(comment["body"]) == text(body)]
+    same = [comment for comment in all_comments(pages) if comment_text(comment["body"]) == comment_text(body)]
     return sorted(same, key=lambda comment: (comment["created_at"], comment["id"]))
 
 
 def print_equal(body_path: str) -> int:
-    pages = json.load(sys.stdin)
-    if not isinstance(pages, list):
-        raise P.DataError("the comments are not a list")
-    same = equal_comments(pages, Path(body_path).read_bytes().decode("utf-8"))
+    same = equal_comments(json.load(sys.stdin), Path(body_path).read_bytes().decode("utf-8"))
     if same:
         newest = same[-1]
         author = (newest.get("user") or {}).get("login") or "a deleted user"
         print(f"{len(same)} {newest['html_url']} by {author} at {newest['created_at']}")
+    return 0
+
+
+# --- the decision notes added to a posted record ------------------------------------
+
+
+class NotEditable(Exception):
+    """Why the comment may not be edited into the body."""
+
+
+def edit_target(pages, login: str, url: str, body: str) -> str:
+    """`same` when the comment at url already has body's text, else `edit <its id>`; NotEditable unless it is
+    login's, opens with the steer marker, and body is its text with only decision notes added."""
+    found = [comment for comment in all_comments(pages) if comment.get("html_url") == url]
+    if not found:
+        raise NotEditable(f"no comment on it is at {url}")
+    comment = found[0]
+    author = str((comment.get("user") or {}).get("login") or "")
+    if author.lower() != login.lower():
+        raise NotEditable(f"the comment at {url} is by {author or 'a deleted user'}, not by {login}")
+    old, new = comment_text(comment.get("body")), comment_text(body)
+    if old.split("\n", 1)[0].strip() != STEER:
+        raise NotEditable(f"the comment at {url} does not open with the steer marker, so it is no Q&A record")
+    if old == new:
+        return "same"
+    before, after = old.split("\n"), new.split("\n")
+    if after[: len(before)] != before:
+        raise NotEditable(f"the render changes the text posted at {url}, which only decision notes may follow")
+    for line in after[len(before) :]:
+        if line.strip() and not DECISION_NOTE.fullmatch(line):
+            raise NotEditable(f"the render adds a line that is no decision note: {line.strip()[:80]}")
+    return f"edit {int(comment['id'])}"
+
+
+def print_edit(login: str, url: str, body_path: str) -> int:
+    try:
+        print(edit_target(json.load(sys.stdin), login, url, Path(body_path).read_bytes().decode("utf-8")))
+    except NotEditable as exc:
+        sys.stderr.write(f"message.py: {exc}\n")
+        return 1
     return 0
 
 
@@ -365,6 +417,8 @@ def main(argv: list) -> int:
                 return 1
         elif command == "equal" and len(args) == 1:
             return print_equal(args[0])
+        elif command == "edit" and len(args) == 3:
+            return print_edit(*args)
         else:
             sys.stderr.write(__doc__.split("\n\n")[1] + "\n")
             return 2
