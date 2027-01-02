@@ -21,6 +21,13 @@
 //! A named item is kept only when its repository is a source whose `target` is the project's
 //! decision tracker, the tracker the item is on. A repository that is not a source never gives
 //! a reference.
+//!
+//! [`rewritten_body`] is the body `reconcile` asks the plane to write in place of one whose
+//! source references the issue surface's mode forbids (#1199): every source reference
+//! neutralised, and in [`NeutraliserMode::Span`], when the body named its item by a sole
+//! reference, a closing Source line naming that item in a code span, so the rewritten body still
+//! names it. In [`NeutraliserMode::Drop`] it gets no Source line: the item is shown only from
+//! `mintswarm.item_sources`. A body with no forbidden reference needs no rewrite.
 
 use std::collections::{BTreeSet, HashSet};
 use std::ops::Range;
@@ -29,7 +36,9 @@ use mintswarm_domain::hosting::Host;
 use mintswarm_domain::ids::IssueNumber;
 use mintswarm_domain::markup::{self, Class};
 use mintswarm_domain::project::{ProjectRecord, TrackerRole};
-use mintswarm_domain::source_ref::{self, Finding, RepoLocator, SourceRefs, SourceRepo, Surface};
+use mintswarm_domain::source_ref::{
+    self, Finding, NeutraliserMode, RepoLocator, SourceRefs, SourceRepo, Surface,
+};
 
 /// The text a `Source:` opener, and so a Source line, starts with.
 const SOURCE_OPENER: &str = "Source:";
@@ -138,28 +147,85 @@ pub fn named_sources(
         &sources.refs,
     ));
     let openers = source_openers(body);
-    let named: Vec<&Finding> = if openers.is_empty() {
-        match references.as_slice() {
-            [only] => vec![only],
-            _ => Vec::new(),
-        }
-    } else {
-        // Each opener whose value is exactly one reference is a Source line naming it.
-        openers
-            .iter()
-            .filter_map(|value| references.iter().find(|found| found.range == *value))
-            .collect()
-    };
-    named
-        .into_iter()
+    if openers.is_empty() {
+        return sole(references, sources).iter().map(source_item).collect();
+    }
+    // Each opener whose value is exactly one reference is a Source line naming it.
+    openers
+        .iter()
+        .filter_map(|value| references.iter().find(|found| found.range == *value))
         .filter(|found| sources.targeted.contains(&found.item.repository))
-        .map(|found| {
-            SourceItem::new(
-                &found.item.repository.to_string(),
-                IssueNumber(found.item.number),
-            )
-        })
+        .map(source_item)
         .collect()
+}
+
+/// `body` as the plane rewrites it on the tracking tracker `landing` under `mode`, by the rule
+/// in the module documentation, or `None` when it needs no rewrite: the project has no source,
+/// or `mode` forbids none of the body's source references.
+///
+/// The result's own rewrite is `None` in the same mode, and in [`NeutraliserMode::Span`] it
+/// names the same item as `body`.
+pub fn rewritten_body(
+    body: &str,
+    landing: &RepoLocator,
+    sources: &ProjectSources,
+    mode: NeutraliserMode,
+) -> Option<String> {
+    if sources.is_empty() {
+        return None;
+    }
+    let findings = source_ref::find_in_mode(mode, body, Surface::IssueText, landing, &sources.refs);
+    if !findings.iter().any(|found| found.forbidden) {
+        return None;
+    }
+    let mut rewritten =
+        source_ref::neutralise_in_mode(mode, body, Surface::IssueText, landing, &sources.refs);
+    if mode == NeutraliserMode::Span
+        && let Some(found) = sole_reference(body, landing, sources)
+    {
+        if !rewritten.ends_with('\n') {
+            rewritten.push('\n');
+        }
+        rewritten.push_str(&format!(
+            "\n{SOURCE_OPENER} `{}#{}`\n",
+            found.item.repository, found.item.number
+        ));
+    }
+    Some(rewritten)
+}
+
+/// The reference by which `body` names its item without a `Source:` opener: its only top-level
+/// source reference, when its source targets the decision tracker.
+fn sole_reference(body: &str, landing: &RepoLocator, sources: &ProjectSources) -> Option<Finding> {
+    if sources.is_empty() || !source_openers(body).is_empty() {
+        return None;
+    }
+    let references = top_level(source_ref::find(
+        body,
+        Surface::IssueText,
+        landing,
+        &sources.refs,
+    ));
+    sole(references, sources)
+}
+
+/// The only one of `references`, when there is exactly one and its source targets the decision
+/// tracker.
+fn sole(mut references: Vec<Finding>, sources: &ProjectSources) -> Option<Finding> {
+    if references.len() != 1 {
+        return None;
+    }
+    references
+        .pop()
+        .filter(|only| sources.targeted.contains(&only.item.repository))
+}
+
+/// The source item `found` names.
+fn source_item(found: &Finding) -> SourceItem {
+    SourceItem::new(
+        &found.item.repository.to_string(),
+        IssueNumber(found.item.number),
+    )
 }
 
 /// The findings not inside an earlier finding, in text order.

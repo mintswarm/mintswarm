@@ -63,8 +63,9 @@ mod pg_tests {
     use std::time::Duration;
 
     use deadpool_postgres::{Manager, Pool, Runtime};
-    use mintswarm_core::migrations::apply;
+    use mintswarm_core::migrations;
     use mintswarm_core::plane::{self, Intervals, LEADER_LOCK_KEY, Leader, Readiness, probe};
+    use mintswarm_core::testing::merge_reads::{FakeMergeReads, unscripted_floors};
     use mintswarm_core::testing::pg;
     use mintswarm_core::testing::project::parts;
     use mintswarm_domain::project::ProjectRecord;
@@ -156,7 +157,7 @@ mod pg_tests {
     async fn a_standby_is_not_ready_until_the_leaders_session_ends() {
         let db = pg::database().await.expect("a test database");
         let (first_tx, mut first_rx) = watch::channel(Readiness::default());
-        let mut first = plane::start(db.config(), &[], &first_tx, fast())
+        let mut first = plane::start(db.config(), &[], &first_tx, fast(), &unscripted_floors())
             .await
             .expect("the first plane starts");
         wait_for(
@@ -169,7 +170,7 @@ mod pg_tests {
         let (second_tx, mut second_rx) = watch::channel(Readiness::default());
         let config = db.config().clone();
         let second = tokio::spawn(async move {
-            let leader = plane::start(&config, &[], &second_tx, fast()).await;
+            let leader = plane::start(&config, &[], &second_tx, fast(), &unscripted_floors()).await;
             (leader, second_tx)
         });
         wait_for(
@@ -254,7 +255,7 @@ mod pg_tests {
         let found = probe(&pool, &[first, second]).await;
         assert!(found.database && !found.migrations, "{found:?}");
 
-        apply(db.config(), &[first, second])
+        migrations::apply(db.config(), &[first, second], &unscripted_floors())
             .await
             .expect("the second file is applied");
         let found = probe(&pool, &[first, second]).await;
@@ -270,6 +271,7 @@ mod pg_tests {
             &[entry("alpha", 1), entry("beta", 2)],
             &tx,
             fast(),
+            &unscripted_floors(),
         )
         .await
         .expect("the plane starts");
@@ -282,7 +284,13 @@ mod pg_tests {
 
         let restarted = tokio::time::timeout(
             BOUND,
-            plane::start(db.config(), &[entry("alpha", 5)], &tx, fast()),
+            plane::start(
+                db.config(),
+                &[entry("alpha", 5)],
+                &tx,
+                fast(),
+                &unscripted_floors(),
+            ),
         )
         .await
         .expect("the restart takes the released lock")
@@ -298,7 +306,9 @@ mod pg_tests {
     #[tokio::test]
     async fn migrate_applies_the_embedded_tree_once() {
         let db = pg::database().await.expect("a test database");
-        let outcome = plane::migrate(db.config()).await.expect("migrates");
+        let outcome = plane::migrate(db.config(), &unscripted_floors())
+            .await
+            .expect("migrates");
         assert!(
             outcome
                 .applied
@@ -313,7 +323,23 @@ mod pg_tests {
             .expect("the catalogue is readable")
             .get(0);
         assert!(exists, "mintswarm.projects is created");
-        let again = plane::migrate(db.config()).await.expect("migrates again");
+        let again = plane::migrate(db.config(), &unscripted_floors())
+            .await
+            .expect("migrates again");
         assert!(again.applied.is_empty(), "{again:?}");
+    }
+
+    #[tokio::test]
+    async fn a_strict_start_over_the_embedded_tree_makes_no_merge_read() {
+        let db = pg::database().await.expect("a test database");
+        let (tx, _rx) = watch::channel(Readiness::default());
+        let floors = FakeMergeReads::default()
+            .failing_merge_commit(mintswarm_domain::hosting::RepoReadError::Unexpected)
+            .floors(true);
+        let leader = plane::start(db.config(), &[], &tx, fast(), &floors)
+            .await
+            .expect("the plane starts");
+        assert_eq!(floors.reads().merge_commit_calls(), 0);
+        drop(leader);
     }
 }

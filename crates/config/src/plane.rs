@@ -8,7 +8,9 @@
 //! (`apps`), and the settings the SecretStore is opened with, its key source among them
 //! (`secret_store`). Both are checked at load; `serve` opens the SecretStore from `secret_store`
 //! at start, and reads the sign-in App's `client_id` from `apps` for the github login
-//! providers. The installation settings (`installation`: the public
+//! providers. The plane source repository (`source_repository`), the repository
+//! mintswarm-server itself is built from, defaults to [`DEFAULT_SOURCE_REPOSITORY`] and may
+//! carry a token of its own, read without `apps` or `secret_store`. The installation settings (`installation`: the public
 //! origin, each App role's webhook URL and the config repository), the login providers
 //! (`providers`) and the bootstrap operators (`bootstrap_operators`) are read by the
 //! `installation` module; the start-up webhook warning reads them, the admin check of
@@ -16,8 +18,10 @@
 //! login providers of `AuthService` read `providers`.
 //!
 //! A fixed set of environment variables overrides keys of the file, each also in a `_FILE` form
-//! that names a file holding the value. The database URL and password, and the SecretStore key a
-//! variable gives, are secrets: neither the loaded settings nor any error shows them.
+//! that names a file holding the value. The database URL and password, the SecretStore key a
+//! variable gives, and the plane source repository's token are secrets: neither the loaded
+//! settings nor any error shows them, a YAML conversion error under `database` or
+//! `source_repository` included.
 //!
 //! The caller finds and reads the file; this module parses its text.
 
@@ -65,6 +69,10 @@ pub const DATABASE_URL_ENV: &str = "MINTSWARM_DATABASE_URL";
 pub const DATABASE_PASSWORD_ENV: &str = "MINTSWARM_DATABASE_PASSWORD";
 /// The variable that gives the SecretStore's key itself, overriding `secret_store.key`.
 pub const SECRET_STORE_KEY_ENV: &str = "MINTSWARM_SECRET_STORE_KEY";
+/// The variable that overrides `source_repository.token`.
+pub const SOURCE_TOKEN_ENV: &str = "MINTSWARM_SOURCE_TOKEN";
+/// `source_repository.repo` when absent: the upstream repository mintswarm is built from.
+pub const DEFAULT_SOURCE_REPOSITORY: &str = "mintswarm/mintswarm";
 /// The suffix of the form of an override variable that names a file holding the value.
 pub const FILE_SUFFIX: &str = "_FILE";
 /// `github_status.interval` when absent: one poll a minute.
@@ -175,6 +183,9 @@ pub struct PlaneConfig {
     /// (design #634 §9 input 7). False when absent or null, and then every GitHub action a person
     /// is offered becomes Open on GitHub.
     pub act_as_user: bool,
+    /// `source_repository`: the plane source repository and its optional token, the defaults
+    /// when absent.
+    pub source_repository: PlaneSourceRepository,
 }
 
 impl PlaneConfig {
@@ -355,6 +366,19 @@ pub struct DatabaseSettings {
     pub password: Option<Secret>,
 }
 
+/// `source_repository`: the plane source repository, the repository mintswarm-server itself is
+/// built from, read through the hosting integration at `github.api` for merge commits and
+/// commit ancestry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlaneSourceRepository {
+    /// `repo`: the repository, `owner/name`, [`DEFAULT_SOURCE_REPOSITORY`] when absent.
+    pub repo: String,
+    /// `token`, or [`SOURCE_TOKEN_ENV`]: the token its reads are sent with; `None` when neither
+    /// gives one, and its reads are then sent without a credential. Its `Debug` output never
+    /// shows it.
+    pub token: Option<Secret>,
+}
+
 /// An override's value and the variable it came from.
 struct Override {
     value: String,
@@ -380,7 +404,9 @@ struct Override {
 /// `apps`, a mapping keyed by the roles of [`APP_ROLE_SUFFIXES`], each role optional, and
 /// `secret_store`, a mapping of `key`, `installation`, a mapping of `public_origin`,
 /// `webhook_url`, `config_repository`, `ownership` and `admin_window`, `providers`, a mapping of login providers by id, and
-/// `bootstrap_operators`, a sequence of strings. Any other key is rejected. An empty text holds
+/// `bootstrap_operators`, a sequence of strings, and `source_repository`, a mapping of `repo`
+/// (`owner/name`, default [`DEFAULT_SOURCE_REPOSITORY`], also when the mapping leaves it out or
+/// it is null) and `token` (a non-empty string, optional). Any other key is rejected. An empty text holds
 /// no keys.
 ///
 /// An `apps` entry is a mapping of `slug` (a non-empty string) and `id` (a positive integer),
@@ -447,17 +473,18 @@ struct Override {
 /// is not a key. A record that breaks one of [`ProjectRecord::new`]'s invariants is refused at
 /// the entry's path. The three priority keys go into [`PlaneConfig::priority`], not the record.
 ///
-/// [`LISTEN_ENV`], [`DATABASE_URL_ENV`], [`DATABASE_PASSWORD_ENV`] and
-/// [`SECRET_STORE_KEY_ENV`] override `listen`, `database.url`, `database.password` and
-/// `secret_store.key`. Each may instead be given with [`FILE_SUFFIX`], as
+/// [`LISTEN_ENV`], [`DATABASE_URL_ENV`], [`DATABASE_PASSWORD_ENV`], [`SECRET_STORE_KEY_ENV`]
+/// and [`SOURCE_TOKEN_ENV`] override `listen`, `database.url`, `database.password`,
+/// `secret_store.key` and `source_repository.token`. Each may instead be given with [`FILE_SUFFIX`], as
 /// the path of a file that holds the value, with one trailing newline removed. Required keys
 /// are checked after the overrides, so a value given only by an override is enough.
 ///
 /// An override that cannot be used is [`Error::Schema`] with the variable's name as its path:
 /// both forms of one variable set, an empty or non-UTF-8 value, a file that cannot be read or is
 /// empty, and a [`LISTEN_ENV`] value that is not an address. No error quotes a value, only key
-/// and variable names, so neither the database URL, the password nor the SecretStore key can
-/// appear in one. The
+/// and variable names, so neither the database URL, the password, the SecretStore key nor the
+/// source repository's token can appear in one; a YAML conversion error under `database` or
+/// `source_repository` has its message replaced for the same reason. The
 /// exceptions are under `projects`: an invalid `work_branch`, refused with [`SetupError`]'s own
 /// text, and a record refused with [`ProjectRecordError`]'s, which quote branch names, keys and
 /// repositories, none of them secret.
@@ -471,7 +498,7 @@ pub fn load_plane_config(
     let value = if text.trim().is_empty() {
         Value::Null
     } else {
-        parse_yaml(text).map_err(redact_database)?
+        parse_yaml(text).map_err(redact_secrets)?
     };
     let root = Path::root();
     let empty = Map::new();
@@ -497,6 +524,7 @@ pub fn load_plane_config(
             "providers",
             "bootstrap_operators",
             "act_as_user",
+            "source_repository",
         ]
         .contains(&key.as_str())
     }) {
@@ -595,6 +623,11 @@ pub fn load_plane_config(
         }
     };
     let secret_store = secret_store(map.get("secret_store"), &root.key("secret_store"), &lookup)?;
+    let source_repository = source_repository(
+        map.get("source_repository"),
+        &root.key("source_repository"),
+        &lookup,
+    )?;
     let Sections {
         installation,
         providers,
@@ -616,6 +649,7 @@ pub fn load_plane_config(
         providers,
         bootstrap_operators,
         act_as_user,
+        source_repository,
     })
 }
 
@@ -735,6 +769,40 @@ fn secret_store(
         (None, None) => return Err(Error::schema(&key_path, "is missing")),
     };
     Ok(SecretStoreSettings { key })
+}
+
+/// `source_repository` at `path`: the repository, [`DEFAULT_SOURCE_REPOSITORY`] when absent or
+/// null, and the token, [`SOURCE_TOKEN_ENV`] winning over `token`. No error quotes the token.
+fn source_repository(
+    value: Option<&Value>,
+    path: &Path,
+    lookup: &impl Fn(&str) -> Option<OsString>,
+) -> Result<PlaneSourceRepository, Error> {
+    let empty = Map::new();
+    let map = match value {
+        None | Some(Value::Null) => &empty,
+        Some(value) => mapping(value, path)?,
+    };
+    only_keys(map, path, &["repo", "token"])?;
+    let repo = match map.get("repo") {
+        None | Some(Value::Null) => DEFAULT_SOURCE_REPOSITORY.to_owned(),
+        Some(value) => owner_and_name(value, &path.key("repo"))?,
+    };
+    let token = match map.get("token") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(token)) if !token.is_empty() => Some(Secret(token.clone())),
+        Some(_) => {
+            return Err(Error::schema(
+                &path.key("token"),
+                "must be a non-empty string",
+            ));
+        }
+    };
+    let token = match read_override(SOURCE_TOKEN_ENV, lookup)? {
+        Some(given) => Some(Secret(given.value)),
+        None => token,
+    };
+    Ok(PlaneSourceRepository { repo, token })
 }
 
 /// `secret_store.key` at `path`: a key-store entry.
@@ -893,16 +961,22 @@ pub(crate) fn is_http_url(url: &str) -> bool {
     !host.is_empty()
 }
 
-/// A YAML error under `database` with its message replaced, since a message may quote the
-/// scalar it concerns.
-fn redact_database(error: Error) -> Error {
+/// A YAML error under `database` or `source_repository` with its message replaced, since a
+/// message may quote the scalar it concerns.
+fn redact_secrets(error: Error) -> Error {
+    let secret = |path: &str| {
+        ["database", "source_repository"].iter().any(|key| {
+            path == *key
+                || path
+                    .strip_prefix(key)
+                    .is_some_and(|rest| rest.starts_with('.'))
+        })
+    };
     match error {
-        Error::Yaml { path, .. } if path == "database" || path.starts_with("database.") => {
-            Error::Yaml {
-                path,
-                message: "is not a value YAML converts; the value is not shown".to_owned(),
-            }
-        }
+        Error::Yaml { path, .. } if secret(&path) => Error::Yaml {
+            path,
+            message: "is not a value YAML converts; the value is not shown".to_owned(),
+        },
         error => error,
     }
 }

@@ -45,6 +45,14 @@
 //! a later body that names no source leaves them, and stubs, gone and foreign reads record
 //! none.
 //!
+//! In the same write, after the pairs, a full row whose body holds a source reference that
+//! [`mode_for`] the issue surface forbids also coalesces one body rewrite job
+//! ([`body_rewrite_job`]) with the body [`sources::rewritten_body`] gives and the digest of the
+//! body read, so the pairs always commit before the body loses its reference, and a refused
+//! coalesce rolls the row, the pairs and the events back. A rewritten body longer than
+//! [`ISSUE_BODY_LIMIT`] characters is not planned, and is logged. Stubs, gone and foreign reads,
+//! and a handler built without sources plan none.
+//!
 //! A run that finds nothing changed only stamps the row's `reconciled_at` and enqueues no
 //! `replan`. Built [`Reconcile::with_priority_reads`], every run for a number in the project's
 //! repository, closes included, also marks it on the project's `priority_read` job in the same
@@ -75,7 +83,7 @@ use mintswarm_domain::item_dag::{
     ObservedIssue, ReplanCause, RowWrite, Surface, TrackedItem, TrackerFields, diff,
 };
 use mintswarm_domain::queue::RetryClass;
-use mintswarm_domain::source_ref::RepoLocator;
+use mintswarm_domain::source_ref::{self, RepoLocator, mode_for};
 use mintswarm_domain::time::parse_utc_seconds;
 use mintswarm_domain::tracker::{
     Collaborators, Dependency, Direction, Issue, Issues, LabelHistory, LabelSetters, Links, Login,
@@ -97,7 +105,10 @@ use crate::item_dag::sources::{self, ProjectSources, SourceItem};
 use crate::item_dag::{
     Bookkeeping, ItemDag, ItemWrite, Mark, PgItemDag, StoredItem, TrackedItems, TrackedItemsError,
 };
-use crate::queue::{LockedTx, PgJobQueue, PgJobQueueError, TxError, TxFailure};
+use crate::queue::{
+    ISSUE_BODY_LIMIT, LockedTx, PgJobQueue, PgJobQueueError, TxError, TxFailure, body_digest,
+    body_rewrite_job,
+};
 use crate::state_sync::queue::PENDING_RETRY;
 use crate::tracker::{ReadFailure, ReadFailureKind, attempt_failure};
 use crate::watch::item_events::Changes;
@@ -327,6 +338,32 @@ impl<R: ReconcileReads + 'static> Reconcile<R> {
         sources::named_sources(&issue.body, &landing, project_sources)
     }
 
+    /// The body rewrite job `issue`'s body calls for, as an item of the project's repository
+    /// `own`: `None` when the body needs no rewrite, or when the rewritten body is longer than
+    /// [`ISSUE_BODY_LIMIT`] characters, which is logged.
+    fn rewrite(&self, project: &ProjectId, own: &str, issue: &Issue) -> Option<NewJob> {
+        let project_sources = self.sources.get(project)?;
+        let landing = RepoLocator::parse(own).ok()?;
+        let body = sources::rewritten_body(
+            &issue.body,
+            &landing,
+            project_sources,
+            mode_for(source_ref::Surface::IssueText),
+        )?;
+        let length = body.chars().count();
+        if length > ISSUE_BODY_LIMIT {
+            tracing::warn!(target: "reconcile", project = %project.0, issue = issue.number.0,
+                length, "the rewritten body is past the tracker's limit, so it is not written");
+            return None;
+        }
+        Some(body_rewrite_job(
+            project,
+            &issue.number,
+            body_digest(&issue.body),
+            body,
+        ))
+    }
+
     /// The handler that also marks each number of the project's repository it reconciles,
     /// closes included, on the project's `priority_read` job in its locked transaction
     /// ([`priority_read::mark_issue_in`]), so the issue's priority is read at once. Only for a
@@ -543,6 +580,7 @@ impl<R: ReconcileReads + 'static> Reconcile<R> {
             Read::Gone | Read::Foreign(_) => None,
         };
         let mut named = BTreeSet::new();
+        let mut rewrite = None;
         let observed = match read {
             Read::Full(full) => {
                 let parent_key = full
@@ -576,6 +614,7 @@ impl<R: ReconcileReads + 'static> Reconcile<R> {
                 )?;
                 if judged.full {
                     named = self.named(key.project(), own, &full.issue);
+                    rewrite = self.rewrite(key.project(), own, &full.issue);
                 }
                 for dependency in &full.blockers {
                     let blocker = dependency_key(key.project(), dependency);
@@ -644,6 +683,9 @@ impl<R: ReconcileReads + 'static> Reconcile<R> {
                 if !named.is_empty() {
                     items.add_sources(key, &named).await?;
                 }
+                if let Some(job) = rewrite.take() {
+                    PgJobQueue::coalesce_in(tx, job).await?;
+                }
                 changes.item_written(key, Some(stored.version), &written);
                 targets.add(key, change.causes);
                 let before = stored.item.row.state;
@@ -690,6 +732,9 @@ impl<R: ReconcileReads + 'static> Reconcile<R> {
                 let written = items.write(write).await?;
                 if !named.is_empty() {
                     items.add_sources(key, &named).await?;
+                }
+                if let Some(job) = rewrite.take() {
+                    PgJobQueue::coalesce_in(tx, job).await?;
                 }
                 changes.item_written(key, None, &written);
                 targets.add(key, change.causes);

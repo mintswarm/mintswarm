@@ -7,7 +7,8 @@
 //! probe definitions, the activity rules, which share one schema between the runner's defaults
 //! and `metrics.activity` in the repository config, the GitHub host settings both the plane and
 //! the runner read ([`GithubSettings`]), and the project setup file ([`load_project_setup`]), the
-//! dogfood stand-in for the project record.
+//! dogfood stand-in for the project record, whose repositories and trackers alone
+//! [`read_setup_trackers`] reads for setup's fork onboarding.
 //!
 //! The project's factory definitions and factory settings, split into the documents of design
 //! #892 §5.1 and design #900 §7–§8 ([`DefinitionsDocument`], [`RepositoryDocument`],
@@ -114,10 +115,11 @@ pub use pipelines::{
 pub use plane::{
     APP_ROLE_SUFFIXES, AppSettings, ApprovalsSettings, DATABASE_PASSWORD_ENV, DATABASE_URL_ENV,
     DEFAULT_ASSIGNMENT_TIMEOUT, DEFAULT_GITHUB_STATUS_ENDPOINT, DEFAULT_GITHUB_STATUS_INTERVAL,
-    DEFAULT_PHASE2_GUARD, DEFAULT_PRIORITY_KNEE, DatabaseSettings, DevelopmentRunner, FILE_SUFFIX,
-    GithubStatusSettings, Host, KeyEntry, KeySource, LISTEN_ENV, MAX_ASSIGNMENT_TIMEOUT,
-    MAX_GITHUB_STATUS_INTERVAL, MAX_PHASE2_GUARD, MAX_PRIORITY_KNEE, PlaneConfig, PrioritySettings,
-    QueueSettings, SECRET_STORE_KEY_ENV, Secret, SecretStoreSettings, app_name, load_plane_config,
+    DEFAULT_PHASE2_GUARD, DEFAULT_PRIORITY_KNEE, DEFAULT_SOURCE_REPOSITORY, DatabaseSettings,
+    DevelopmentRunner, FILE_SUFFIX, GithubStatusSettings, Host, KeyEntry, KeySource, LISTEN_ENV,
+    MAX_ASSIGNMENT_TIMEOUT, MAX_GITHUB_STATUS_INTERVAL, MAX_PHASE2_GUARD, MAX_PRIORITY_KNEE,
+    PlaneConfig, PlaneSourceRepository, PrioritySettings, QueueSettings, SECRET_STORE_KEY_ENV,
+    SOURCE_TOKEN_ENV, Secret, SecretStoreSettings, app_name, load_plane_config,
 };
 pub use probes::{
     DEFAULT_PROBE_TIMEOUT, DetectMethod, ProbeDefinition, ProbeOrigin, load_probe_definition,
@@ -138,7 +140,7 @@ pub use schema::{
     check_landing, check_plan_approval, check_report, check_review, load_repo_config,
     load_repo_config_with_roles,
 };
-pub use setup::load_project_setup;
+pub use setup::{SetupTrackers, load_project_setup, read_setup_trackers};
 pub use shlex::{SplitError, is_shell_punctuation, shell_words, shlex_split};
 pub use stage_definition::{
     StageDefinitionError, StageFileError, StageFrontmatter, Tier, opens_with_frontmatter,

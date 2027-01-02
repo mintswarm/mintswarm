@@ -29,15 +29,18 @@ pub use trust::{AuthorAssociation, Evidence, is_trusted};
 use crate::facts::catalogue::Stage;
 
 /// The marker lines that make a factory comment part of the corpus: the steer line, and the
-/// opening line of every plan, design and decomposition approval or rejection record. A line
-/// counts when, trimmed, it equals one of them.
-pub const KNOWN_MARKERS: [&str; 7] = [
+/// opening line of every plan, design and decomposition approval, changes request or rejection
+/// record. A line counts when, trimmed, it equals one of them.
+pub const KNOWN_MARKERS: [&str; 10] = [
     "<!-- mintswarm: steer -->",
     "<!-- mintswarm: plan approved -->",
+    "<!-- mintswarm: plan changes_requested -->",
     "<!-- mintswarm: plan rejected -->",
     "<!-- mintswarm: design approved -->",
+    "<!-- mintswarm: design changes_requested -->",
     "<!-- mintswarm: design rejected -->",
     "<!-- mintswarm: decomposition approved -->",
+    "<!-- mintswarm: decomposition changes_requested -->",
     "<!-- mintswarm: decomposition rejected -->",
 ];
 

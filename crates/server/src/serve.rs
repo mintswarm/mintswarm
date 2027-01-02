@@ -20,7 +20,9 @@
 //! Before anything connects or binds, `serve` refuses settings it cannot serve: a project with
 //! a code repository ([`needs_keeper`]) when the settings give no `apps.keeper`
 //! ([`ServeError::Keeper`]), and a github login provider when they give no
-//! `apps.sign-in.client_id` ([`ServeError::GitHubLogin`]).
+//! `apps.sign-in.client_id` ([`ServeError::GitHubLogin`]). It also builds the plane source
+//! repository's reader, which resolves the pending migrations' code-floor headers, and stops when
+//! it cannot ([`ServeError::SourceRepository`]).
 //!
 //! Right after it loads the webhook secret, still before anything connects or binds, `serve`
 //! opens the SecretStore from the settings' `secret_store` with [`PgSecretStore::open`]. A key
@@ -191,11 +193,13 @@ use mintswarm_core::item_dag::PgItemDag;
 use mintswarm_core::item_dag::sources::ProjectSources;
 use mintswarm_core::job_log::PgJobLog;
 use mintswarm_core::keeper::shape::PgHeadShapes;
+use mintswarm_core::migrations::{self, ApplyError, CodeFloors};
 use mintswarm_core::mint::MintError;
 use mintswarm_core::observe::ObserveService;
 use mintswarm_core::pins::github::GitHubPinHost;
 use mintswarm_core::pins::{PgPins, PinHost};
 use mintswarm_core::plane::{self, DatabaseConfigError, Intervals, Leader, Readiness, StartError};
+use mintswarm_core::plane_source;
 use mintswarm_core::priority::PgPriority;
 use mintswarm_core::probe::github::GitHubProbeHost;
 use mintswarm_core::probe::{ProbeReruns, ProbeRun, ProjectProbeHost, probe_loop};
@@ -222,7 +226,7 @@ use mintswarm_core::watch::{
     WatchService, appender, follow_head, prune_periodically, settings_push, trust_loop,
 };
 use mintswarm_domain::auth::{AcceptancePolicy, SecretRef};
-use mintswarm_domain::hosting::{GitHost, Host};
+use mintswarm_domain::hosting::{GitHost, Host, MergeReads};
 use mintswarm_domain::ids::{GitHubUserId, ProjectId, ProviderId};
 use mintswarm_domain::project::{AppRole, ProjectRecord};
 use mintswarm_domain::setup::ProjectSetup;
@@ -330,6 +334,10 @@ pub enum ServeError {
     /// The client of GitHub's status page could not be built.
     #[error("cannot build the GitHub status page client")]
     StatusPage(#[source] ClientError),
+    /// The plane source repository's reader, which resolves the migrations' code-floor
+    /// headers, could not be built.
+    #[error("cannot build the plane source repository's reader")]
+    SourceRepository(#[source] ClientError),
     /// An address could not be bound.
     #[error(transparent)]
     Listen(webhooks::ServeError),
@@ -378,6 +386,9 @@ pub struct ServeSettings {
     pub self_logins: Vec<Login>,
     /// The delivery log file each accepted delivery is also appended to, if any.
     pub log: Option<PathBuf>,
+    /// Whether a pending migration whose code-floor header does not resolve refuses the start,
+    /// `--strict-code-floors`.
+    pub strict_code_floors: bool,
 }
 
 /// Why a delivery answered `202` was not stored.
@@ -2856,7 +2867,7 @@ async fn read_webhook_secrets(
     shared: Option<Secret>,
     interval: Duration,
 ) -> Result<Secrets, ServeError> {
-    if !config.apps.values().any(|app| app.webhook_secret.is_some()) {
+    if !reads_webhook_secrets(config) {
         return Ok(Secrets::new(shared));
     }
     let pool = plane::open_pool(database)?;
@@ -3464,6 +3475,17 @@ fn start_state_sync(
 /// then starts the plane as [`plane::start`] does: while it waits for the leader lock it is a
 /// standby, whose `/readyz` answers `503`, but it receives and serves the API all the same.
 ///
+/// Once the settings refusals have passed, it starts the descent gate's first check, with
+/// [`migrations::descend`] on floors built [`with_gate`](CodeFloors::with_gate) and the
+/// binary's [`build_commit`](fn@crate::build_commit). The check waits while the database
+/// cannot be reached or its migration ledger read, trying every second, with the `watch_log`
+/// `waiting_to_open` line whenever the failure's class changes. Binding does not wait for it,
+/// but every use of the database does: the App keys' read and the read of the Apps' own webhook
+/// secrets, and the opens of the watch logs and of every job queue pool, so nothing reads or
+/// writes the database before it passes, [`plane::start`] included, which then checks again
+/// under the migration lock before it applies and once more after, answering from the same
+/// floors' memo. A refusal of any of them stops `serve` with that error, as a failed start does.
+///
 /// Beside the host task it starts the trust loops with [`spawn_trust`], as the keeper App on
 /// `config.github.api` ([`GITHUB_API`](mintswarm_github::GITHUB_API) by default), with the one
 /// keeper token client that `reconcile`, `pin` and state-sync use too, the probe loops with
@@ -3549,6 +3571,11 @@ async fn serve_plane(
     let status_page = StatusPageClient::new(config.github_status.endpoint.clone())
         .map_err(ServeError::StatusPage)?;
     let database = plane::database_config(&config.database)?;
+    let floors = Arc::new(
+        plane_source::code_floors(&config, settings.strict_code_floors)
+            .map_err(ServeError::SourceRepository)?
+            .with_gate(crate::build_commit()),
+    );
     // The shared secret may be unset only when every role with an `apps` entry has its own.
     let shared = match webhooks::load_secret(&settings.secret, |var| std::env::var_os(var)).await {
         Ok(secret) => Some(secret),
@@ -3566,29 +3593,47 @@ async fn serve_plane(
     .map_err(ServeError::SecretStore)?;
     // Pinned once: the App keys' read, the start and the wait below all race it.
     tokio::pin!(stop);
+    // The descent gate's first check, which every use of the database below waits for; held
+    // until `serve_plane` returns, which aborts it.
+    let (passed_tx, passed) = watch::channel(false);
+    let mut gate = JoinSet::new();
+    gate.spawn(gate_task(database.clone(), Arc::clone(&floors), passed_tx));
     let roles = app_key_roles(&config);
     let mut keys = if roles.is_empty() {
         BTreeMap::new()
     } else {
         let pool = plane::open_pool(&database)?;
-        let reading = read_app_keys(
-            &pool,
-            &secret_store,
-            &config.apps,
-            &roles,
-            OPEN_INTERVAL,
-            |error| write_report(&Report::StoreWaiting(chain(error))),
+        let reading = gated(
+            passed.clone(),
+            read_app_keys(
+                &pool,
+                &secret_store,
+                &config.apps,
+                &roles,
+                OPEN_INTERVAL,
+                |error| write_report(&Report::StoreWaiting(chain(error))),
+            ),
         );
         tokio::select! {
             keys = reading => keys,
+            refused = gate_refused(&mut gate) => return Err(refused),
             // Nothing is bound yet, so there is nothing to stop.
             () = &mut stop => return Ok(()),
         }
     };
-    let secrets = tokio::select! {
-        secrets = read_webhook_secrets(&config, &database, &secret_store, shared, OPEN_INTERVAL) => {
-            secrets?
+    // Only a role's own webhook secret is read from the database, so only then does the read
+    // wait for the gate, and binding with it.
+    let reading = read_webhook_secrets(&config, &database, &secret_store, shared, OPEN_INTERVAL);
+    let reading = async {
+        if reads_webhook_secrets(&config) {
+            gated(passed.clone(), reading).await
+        } else {
+            reading.await
         }
+    };
+    let secrets = tokio::select! {
+        secrets = reading => secrets?,
+        refused = gate_refused(&mut gate) => return Err(refused),
         // Nothing is bound yet, so there is nothing to stop.
         () = &mut stop => return Ok(()),
     };
@@ -3645,18 +3690,27 @@ async fn serve_plane(
     let membership_changes = membership_changes(&config, &database)?;
     let echo_links = echo_links(&config, &database)?;
     let log = open_log().map_err(ServeError::DeliveryLog)?;
-    let open = plane::open_watch_log(&database, OPEN_INTERVAL, |error| {
-        write_report(&Report::StoreWaiting(chain(error)));
-    })?;
+    let open = gated(
+        passed.clone(),
+        plane::open_watch_log(&database, OPEN_INTERVAL, |error| {
+            write_report(&Report::StoreWaiting(chain(error)));
+        })?,
+    );
     // The plane events' own watch log: the host's open reports the wait already.
-    let open_plane_events = plane::open_watch_log(&database, OPEN_INTERVAL, |_| {})?;
+    let open_plane_events = gated(
+        passed.clone(),
+        plane::open_watch_log(&database, OPEN_INTERVAL, |_| {})?,
+    );
     // Every locked transaction of the plane's queues and DAGs reports its lock wait here, under
     // the lock, so the report only sends it on; this task writes the lines outside the lock.
     // Held until `serve_plane` returns.
     let (lock_report, _lock_writer) = lock_wait_writer();
-    let open_queue = plane::open_job_queue(&database, OPEN_INTERVAL, |error| {
-        write_report(&Report::QueueWaiting(chain(error)));
-    })?;
+    let open_queue = gated(
+        passed.clone(),
+        plane::open_job_queue(&database, OPEN_INTERVAL, |error| {
+            write_report(&Report::QueueWaiting(chain(error)));
+        })?,
+    );
     // Each project's priority scores, knee and guard order its runner takes and assigner passes.
     let priority = config.priority.clone();
     let queue_report = lock_report.clone();
@@ -3669,7 +3723,10 @@ async fn serve_plane(
     // The API listener's pool, under the same priority settings, so a session's take charges
     // and its directive read ranks as a runner take does: the executor's queue reports the wait
     // already.
-    let open_reads = plane::open_job_queue(&database, OPEN_INTERVAL, |_| {})?;
+    let open_reads = gated(
+        passed.clone(),
+        plane::open_job_queue(&database, OPEN_INTERVAL, |_| {})?,
+    );
     let api_priority = config.priority.clone();
     let reads_report = lock_report.clone();
     let open_reads = async move {
@@ -3717,7 +3774,10 @@ async fn serve_plane(
             listener,
             // The head shapes' own queue: the executor's queue reports the wait already.
             {
-                let open = plane::open_job_queue(&database, OPEN_INTERVAL, |_| {})?;
+                let open = gated(
+                    passed.clone(),
+                    plane::open_job_queue(&database, OPEN_INTERVAL, |_| {})?,
+                );
                 async move { open.await.with_lock_report(lock_report) }
             },
         )),
@@ -3733,7 +3793,10 @@ async fn serve_plane(
     let polls = Polls::new(Arc::clone(&totals));
     *totals_task = Some(spawn_totals(
         Arc::clone(&totals),
-        plane::open_job_queue(&database, OPEN_INTERVAL, |_| {})?,
+        gated(
+            passed.clone(),
+            plane::open_job_queue(&database, OPEN_INTERVAL, |_| {})?,
+        ),
     ));
 
     let (receiver, deliveries, mut writer) = match log {
@@ -4054,14 +4117,20 @@ async fn serve_plane(
         write_report,
     ));
 
-    let start = plane::start(
-        &database,
-        &config.projects,
-        &readiness_tx,
-        Intervals::default(),
+    // The leader lock's connection and the migrations wait for the gate's first check too.
+    let start = gated(
+        passed.clone(),
+        plane::start(
+            &database,
+            &config.projects,
+            &readiness_tx,
+            Intervals::default(),
+            &*floors,
+        ),
     );
     let started = tokio::select! {
         started = start => Ok(started),
+        refused = gate_refused(&mut gate) => Err(Early::Gate(refused)),
         () = &mut stop => Err(Early::Stop),
         served = &mut server => Err(Early::Server(served)),
         hosted = &mut host => Err(Early::Host(hosted)),
@@ -4091,6 +4160,7 @@ async fn serve_plane(
     let ended = tokio::select! {
         () = &mut stop => Early::Stop,
         () = leader.lost() => Early::LeaderLost,
+        refused = gate_refused(&mut gate) => Early::Gate(refused),
         served = &mut server => Early::Server(served),
         hosted = &mut host => Early::Host(hosted),
         ended = log_ended(&mut writer) => Early::Log(ended),
@@ -4108,10 +4178,12 @@ async fn serve_plane(
     .await
 }
 
-/// What ended `serve`'s wait before [`finish`]: the stop, a lost lock, or a task that ended.
+/// What ended `serve`'s wait before [`finish`]: the stop, a lost lock, the descent gate's
+/// refusal, or a task that ended.
 enum Early {
     Stop,
     LeaderLost,
+    Gate(ServeError),
     Server(Result<io::Result<()>, JoinError>),
     Host(Result<Result<(), ServeError>, JoinError>),
     Log(webhooks::ServeError),
@@ -4137,11 +4209,78 @@ impl Early {
         match self {
             Self::Stop => (server, host, None, Ok(())),
             Self::LeaderLost => (server, host, None, Err(ServeError::LeaderLost)),
+            Self::Gate(refused) => (server, host, None, Err(refused)),
             Self::Server(served) => (Task::Finished(served), host, None, Ok(())),
             Self::Host(hosted) => (server, Task::Finished(hosted), None, Ok(())),
             Self::Log(ended) => (server, host, Some(ended), Ok(())),
         }
     }
+}
+
+/// Runs the descent gate of `floors` on the database of `database` for `serve`, and sends `true`
+/// on `passed` once it passes, then pends for good, holding `passed`; it returns only with the
+/// gate's refusal.
+///
+/// While the database cannot be connected or its migration ledger read, or a statement gets no
+/// answer, it tries again every [`OPEN_INTERVAL`], and from its second failed try on writes a
+/// [`Report::StoreWaiting`] line whenever the failure's class changes. It reads nothing of the
+/// source repository until the ledger has been read, so the wait spends no read.
+async fn gate_task<M: MergeReads + 'static>(
+    database: plane::Config,
+    floors: Arc<CodeFloors<M>>,
+    passed: watch::Sender<bool>,
+) -> ApplyError {
+    let mut failed = false;
+    let mut reported = None;
+    loop {
+        match migrations::descend(&database, &floors).await {
+            Ok(()) => {
+                let _ = passed.send(true);
+                return std::future::pending().await;
+            }
+            Err(
+                error @ (ApplyError::Connect { .. }
+                | ApplyError::Lock { .. }
+                | ApplyError::Ledger { .. }
+                | ApplyError::Unanswered { .. }),
+            ) => {
+                let class = std::mem::discriminant(&error);
+                if failed && reported != Some(class) {
+                    reported = Some(class);
+                    write_report(&Report::StoreWaiting(chain(&error)));
+                }
+                failed = true;
+            }
+            Err(refused) => return refused,
+        }
+        tokio::time::sleep(OPEN_INTERVAL).await;
+    }
+}
+
+/// Resolves once the descent gate's task has ended, with its refusal as `serve`'s error.
+async fn gate_refused(gate: &mut JoinSet<ApplyError>) -> ServeError {
+    match gate.join_next().await {
+        Some(Ok(refused)) => ServeError::Start(StartError::Migrate(refused)),
+        Some(Err(_)) | None => ServeError::Watch {
+            reason: "the descent gate's task failed",
+            source: None,
+        },
+    }
+}
+
+/// `open` once the descent gate has passed, as `passed` says; never when it refused.
+async fn gated<F: Future>(mut passed: watch::Receiver<bool>, open: F) -> F::Output {
+    if passed.wait_for(|passed| *passed).await.is_err() {
+        // The gate's task ended without passing, which `serve` reads as its refusal.
+        std::future::pending::<()>().await;
+    }
+    open.await
+}
+
+/// Whether `serve` reads an App's own webhook secret, the one start read that, beside the App
+/// keys, waits for the database before binding.
+fn reads_webhook_secrets(config: &PlaneConfig) -> bool {
+    config.apps.values().any(|app| app.webhook_secret.is_some())
 }
 
 /// Resolves once the log writer has ended, with why; never without a log.
@@ -4815,6 +4954,7 @@ projects:
             },
             self_logins: Vec::new(),
             log: None,
+            strict_code_floors: false,
         };
         let log = DeliveryLog::with_writer("panics.jsonl".into(), Panicking);
         let running = tokio::spawn(run_with_log(

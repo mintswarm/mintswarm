@@ -77,6 +77,8 @@
 //! installation token and kept for 15 minutes.
 //! [`field_ids`] is the field-id cache: the ids of a tracker mapping's field-mode fields,
 //! resolved from their names per field account and kept per settings commit.
+//! [`plane_source`] builds the plane source repository's merge commit and ancestry reader from
+//! the plane's settings alone, with its own token or none.
 
 pub mod accepted_states;
 pub mod action_endpoints;
@@ -118,6 +120,7 @@ pub mod observe;
 pub mod permissions;
 pub mod pins;
 pub mod plane;
+pub mod plane_source;
 pub mod priority;
 pub mod probe;
 pub mod projects;

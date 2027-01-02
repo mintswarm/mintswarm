@@ -61,7 +61,7 @@ use mintswarm_config::{
 use mintswarm_core::auth_service::web::CALLBACK_PATH;
 use mintswarm_core::auth_service::{host_pool, mint_login_token};
 use mintswarm_core::ext::{PgSecretStore, PgTx, SecretStore, SecretStoreError};
-use mintswarm_core::plane;
+use mintswarm_core::{plane, plane_source};
 use mintswarm_domain::auth::SecretRef;
 use mintswarm_domain::project::AppRole;
 use mintswarm_github::{
@@ -360,7 +360,19 @@ async fn prepare<L>(
         Ok(database) => database,
         Err(error) => return fail(stderr, chain(&error)),
     };
-    match plane::migrate(&database).await {
+    let floors = match plane_source::code_floors(config, false) {
+        Ok(floors) => floors.with_gate(crate::build_commit()),
+        Err(error) => {
+            return fail(
+                stderr,
+                format!(
+                    "cannot build the plane source repository's reader: {}",
+                    chain(&error)
+                ),
+            );
+        }
+    };
+    match plane::migrate(&database, &floors).await {
         Ok(outcome) => say(
             stdout,
             &format!("applied {} migration(s)", outcome.applied.len()),

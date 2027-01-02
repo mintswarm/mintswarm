@@ -16,6 +16,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use deadpool_postgres::{Manager, Pool, Runtime};
 use mintswarm_core::migrations;
+use mintswarm_core::testing::merge_reads::unscripted_floors;
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::testing::watch_log as spec;
 use mintswarm_core::watch::{
@@ -292,7 +293,7 @@ async fn the_embedded_tree_creates_the_watch_tables_once() {
     assert!(!rows[0].get::<_, Uuid>(0).is_nil());
     assert_eq!(rows[0].get::<_, Option<Uuid>>(1), None);
 
-    let again = migrations::apply(db.config(), migrations::embedded())
+    let again = migrations::apply(db.config(), migrations::embedded(), &unscripted_floors())
         .await
         .unwrap();
     assert!(again.applied.is_empty(), "{:?}", again.applied);

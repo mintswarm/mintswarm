@@ -953,6 +953,16 @@ impl GitHubReads {
 
     /// The JSON at `path`, revalidated against the ETag cache.
     pub(crate) async fn get(&self, token: &Token, path: &str) -> Result<Arc<Value>, ReadError> {
+        Ok(self.get_page(Some(token), path).await?.0.body)
+    }
+
+    /// The JSON at `path`, revalidated against the ETag cache, read with `token` when one is
+    /// given and without a credential when it is `None`.
+    pub(crate) async fn get_as(
+        &self,
+        token: Option<&Token>,
+        path: &str,
+    ) -> Result<Arc<Value>, ReadError> {
         Ok(self.get_page(token, path).await?.0.body)
     }
 
@@ -960,13 +970,13 @@ impl GitHubReads {
     /// reply's own `Date`, which is never cached: a 304 gives its own.
     async fn get_page(
         &self,
-        token: &Token,
+        token: Option<&Token>,
         path: &str,
     ) -> Result<(Page, Option<String>), ReadError> {
         let cached = self.cache().get(&path.to_owned());
         let reply = self
             .rest
-            .get(path, token, cached.as_ref().map(|(etag, _)| etag.as_str()))
+            .get_as(path, token, cached.as_ref().map(|(etag, _)| etag.as_str()))
             .await?;
         if reply.status == StatusCode::NOT_MODIFIED {
             let (_, page) = cached.ok_or_else(|| {
@@ -1075,7 +1085,7 @@ impl GitHubReads {
         let mut first = None;
         for number in 1..=max_pages {
             let page_path = format!("{path}{separator}per_page={PER_PAGE}&page={number}");
-            let (page, date) = self.get_page(token, &page_path).await?;
+            let (page, date) = self.get_page(Some(token), &page_path).await?;
             let list = match items {
                 Some(key) => page.body.get(key),
                 None => Some(page.body.as_ref()),

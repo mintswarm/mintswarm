@@ -4,7 +4,9 @@
 //!
 //! The ledger is keyed by (schema, version), so a migration is applied once whatever its
 //! position in the chain. A row records the up file's name, its kind and the sha256 of its
-//! bytes; the floor columns stay empty until floors land. [`plan`] is the one definition of
+//! bytes, and, for a file with a code-floor header, its code floor: the change, the change's
+//! merge commit when it resolved, and the plane source repository. A file without the header
+//! leaves the three floor columns empty, and down refuses to cross a row that has one. [`plan`] is the one definition of
 //! what is pending: [`apply`](super::apply) runs it under its lock, [`plan_database`] runs it on
 //! a database's ledger without writing, and a caller without a database passes its own rows.
 
@@ -27,6 +29,9 @@ pub const LEDGER_TABLE: &str = "ledger";
 
 /// The kind of a row written for an up file of the tree.
 pub(crate) const KIND_MIGRATION: &str = "migration";
+
+/// The kind of a baseline's row, which down never crosses.
+pub(crate) const KIND_BASELINE: &str = "baseline";
 
 /// Creates the ledger's schema and table when they are missing. Idempotent; it runs only under
 /// the migration lock, so two runs never race on the catalogue.
@@ -52,12 +57,29 @@ pub(crate) async fn bootstrap(client: &LimitedClient) -> Result<(), StatementErr
 }
 
 /// The statement that records an applied file, with the parameters schema, version, name,
-/// kind and sha256.
+/// kind, sha256, and the code floor's change, commit and source, each NULL when there is none.
 pub(crate) fn insert_statement() -> String {
     format!(
-        "INSERT INTO {LEDGER_SCHEMA}.{LEDGER_TABLE} (schema, version, name, kind, sha256) \
-         VALUES ($1, $2, $3, $4, $5)"
+        "INSERT INTO {LEDGER_SCHEMA}.{LEDGER_TABLE} \
+         (schema, version, name, kind, sha256, floor_change, floor_commit, floor_source) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)"
     )
+}
+
+/// The statement that fills in a code floor row's commit once the descent gate has re-resolved
+/// its change, with the parameters schema, version, commit and change. It runs only under the
+/// migration lock, and fills a row only once: a row whose commit is set, or whose change is
+/// another, is left as it is.
+pub(crate) fn update_floor_statement() -> String {
+    format!(
+        "UPDATE {LEDGER_SCHEMA}.{LEDGER_TABLE} SET floor_commit = $3 \
+         WHERE schema = $1 AND version = $2 AND floor_change = $4 AND floor_commit IS NULL"
+    )
+}
+
+/// The statement that deletes a reverted file's row, with the parameters schema and version.
+pub(crate) fn delete_statement() -> String {
+    format!("DELETE FROM {LEDGER_SCHEMA}.{LEDGER_TABLE} WHERE schema = $1 AND version = $2")
 }
 
 /// One ledger row, as the planner reads it.
@@ -73,6 +95,12 @@ pub struct LedgerRow {
     pub kind: String,
     /// The sha256 of the up file's bytes.
     pub sha256: Vec<u8>,
+    /// The code floor's change, when the row has one.
+    pub floor_change: Option<i64>,
+    /// The code floor's commit, when the row has one.
+    pub floor_commit: Option<String>,
+    /// The code floor's source, when the row has one.
+    pub floor_source: Option<String>,
 }
 
 /// Reads every ledger row, sorted by schema and version, in one read-only `REPEATABLE READ`
@@ -104,8 +132,8 @@ async fn read_rows(client: &LimitedClient) -> Result<Vec<LedgerRow>, StatementEr
         client
             .query(
                 &format!(
-                    "SELECT schema, version, name, kind, sha256 FROM {LEDGER_SCHEMA}.{LEDGER_TABLE} \
-                     ORDER BY schema, version"
+                    "SELECT schema, version, name, kind, sha256, floor_change, floor_commit, \
+                     floor_source FROM {LEDGER_SCHEMA}.{LEDGER_TABLE} ORDER BY schema, version"
                 ),
                 &[],
             )
@@ -122,6 +150,9 @@ async fn read_rows(client: &LimitedClient) -> Result<Vec<LedgerRow>, StatementEr
                 name: row.try_get(2)?,
                 kind: row.try_get(3)?,
                 sha256: row.try_get(4)?,
+                floor_change: row.try_get(5)?,
+                floor_commit: row.try_get(6)?,
+                floor_source: row.try_get(7)?,
             })
         })
         .collect()
@@ -226,6 +257,9 @@ pub fn recorded(report: &Report, tree: &[(&str, &[u8])]) -> Vec<LedgerRow> {
                     .copied()
                     .unwrap_or_default(),
             ),
+            floor_change: None,
+            floor_commit: None,
+            floor_source: None,
         })
         .collect()
 }
@@ -336,6 +370,9 @@ mod tests {
             name: name.to_owned(),
             kind: kind.to_owned(),
             sha256: digest(bytes),
+            floor_change: None,
+            floor_commit: None,
+            floor_source: None,
         }
     }
 

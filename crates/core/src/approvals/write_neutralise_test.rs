@@ -383,6 +383,7 @@ async fn the_shadow_edit_and_the_decision_artefact_are_neutralised() {
             )),
             record_url: comment_url(12),
             decision: Some(DECISION_ARTIFACT),
+            delegated: false,
         };
         let mut effects = Effects::default();
         plan_steps(

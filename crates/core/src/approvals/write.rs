@@ -1,6 +1,6 @@
 //! The effects of a judged decision, design #548 §6.4, and the answers to the other commands.
 //!
-//! A fresh `approve` or `reject` runs, in order:
+//! A fresh `approve`, `changes` or `reject` runs, in order:
 //!
 //! 1. for an approval only, [`check_and_store`]: each artefact the binding list names is read by
 //!    its number, put in canonical form, and its sha256 compared with its entry's (check 12);
@@ -10,25 +10,31 @@
 //!    lasting: the command is answered with a refusal naming the entry, or a `plan approved`
 //!    label set back with it, and nothing else is written. Any other read failure and a store
 //!    failure fail the evaluation with nothing written on the tracker, and its `evaluate` job is
-//!    tried again when the failure may clear. A reject approves nothing, and is neither checked nor
-//!    stored;
+//!    tried again when the failure may clear. A changes request or a reject approves nothing, and
+//!    is neither checked nor stored;
 //! 2. [`react`]: `+1` on the command comment;
-//! 3. [`post_record`]: the approval or rejection record, keyed by its answer line, the commit
-//!    point, which repeats the package's binding list. A record made from a `plan approved`
-//!    label's sender answers no command, so it has no answer line and an empty note;
+//! 3. [`post_record`]: the approval, changes or rejection record, keyed by its answer line, the
+//!    commit point, which repeats the package's binding list. A record made from a `plan
+//!    approved` label's sender answers no command, so it has no answer line and an empty note;
 //!
 //! then the shared steps [`complete`] runs:
 //!
 //! 4. `msw-state` set to the decision's target, read again just before the write, and the issue
 //!    status repaired as state-sync's step 6 does;
 //! 5. the assignments the plane's own logins made released;
-//! 6. for a plan package with a Mode line only: the shadow record's maintainer decision line
-//!    filled in shadow mode, and the maintainer's decision written into the `Plan approval
-//!    decision` artefact. That artefact is located by the number in the record's `decision`
+//! 6. for an approved or rejected plan package with a Mode line only: the shadow record's
+//!    maintainer decision line filled in shadow mode, and the maintainer's decision written into
+//!    the `Plan approval decision` artefact. That artefact is located by the number in the record's `decision`
 //!    entry ([`decision::bound`]), never by the Mode line's link, and its bytes, checked and
 //!    stored in step 1 as they stood when the package was posted, are not checked again: it is
 //!    read once, for the edit. A record without a `decision` entry, such as one posted before
-//!    records carried a binding list, writes no artefact. The plan artefact is never edited.
+//!    records carried a binding list, writes no artefact. The plan artefact is never edited. A
+//!    changes request leaves both pending, since the revised plan gets a package of its own.
+//!
+//! Each `msw-state` write of step 4, of opening the wait and of a set-back that changes the value
+//! is kept in [`Effects::transitions`], from the value read again to the value written, for the
+//! approvals' `state_changed` facts; a write for a record whose stable line names a policy
+//! ([`Decided::delegated`]) is marked so, and no fact is built for it.
 //!
 //! An evaluation with no fresh decision finds the record a crash may have left with
 //! [`recorded`], and runs the shared steps for it. The shared steps run only inside a window,
@@ -57,6 +63,7 @@
 //! `plan approved`, and [`set_value`] resolves it to one label.
 
 use std::fmt;
+use std::time::SystemTime;
 
 use mintswarm_config::AWAITING_APPROVAL;
 use mintswarm_config::{NONE, PLAN_APPROVED, PLANNING, StateSettings};
@@ -77,6 +84,7 @@ use mintswarm_rules::render::decision::{
 use mintswarm_rules::render::message::{Messages, Reason};
 use mintswarm_rules::template::RenderFault;
 
+use super::facts::Fresh;
 use super::judge::{Binding, Verdict, latest_package};
 use crate::blob::{BlobStore, PutError};
 use crate::state_sync::Settings;
@@ -97,6 +105,23 @@ pub(crate) struct Effects {
     pub(crate) failures: Vec<String>,
     /// Why the sequence was deferred: the value moved out of the window before its write.
     pub(crate) deferred: Option<String>,
+    /// The `msw-state` writes that changed the value, in order.
+    pub(crate) transitions: Vec<StateWrite>,
+    /// The fresh decision whose record was posted, for its facts.
+    pub(crate) fresh: Option<Fresh>,
+}
+
+/// One `msw-state` write that changed the value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StateWrite {
+    /// The value replaced, as read again just before the write.
+    pub(crate) from: String,
+    /// The value written.
+    pub(crate) to: String,
+    /// When the write returned, on the process's clock.
+    pub(crate) at: SystemTime,
+    /// Whether it was written for a record decided under a policy, which gets no fact.
+    pub(crate) delegated: bool,
 }
 
 /// A step's failure, which stops the evaluation.
@@ -160,15 +185,17 @@ impl Effects {
 fn event_of(ruling: Ruling) -> v1::Event {
     match ruling {
         Ruling::Approved => v1::Event::Approved,
+        Ruling::ChangesRequested => v1::Event::ChangesRequested,
         Ruling::Rejected => v1::Event::Reject,
     }
 }
 
 /// The `msw-state` value a decision sets: `plan approved` for a plan approval, `planning` for a
-/// design or decomposition approval, and `none` for every reject.
+/// design or decomposition approval and for every changes request, and `none` for every reject.
 pub(crate) fn target_of(kind: PackageKind, ruling: Ruling) -> &'static str {
     match (ruling, kind) {
         (Ruling::Rejected, _) => NONE,
+        (Ruling::ChangesRequested, _) => PLANNING,
         (Ruling::Approved, PackageKind::Plan) => PLAN_APPROVED,
         (Ruling::Approved, PackageKind::Design | PackageKind::Decomposition) => PLANNING,
     }
@@ -193,6 +220,9 @@ pub(crate) struct Decided<'a> {
     /// The number of the record's `decision` entry, the artefact step 6 edits; `None` when the
     /// record lists none.
     pub(crate) decision: Option<u64>,
+    /// Whether the record's stable line names a policy, as a judged-80 record's does: its
+    /// writes get no fact.
+    pub(crate) delegated: bool,
 }
 
 /// The number of the `decision` entry of the record `body`.
@@ -252,7 +282,16 @@ pub(crate) fn recorded<'a>(comments: &'a [Comment], self_logins: &[Login]) -> Op
         },
         record_url: record.url.clone(),
         decision: decision_of(&record.body),
+        delegated: delegated(&record.body),
     })
+}
+
+/// Whether the record `body`'s stable line names a policy.
+pub(crate) fn delegated(body: &str) -> bool {
+    matches!(
+        decision::decision_line(body),
+        decision::Decided::Read(line) if line.policy.is_some()
+    )
 }
 
 /// Why check 12 refuses a listed artefact: a lasting fault, which names the entry.
@@ -476,7 +515,9 @@ pub(crate) async fn answer<T: Comments<Error: ReadFailure>>(
         Verdict::Refused(refusal) => refusal.answer(&messages, comment),
         Verdict::Help { context } => decision::help(&messages, comment, *context),
         Verdict::Hint { hint, context } => decision::hint(&messages, comment, hint, *context),
-        Verdict::Approve { .. } | Verdict::Reject { .. } => return Ok(()),
+        Verdict::Approve { .. } | Verdict::Changes { .. } | Verdict::Reject { .. } => {
+            return Ok(());
+        }
     }
     .map_err(|fault| Failed::render("answer", &fault))?
     .text;
@@ -515,7 +556,8 @@ where
     if !window(state) {
         return Ok(());
     }
-    if !set_value(
+    let before = effects.transitions.len();
+    let set = set_value(
         tracker,
         settings,
         issue,
@@ -524,8 +566,11 @@ where
         Some(decided.ruling),
         effects,
     )
-    .await?
-    {
+    .await;
+    for transition in &mut effects.transitions[before..] {
+        transition.delegated = decided.delegated;
+    }
+    if !set? {
         return Ok(());
     }
     tracker
@@ -537,7 +582,7 @@ where
 }
 
 /// Step 6 for `decided`: for a plan package with a Mode line only, the shadow line in shadow
-/// mode and the decision artefact. Nothing for any other package.
+/// mode and the decision artefact. Nothing for any other package, nor for a changes request.
 pub(crate) async fn plan_steps<T>(
     tracker: &T,
     settings: &Settings,
@@ -550,7 +595,7 @@ where
     T: CommentEdits + ArtifactReads,
     T::Error: ReadFailure,
 {
-    if decided.kind != PackageKind::Plan {
+    if decided.kind != PackageKind::Plan || decided.ruling == Ruling::ChangesRequested {
         return Ok(());
     }
     let body = decided.package.body.as_str();
@@ -606,7 +651,8 @@ pub(crate) async fn read_value<T: Fields>(
 
 /// Step 4: `msw-state` set to `target` when it differs or reads as the labels pair, then the
 /// status repaired. Gives whether the sequence goes on: not when the value read again left the
-/// window, which defers it. The writes carry `ruling`'s event; with none, they log no event.
+/// window, which defers it. The writes carry `ruling`'s event; with none, they log no event. A
+/// write that changes the value is kept in [`Effects::transitions`].
 pub(crate) async fn set_value<T>(
     tracker: &T,
     settings: &Settings,
@@ -634,6 +680,14 @@ where
             .await
             .map_err(|error| Failed::tracker("field write", &error))?;
         effects.wrote("value", ruling);
+        if again != target {
+            effects.transitions.push(StateWrite {
+                from: again.clone(),
+                to: target.to_owned(),
+                at: SystemTime::now(),
+                delegated: false,
+            });
+        }
     }
     let repaired = repair_status(tracker, &settings.state, issue, target)
         .await
@@ -794,6 +848,7 @@ mod tests {
     fn every_reject_sets_none() {
         for kind in PackageKind::ALL {
             assert_eq!(target_of(kind, Ruling::Rejected), NONE);
+            assert_eq!(target_of(kind, Ruling::ChangesRequested), PLANNING);
         }
         assert_eq!(
             target_of(PackageKind::Plan, Ruling::Approved),

@@ -1,8 +1,9 @@
 //! The Control API's `AttentionService` (design #926, §8.1 and §10): the reads `ListAttention`
 //! and `GetItemAttention`, served over the open interaction jobs, lock-free, with the domain's
-//! rules of [`mintswarm_domain::interaction::attention`]; and the writes `Respond`, `SaveDraft`
-//! and `AnswerPermission`, with the read `ListDrafts`, served in `attention/write.rs` over the
-//! replies' store ([`PgReplies`], on the queue's blob store) and the item rules' locked writes.
+//! rules of [`mintswarm_domain::interaction::attention`]; and the writes `Respond`, `SaveDraft`,
+//! `AnswerPermission` and `Answer`, with the read `ListDrafts`, served in `attention/write.rs`
+//! over the replies' store ([`PgReplies`], on the queue's blob store) and the item rules' locked
+//! writes; `Answer` is answered `UNIMPLEMENTED` until #1966.
 //!
 //! - **One snapshot per call.** Each call reads, in one snapshot of the job queue's database: the
 //!   project's open interaction jobs with their records ([`PgJobQueue::interactions_in`]); the
@@ -15,7 +16,7 @@
 //!   `waiting_for_runner`. Every entry carries its interaction's id, its served subject whole, as
 //!   canonical JSON, and that subject's digest ([`served_sha256`]): a review request's is joined
 //!   by its pull request and current head, and an escalation on a pull request's by its pull
-//!   request.
+//!   request. Its reference, outcomes and GitHub link are served empty until #1966.
 //! - **Rows.** One per work item, with its counts per kind; one per pull request without a work
 //!   item, holding its review requests and escalations whole; and one per notice. Rows sort by
 //!   [`row_order`] and page by a keyset of group, oldest entry and row key, bound to the project
@@ -380,6 +381,9 @@ fn entry_proto(
         answered: false,
         resumes_after: String::new(),
         detail: detail(kind, record),
+        reference: String::new(),
+        outcomes: Vec::new(),
+        github_url: String::new(),
     }
 }
 
@@ -1152,5 +1156,12 @@ impl pb::attention_service_server::AttentionService for AttentionService {
         request: Request<pb::AnswerPermissionRequest>,
     ) -> Result<Response<pb::AnswerPermissionResponse>, Status> {
         Self::answer_permission(self, request).await
+    }
+
+    async fn answer(
+        &self,
+        request: Request<pb::AnswerRequest>,
+    ) -> Result<Response<pb::AnswerResponse>, Status> {
+        Self::answer(self, request).await
     }
 }

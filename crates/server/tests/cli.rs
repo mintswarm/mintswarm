@@ -907,6 +907,52 @@ fn migrate_help_lists_new() {
 }
 
 #[test]
+fn migrate_help_lists_down() {
+    let stdout = stdout_of(&["migrate", "--help"]);
+    assert!(stdout.contains("down"), "migrate help lists down: {stdout}");
+}
+
+#[test]
+fn serve_and_migrate_help_list_strict_code_floors() {
+    for command in ["serve", "migrate"] {
+        let help = stdout_of(&[command, "--help"]);
+        assert!(
+            help.contains("--strict-code-floors"),
+            "{command} --help lists --strict-code-floors: {help}"
+        );
+    }
+    let migrate = stdout_of(&["migrate", "--help"]);
+    assert!(
+        migrate.contains("source_repository"),
+        "migrate --help says bare migrate uses source_repository: {migrate}"
+    );
+}
+
+#[test]
+fn migrate_down_without_a_target_is_a_usage_error() {
+    let output = Command::new(BIN)
+        .args(["migrate", "down"])
+        .output()
+        .expect("mintswarm-server runs");
+    assert_eq!(code(output.status), Some(USAGE), "{output:?}");
+}
+
+#[test]
+fn migrate_down_without_a_config_file_fails_as_a_run() {
+    let dir = tempfile::TempDir::new().expect("a temporary directory");
+    let output = in_dir(dir.path())
+        .args(["migrate", "down", "--to", "20260101000000"])
+        .output()
+        .expect("mintswarm-server runs");
+    assert_eq!(code(output.status), Some(FAILURE), "{output:?}");
+    let stderr = String::from_utf8(output.stderr).expect("stderr is UTF-8");
+    assert!(
+        stderr.starts_with("mintswarm-server migrate down: cannot read mintswarm.yaml: "),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn migrate_new_names_the_file_for_the_utc_second() {
     let dir = tempfile::TempDir::new().expect("a temporary directory");
     let before = mintswarm_core::migrations::version_of(unix_now());
@@ -1039,7 +1085,10 @@ fn approvals_commands_reads_an_edited_template_at_each_call() {
     )
     .expect("written");
     let (stdout, stderr) = commands_with(dir.path());
-    assert_eq!(stdout, "* approve (plan)\n* reject (plan)\n* help (plan)\n");
+    assert_eq!(
+        stdout,
+        "* approve (plan)\n* changes (plan)\n* reject (plan)\n* help (plan)\n"
+    );
     assert!(stderr.is_empty(), "{stderr}");
     // A template that does not parse, and one that does not render: the default, named.
     for broken in ["{% for %}", "{{ missing.value }}"] {
@@ -1415,6 +1464,19 @@ fn every_keeper_command_without_record_options_is_refused_before_github() {
             "7",
         ],
         vec!["tool", "settle-threads", "--issue", "7", "8"],
+        vec![
+            "tool",
+            "tag-release",
+            "--setup",
+            "setup.yaml",
+            "--commit",
+            sha,
+            "--issue",
+            "7",
+            "--record-url",
+            record,
+            "v0.1.0",
+        ],
         vec!["comment", "--issue", "7", "--body-file", "body.md"],
         vec!["assign", "7", "needs_input"],
         vec!["release", "7", "needs_input"],

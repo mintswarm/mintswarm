@@ -11,7 +11,7 @@ use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use mintswarm_config::{PlaneConfig, load_plane_config};
 use mintswarm_core::mint::{MintSource, Role};
 use mintswarm_core::watch::{Retention, WatchError};
-use mintswarm_core::{migrations, plane};
+use mintswarm_core::{migrations, plane, plane_source};
 use mintswarm_domain::auth::SecretRef;
 use mintswarm_domain::process_log;
 use mintswarm_domain::tracker::Login;
@@ -46,7 +46,7 @@ use mintswarm_server::setup_memories;
 use mintswarm_server::setup_ownership;
 use mintswarm_server::state_sync;
 use mintswarm_server::token;
-use mintswarm_server::tool::{close_issue, file_tickets, settle_threads};
+use mintswarm_server::tool::{close_issue, file_tickets, settle_threads, tag_release};
 use mintswarm_server::webhooks::{
     self, DEFAULT_IN_FLIGHT, DEFAULT_QUEUED, DEFAULT_READ_TIMEOUT, DEFAULT_SECRET_ENV, DeliveryLog,
     Limits, PATH, Receiver, SecretSource, Stopped,
@@ -58,7 +58,11 @@ use tokio::sync::oneshot;
 
 /// The mintswarm control plane
 #[derive(Debug, Parser)]
-#[command(name = "mintswarm-server", version, arg_required_else_help = true)]
+#[command(
+    name = "mintswarm-server",
+    version = mintswarm_server::VERSION,
+    arg_required_else_help = true
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -402,6 +406,44 @@ enum ToolAction {
     /// reaching GitHub or answered by it, 2 for a bad argument, keeper or bee config, or a refusal
     /// before GitHub is reached
     SettleThreads(SettleThreadsArgs),
+    /// Tag release TAG (vX.Y.Z or vX.Y.Z-PRE) as the keeper, with the config MSW_KEEPER_CONFIG
+    /// names, on the keeper's Q&A record at --record-url, a keeper steer comment of --repo that
+    /// records the maintainer's request: the annotated tag, its message the tag's name, on
+    /// --commit, a commit of the work branch --setup gives for --repo whose root Cargo.toml has
+    /// the workspace version TAG names. A tag that exists is refused. Only once every check holds
+    /// are the tag object and its ref created, which starts the release workflow, and a keyed
+    /// keeper note citing the record, the tag object and the commit posted on --issue; `tagged:
+    /// TAG on SHA`, `tag: OBJECT` and `comment: URL` are printed. Exit 0 when tagged, 1 for a
+    /// refusal (one `refused:` line), a failure reaching GitHub or a note that failed after the
+    /// tag was made, 2 for a bad argument, setup or keeper config, or a refusal before GitHub is
+    /// reached
+    TagRelease(TagReleaseArgs),
+}
+
+/// The `tool tag-release` options.
+#[derive(Debug, Args)]
+struct TagReleaseArgs {
+    /// The tag to create, vX.Y.Z or vX.Y.Z-PRE
+    #[arg(value_name = "TAG")]
+    tag: String,
+    /// The commit to tag, a full commit id of the work branch
+    #[arg(long, value_name = "SHA")]
+    commit: String,
+    /// The issue the keyed result note is posted on, such as the release's version issue
+    #[arg(long, value_name = "N", value_parser = RangedU64ValueParser::<u64>::new().range(1..))]
+    issue: u64,
+    /// The repository to tag
+    #[arg(long, value_name = "OWNER/NAME")]
+    repo: String,
+    /// The project setup file the repository's work branch is read from
+    #[arg(long, value_name = "FILE")]
+    setup: PathBuf,
+    /// The keeper's Q&A record of the maintainer's request,
+    /// https://github.com/OWNER/NAME/issues/M#issuecomment-ID or …/pull/M#issuecomment-ID
+    #[arg(long, value_name = "URL")]
+    record_url: String,
+    #[command(flatten)]
+    records: RecordArgs,
 }
 
 /// The `tool close-issue` options.
@@ -898,8 +940,11 @@ struct SetupArgs {
 enum SetupAction {
     /// Fill in the setup file's settings location when it names none, and write the default
     /// repository-settings/<repo-key>.yaml for each code repository that has none under DIR,
-    /// sending no request: exit 0 when done, 2 when refused before anything is written, 1 when
-    /// a write fails
+    /// after reading each code repository's fork status with the operator's token. For a fork:
+    /// a finding and a refusal when no tracker has the tracking role, the settings on the fork's
+    /// settings branch, and advice for settings or definitions on its work branch. Every request
+    /// is a GET. Exit 0 when done, 2 when refused before anything is written, 1 when a write
+    /// fails
     Settings(SetupSettingsArgs),
     /// Create the memory store branch named by the setup file's `memories` as the bee, when it is
     /// missing, and its two rulesets as the envoy's signed-in user, after the device flow's sign-in
@@ -967,6 +1012,12 @@ struct SetupSettingsArgs {
     /// definitions location, instead of the settings branch
     #[arg(long)]
     definitions_on_main: bool,
+    /// The file holding the operator's own token, which reads each code repository
+    #[arg(long, value_name = "FILE")]
+    token_file: PathBuf,
+    /// GitHub's REST API
+    #[arg(long, value_name = "URL", default_value = GITHUB_API)]
+    github_api: String,
 }
 
 /// The default path of the plane's settings, in the current directory.
@@ -1002,6 +1053,10 @@ struct ServeArgs {
     /// The file each verified delivery is also appended to, as one JSON line, as webhooks does
     #[arg(long)]
     log: Option<PathBuf>,
+    /// Refuse the start, before any migration runs, when a pending migration's code-floor
+    /// header does not resolve to a merge commit on the plane source repository
+    #[arg(long)]
+    strict_code_floors: bool,
 }
 
 /// Reads `<n>s`, `<n>m`, `<n>h` or `<n>d`.
@@ -1026,9 +1081,15 @@ fn parse_age(text: &str) -> Result<Duration, String> {
 /// The `migrate` options.
 #[derive(Debug, Args)]
 struct MigrateArgs {
-    /// The plane's settings file, of which bare `migrate` uses the database
+    /// The plane's settings file, of which bare `migrate` uses `database`, `github.api` and
+    /// `source_repository`, and `migrate down` uses `database`
     #[arg(long, default_value = DEFAULT_CONFIG)]
     config: PathBuf,
+    /// With bare `migrate`, refuse the run, before any migration runs, when a pending
+    /// migration's code-floor header does not resolve to a merge commit on the plane source
+    /// repository
+    #[arg(long)]
+    strict_code_floors: bool,
     #[command(subcommand)]
     action: Option<MigrateAction>,
 }
@@ -1042,6 +1103,22 @@ enum MigrateAction {
         /// The migration's name: letters, digits and underscores
         name: String,
         /// The migration tree to create it in
+        #[arg(long, default_value = "crates/core/migrations")]
+        tree: PathBuf,
+    },
+    /// Revert the applied migrations above a version, newest first; the version stays applied
+    Down {
+        /// The version to revert to, which must be applied: YYYYMMDDhhmmss
+        #[arg(long)]
+        to: String,
+    },
+    /// Check the migration tree on disk against the tree at the merge base of a revision and
+    /// HEAD, and print the new up files in the order they would be applied
+    Check {
+        /// The revision whose merge base with HEAD is the base, such as origin/master
+        #[arg(long)]
+        base: String,
+        /// The migration tree to check
         #[arg(long, default_value = "crates/core/migrations")]
         tree: PathBuf,
     },
@@ -1570,8 +1647,12 @@ enum MainError {
     Plane(#[from] serve::ServeError),
     #[error(transparent)]
     Database(#[from] plane::DatabaseConfigError),
+    #[error("cannot build the plane source repository's reader")]
+    SourceRepository(#[source] mintswarm_github::ClientError),
     #[error(transparent)]
     Migrate(#[from] migrations::ApplyError),
+    #[error(transparent)]
+    MigrateDown(#[from] migrations::DownError),
     #[error(transparent)]
     Retention(#[from] WatchError),
 }
@@ -1652,6 +1733,9 @@ fn main() -> ExitCode {
         Command::Tool(ToolArgs {
             action: ToolAction::SettleThreads(args),
         }) => run_settle_threads(args),
+        Command::Tool(ToolArgs {
+            action: ToolAction::TagRelease(args),
+        }) => run_tag_release(args),
     }
 }
 
@@ -1750,6 +1834,38 @@ fn run_close_issue(args: CloseIssueArgs) -> ExitCode {
         tools: Tools::default(),
     };
     let code = runtime.block_on(close_issue::run(
+        &request,
+        &source,
+        |name| std::env::var_os(name),
+        KeyStoreEnv::from_process(),
+        &mut std::io::stdout().lock(),
+        &mut std::io::stderr(),
+    ));
+    ExitCode::from(code)
+}
+
+/// Runs `tool tag-release` against GitHub's API with the process's environment: exit 0, 1 or 2
+/// as the subcommand's help says.
+fn run_tag_release(args: TagReleaseArgs) -> ExitCode {
+    let Ok(runtime) = runtime() else {
+        eprintln!("mintswarm-server tool tag-release: cannot start the runtime");
+        return ExitCode::from(tag_release::REFUSED);
+    };
+    let request = tag_release::Request {
+        tag: args.tag,
+        commit: args.commit,
+        issue: args.issue,
+        repo: args.repo,
+        setup: args.setup,
+        record_url: args.record_url,
+        records: args.records,
+    };
+    let source = MintSource {
+        api_base: GITHUB_API.to_owned(),
+        retry: RetryPolicy::default(),
+        tools: Tools::default(),
+    };
+    let code = runtime.block_on(tag_release::run(
         &request,
         &source,
         |name| std::env::var_os(name),
@@ -2212,20 +2328,33 @@ fn run_reclassify(action: ReclassifyAction) -> ExitCode {
     ExitCode::from(code)
 }
 
-/// Runs `project setup settings` on the files given, with no runtime and no request: exit 0
-/// when done, 2 when refused before anything is written, 1 when a write fails, each failure with
-/// one line on stderr.
+/// Runs `project setup settings` on the files given against the GitHub API given, with the
+/// process's environment: exit 0 when done, 2 when refused before anything is written, 1 when a
+/// write fails, each failure with one line on stderr.
 fn run_project_setup_settings(args: SetupSettingsArgs) -> ExitCode {
+    let Ok(runtime) = runtime() else {
+        eprintln!("mintswarm-server project setup settings: cannot start the runtime");
+        return ExitCode::from(setup::REFUSED);
+    };
     let request = setup::Request {
         setup: args.setup,
         dir: args.dir,
         definitions_on_main: args.definitions_on_main,
+        token_file: args.token_file,
     };
-    let code = setup::run(
+    let source = MintSource {
+        api_base: args.github_api,
+        retry: RetryPolicy::default(),
+        tools: Tools::default(),
+    };
+    let code = runtime.block_on(setup::run(
         &request,
+        &source,
+        |name| std::env::var_os(name),
+        KeyStoreEnv::from_process(),
         &mut std::io::stdout().lock(),
         &mut std::io::stderr(),
-    );
+    ));
     ExitCode::from(code)
 }
 
@@ -2658,6 +2787,7 @@ fn run_serve(args: &ServeArgs) -> Result<(), MainError> {
         limits: args.receiver.limits(),
         self_logins: args.self_logins.iter().cloned().map(Login).collect(),
         log: args.log.clone(),
+        strict_code_floors: args.strict_code_floors,
     };
     let config = load_config(&args.config)?;
     let runtime = runtime()?;
@@ -2680,10 +2810,21 @@ fn run_serve(args: &ServeArgs) -> Result<(), MainError> {
 const RUNTIME_STOP: Duration = Duration::from_secs(1);
 
 /// Runs `migrate`: bare, it applies the embedded migrations to the database of the settings
-/// and prints how many it applied; `new` mints a migration and prints its path.
+/// and prints how many it applied; `down` reverts them to a version; `new` mints a migration
+/// and prints its path; `check` checks the tree against a merge base.
 fn run_migrate(args: MigrateArgs) -> ExitCode {
-    let Some(MigrateAction::New { name, tree }) = args.action else {
-        return exit_code("migrate", apply_migrations(&args.config));
+    let (name, tree) = match args.action {
+        None => {
+            return exit_code(
+                "migrate",
+                apply_migrations(&args.config, args.strict_code_floors),
+            );
+        }
+        Some(MigrateAction::Down { to }) => {
+            return exit_code("migrate down", revert_migrations(&args.config, &to));
+        }
+        Some(MigrateAction::Check { base, tree }) => return check_migrations(&tree, &base),
+        Some(MigrateAction::New { name, tree }) => (name, tree),
     };
     let minted = match SystemTime::now().duration_since(UNIX_EPOCH) {
         Ok(now) => migrations::mint(&tree, &name, now.as_secs()).map_err(|error| error.to_string()),
@@ -2701,13 +2842,73 @@ fn run_migrate(args: MigrateArgs) -> ExitCode {
     }
 }
 
-/// Applies the embedded migrations to the database the settings at `config` name. The whole
-/// file must load, though only `database` is used.
-fn apply_migrations(config: &std::path::Path) -> Result<(), MainError> {
+/// Runs `migrate check`: prints the new up files in the order they would be applied on stdout,
+/// then each error, warning and notice and a summary line on stderr. Exits 0 when the branch is
+/// accepted, 1 when it is refused, and 2 when it cannot be checked.
+fn check_migrations(tree: &std::path::Path, base: &str) -> ExitCode {
+    const PREFIX: &str = "mintswarm-server migrate check";
+    let report = match mintswarm_server::migrate_check::run(tree, base) {
+        Ok(report) => report,
+        Err(error) => {
+            eprintln!("{PREFIX}: {error}");
+            return ExitCode::from(2);
+        }
+    };
+    let check = &report.check;
+    for file in &check.order {
+        println!("{file}");
+    }
+    for error in &check.errors {
+        eprintln!("error: {error}");
+    }
+    for warning in &check.warnings {
+        eprintln!("warning: {warning}");
+    }
+    for notice in &check.notices {
+        eprintln!("notice: {notice}");
+    }
+    eprintln!(
+        "{PREFIX}: {} new migration(s) against merge base {}; {} error(s), {} warning(s), {} notice(s)",
+        check.order.len(),
+        report.merge_base,
+        check.errors.len(),
+        check.warnings.len(),
+        check.notices.len()
+    );
+    if check.is_accepted() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+/// Applies the embedded migrations to the database the settings at `config` name, recording
+/// each pending file's code floor from the plane source repository, and refusing an unresolved
+/// one when `strict` is set. The whole file must load, though only `database`, `github.api` and
+/// `source_repository` are used.
+fn apply_migrations(config: &std::path::Path, strict: bool) -> Result<(), MainError> {
     let config = load_config(config)?;
     let database = plane::database_config(&config.database)?;
-    let outcome = runtime()?.block_on(plane::migrate(&database))?;
+    let floors = plane_source::code_floors(&config, strict)
+        .map_err(MainError::SourceRepository)?
+        .with_gate(mintswarm_server::build_commit());
+    let outcome = runtime()?.block_on(plane::migrate(&database, &floors))?;
     println!("applied {} migration(s)", outcome.applied.len());
+    Ok(())
+}
+
+/// Reverts the database the settings at `config` name to the version `to`, printing each down
+/// file as it starts and then how many were reverted. The whole file must load, though only
+/// `database` is used.
+fn revert_migrations(config: &std::path::Path, to: &str) -> Result<(), MainError> {
+    let config = load_config(config)?;
+    let database = plane::database_config(&config.database)?;
+    let outcome = runtime()?.block_on(plane::migrate_down(&database, to, |event| {
+        if let migrations::DownEvent::Reverting { file } = event {
+            println!("reverting {file}");
+        }
+    }))?;
+    println!("reverted {} migration(s)", outcome.reverted.len());
     Ok(())
 }
 

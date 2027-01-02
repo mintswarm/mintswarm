@@ -6,15 +6,19 @@
 #   It publishes the artefacts from their result records through the publish helper (the design and the
 #   analysis; or the decomposition, its assessment and the analysis, with the verdict band), renders the
 #   template packages/<kind>.md of this checkout over the data package.py gathers (msw_render_package),
-#   has `package.py check` read the result, posts it as the bee, prints its URL, and runs
-#   package-request.sh, which records the request.
+#   has `package.py check` read the result, posts it as the bee and prints its URL. It then writes the
+#   Pipeline state Status line `Awaiting design approval` or `Awaiting decomposition approval`
+#   (msw_pipeline_state) and msw-state `awaiting approval`, and runs package-request.sh, which records
+#   the request and imports the journal.
 #   DATA_FILE is the JSON file with the session's texts, whose keys the skill describes. NOTE_FILE is
 #   an optional remark in Markdown, shown folded; an empty argument or file means none.
 #   A file that does not exist fails before anything is published; a text that could break a fold, a
 #   failed render and a failed check exit 2, naming the file or the template, with nothing posted. The
-#   script assigns nobody and sets no state.
-#   The record form posts and publishes nothing: it runs package-request.sh once it has read that the
-#   comment at PACKAGE_URL is on ISSUE.
+#   script assigns nobody.
+#   The record form posts and publishes nothing and writes no msw-state: once it has read that the
+#   comment at PACKAGE_URL is on ISSUE, it runs package-request.sh, and once that has recorded the
+#   request it writes the same Status line only while `msw-state.py get` reads `awaiting approval`,
+#   which holds only before a decision, and otherwise prints that it leaves the Status line alone.
 # Refuses no-job-dir; for a decomposition, before the fetch and before anything is published,
 #   unsafe-verdict while its return is open and digest-mismatch unless judged-decomposition.sh bound
 #   the saved assessment to it; and after the post package-request.sh's not-a-package and
@@ -26,6 +30,14 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../msw-new-job/common.sh"
 # shellcheck source=../msw-package-request/package-record.sh
 source "$(msw_helper package-record.sh)"
 
+# awaiting_line KIND: the Pipeline state Status line of a KIND package waiting for its decision.
+awaiting_line() {
+    case "$1" in
+    design) echo "Awaiting design approval" ;;
+    *) echo "Awaiting decomposition approval" ;;
+    esac
+}
+
 [ "$#" -eq 4 ] || msw_fail "usage: package-post.sh ISSUE SLUG design DATA_FILE | ISSUE SLUG decomposition NOTE_FILE | record ISSUE design|decomposition PACKAGE_URL"
 if [ "$1" = record ]; then
     issue="$2" kind="$3" url="$4" comment="${4##*issuecomment-}"
@@ -36,6 +48,12 @@ if [ "$1" = record ]; then
     [[ "$found" = "$url" && "$url" = */issues/"$issue"#issuecomment-"$comment" ]] ||
         msw_refuse not-a-package "$url is not a comment on #$issue"
     bash "$(msw_helper package-request.sh)" "$issue" "$kind" "$url"
+    value="$(msw_state_value "$issue")"
+    if [ "$value" = "awaiting approval" ]; then
+        msw_pipeline_state "$issue" "$(awaiting_line "$kind")" "$kind approval package $url recorded"
+    else
+        echo "msw-state of #$issue is '$value', not 'awaiting approval': the Status line is left alone"
+    fi
     exit 0
 fi
 issue="$1" slug="$2" kind="$3" file=""
@@ -81,4 +99,6 @@ else
 fi
 url="$(msw_comment "$issue" "$tmp/package.md")"
 echo "package $url"
+msw_pipeline_state "$issue" "$(awaiting_line "$kind")" "$kind approval package posted: $url"
+msw_state "$issue" "awaiting approval"
 bash "$(msw_helper package-request.sh)" "$issue" "$kind" "$url"

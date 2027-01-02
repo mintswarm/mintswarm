@@ -2,7 +2,8 @@
 # The development server, `mintswarm-server`, built from the workspace, for `serve`
 # and its other subcommands. Its entrypoint is the bare binary: the subcommand is
 # the command's first word.
-# Build from the repository root: docker build -f docker/server/Dockerfile .
+# Build from the repository root:
+#   docker build -f docker/server/Dockerfile --build-arg MINTSWARM_BUILD_COMMIT=$(git rev-parse HEAD) .
 # The Rust toolchain comes from rust-toolchain.toml alone, through rustup.
 
 ARG BASE=debian:trixie-slim
@@ -16,6 +17,9 @@ COPY rust-toolchain.toml ./
 # Any cargo call installs the toolchain rust-toolchain.toml names, in its own layer.
 RUN cargo --version
 COPY . .
+# The build commit, a full commit id, reported in the binary's version output; empty by
+# default, for no build commit. It is passed in because .git never enters the context.
+ARG MINTSWARM_BUILD_COMMIT=""
 # Cargo writes to build/target (.cargo/config.toml), kept on a cache mount, so
 # no build output reaches a layer; the binary is copied out in the same step.
 RUN --mount=type=cache,target=/src/build \

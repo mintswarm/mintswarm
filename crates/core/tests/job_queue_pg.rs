@@ -1,8 +1,11 @@
 //! The job queue in Postgres: the migration's tables, and `PgJobQueue`'s primitives against a
 //! real database: successors written by `complete`, blocking by failed and cancelled jobs,
 //! cycles, fences, work items deleted with their last job, the attempt log, the one clock and
-//! refused jobs. The revision facts' migration is refused on a database that has its table
-//! already, and the operator's undo file makes it apply there.
+//! refused jobs. Postgres refuses the revision facts' migration on a database whose
+//! `run_revisions` holds a row. The operator's undo file removes the engine's tables while they
+//! are empty, and the tree then applies again. The
+//! `notice_kind` and `user_action_echoes` migrations apply headerless, below the code floor
+//! cut-over.
 //!
 //! Runs only with `--features pg-tests` and a local Postgres or container image.
 
@@ -12,8 +15,9 @@ use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime};
 
 use deadpool_postgres::{Manager, Pool, Runtime};
-use mintswarm_core::migrations::{self, ApplyError};
+use mintswarm_core::migrations::{self, ApplyError, CODE_FLOOR_CUT_OVER};
 use mintswarm_core::queue::{JobReads, JobSelect, PgJobQueue, PgJobQueueError};
+use mintswarm_core::testing::merge_reads::unscripted_floors;
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::testing::registry::register_runner;
 use mintswarm_domain::engine::DeletionReason;
@@ -272,7 +276,7 @@ async fn the_migration_creates_the_queue_tables() {
             "work_items"
         ]
     );
-    let again = migrations::apply(db.config(), migrations::embedded())
+    let again = migrations::apply(db.config(), migrations::embedded(), &unscripted_floors())
         .await
         .unwrap();
     assert!(again.applied.is_empty(), "{:?}", again.applied);
@@ -3507,7 +3511,7 @@ async fn the_revision_facts_migration_reverts_to_the_tree_before_it() {
 }
 
 #[tokio::test]
-async fn the_narrowing_rule_refuses_the_revision_facts_where_the_table_exists() {
+async fn postgres_refuses_the_revision_facts_where_run_revisions_holds_a_row() {
     let (db, admin) = migrated_before(REVISION_FACTS).await;
     admin
         .batch_execute(&format!(
@@ -3543,20 +3547,15 @@ async fn the_narrowing_rule_refuses_the_revision_facts_where_the_table_exists() 
     );
     assert_eq!(before.2.len(), 1);
 
-    // In the tree that ends with the facts every refusal is theirs. The rule may refuse a later
-    // migration of the embedded tree too.
+    // The migration is the first pending one in both trees, so it is the one that fails, and
+    // Postgres rolls it back.
     let through = tree_through(REVISION_FACTS);
-    for (tree, only) in [(&through[..], true), (migrations::embedded(), false)] {
-        let refused = migrations::apply(db.config(), tree).await;
-        let Err(ApplyError::Narrowing { refusals }) = refused else {
-            panic!("the narrowing rule refuses the migration, not {refused:?}");
+    for tree in [&through[..], migrations::embedded()] {
+        let refused = migrations::apply(db.config(), tree, &unscripted_floors()).await;
+        let Err(ApplyError::Failed { file, .. }) = refused else {
+            panic!("Postgres refuses the migration, not {refused:?}");
         };
-        let theirs = refusals
-            .iter()
-            .filter(|refusal| refusal.to_string().contains(REVISION_FACTS))
-            .count();
-        assert!(theirs > 0, "{refusals:?}");
-        assert!(!only || theirs == refusals.len(), "{refusals:?}");
+        assert!(file.contains(REVISION_FACTS), "{file}");
         let after = (
             catalog(&admin).await,
             ledger(&admin).await,
@@ -3589,7 +3588,7 @@ async fn the_run_tables_migration_reverts_to_the_tree_before_it() {
 }
 
 #[tokio::test]
-async fn the_narrowing_rule_refuses_the_run_tables_where_the_table_exists() {
+async fn postgres_refuses_the_run_tables_where_run_revisions_holds_a_row() {
     let (db, admin) = migrated_before(RUN_TABLES).await;
     admin
         .batch_execute(&format!(
@@ -3626,19 +3625,15 @@ async fn the_narrowing_rule_refuses_the_run_tables_where_the_table_exists() {
     );
     assert_eq!(before.2.len(), 1);
 
-    // In the tree that ends with the run tables every refusal is theirs.
+    // The migration is the first pending one in both trees, so it is the one that fails, and
+    // Postgres rolls it back.
     let through = tree_through(RUN_TABLES);
-    for (tree, only) in [(&through[..], true), (migrations::embedded(), false)] {
-        let refused = migrations::apply(db.config(), tree).await;
-        let Err(ApplyError::Narrowing { refusals }) = refused else {
-            panic!("the narrowing rule refuses the migration, not {refused:?}");
+    for tree in [&through[..], migrations::embedded()] {
+        let refused = migrations::apply(db.config(), tree, &unscripted_floors()).await;
+        let Err(ApplyError::Failed { file, .. }) = refused else {
+            panic!("Postgres refuses the migration, not {refused:?}");
         };
-        let theirs = refusals
-            .iter()
-            .filter(|refusal| refusal.to_string().contains(RUN_TABLES))
-            .count();
-        assert!(theirs > 0, "{refusals:?}");
-        assert!(!only || theirs == refusals.len(), "{refusals:?}");
+        assert!(file.contains(RUN_TABLES), "{file}");
         let after = (
             catalog(&admin).await,
             ledger(&admin).await,
@@ -3646,6 +3641,75 @@ async fn the_narrowing_rule_refuses_the_run_tables_where_the_table_exists() {
             other_rows(&admin).await,
         );
         assert_eq!(after, before);
+    }
+}
+
+const NOTICE_KIND: &str = "20261226153037_notice_kind";
+const USER_ACTION_ECHOES: &str = "20261229195848_user_action_echoes";
+
+#[tokio::test]
+async fn the_notice_kind_and_user_action_echoes_migrations_apply_headerless_below_the_cut_over() {
+    let tree = tree_through(USER_ACTION_ECHOES);
+    for stem in [NOTICE_KIND, USER_ACTION_ECHOES] {
+        assert!(&stem[..14] <= CODE_FLOOR_CUT_OVER, "{stem}");
+        let up = format!("mintswarm/migrations/{stem}.up.sql");
+        let (_, bytes) = tree
+            .iter()
+            .find(|(path, _)| *path == up)
+            .unwrap_or_else(|| panic!("{up} is in the tree"));
+        let text = std::str::from_utf8(bytes).expect("the file is UTF-8");
+        assert!(
+            !text.contains("code-floor"),
+            "{up} has no code-floor header"
+        );
+    }
+
+    let (db, admin) = migrated_before(NOTICE_KIND).await;
+    let outcome = migrations::apply(db.config(), &tree, &unscripted_floors())
+        .await
+        .unwrap_or_else(|error| panic!("both migrations apply: {error:?}"));
+    let applied: Vec<String> = outcome
+        .applied
+        .iter()
+        .map(|applied| format!("{}_{}", applied.version, applied.name))
+        .collect();
+    assert_eq!(
+        (applied.first(), applied.last()),
+        (
+            Some(&NOTICE_KIND.to_owned()),
+            Some(&USER_ACTION_ECHOES.to_owned())
+        ),
+        "both are applied, in version order, with the files between them: {applied:?}"
+    );
+
+    let floors: Vec<(String, Option<i64>)> = admin
+        .query(
+            "SELECT version, floor_change FROM mintswarm_migrations.ledger \
+             WHERE version = ANY($1) ORDER BY version",
+            &[&vec![&NOTICE_KIND[..14], &USER_ACTION_ECHOES[..14]]],
+        )
+        .await
+        .expect("the test database answers")
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    assert_eq!(
+        floors,
+        [
+            (NOTICE_KIND[..14].to_owned(), None),
+            (USER_ACTION_ECHOES[..14].to_owned(), None),
+        ]
+    );
+    for index in [
+        "mintswarm.interactions_notice_key_unique",
+        "mintswarm.user_actions_echo_delivery_id",
+    ] {
+        let exists: bool = admin
+            .query_one("SELECT to_regclass($1) IS NOT NULL", &[&index])
+            .await
+            .expect("the test database answers")
+            .get(0);
+        assert!(exists, "{index}");
     }
 }
 
@@ -3696,7 +3760,7 @@ async fn undo_and_apply(
         .filter(|version| !others.iter().any(|(known, _)| known == version))
         .collect();
     pending.sort_unstable();
-    let outcome = migrations::apply(db.config(), tree)
+    let outcome = migrations::apply(db.config(), tree, &unscripted_floors())
         .await
         .expect("the tree applies after the undo step");
     let applied: Vec<String> = outcome.applied.into_iter().map(|a| a.version).collect();
@@ -4893,9 +4957,13 @@ async fn the_priority_store_migration_adds_the_columns_and_the_table_and_a_secon
     let jobs_before = columns(&admin, "jobs").await;
     assert!(columns(&admin, "priority_share").await.is_empty());
 
-    let outcome = migrations::apply(db.config(), &tree_through(PRIORITY_STORE))
-        .await
-        .expect("the priority store migration applies");
+    let outcome = migrations::apply(
+        db.config(),
+        &tree_through(PRIORITY_STORE),
+        &unscripted_floors(),
+    )
+    .await
+    .expect("the priority store migration applies");
     let applied: Vec<&str> = outcome.applied.iter().map(|a| a.version.as_str()).collect();
     assert_eq!(applied, [&PRIORITY_STORE[..14]]);
 
@@ -4972,9 +5040,13 @@ async fn the_priority_store_migration_adds_the_columns_and_the_table_and_a_secon
     );
 
     let catalogued = catalog(&admin).await;
-    let again = migrations::apply(db.config(), &tree_through(PRIORITY_STORE))
-        .await
-        .expect("a second run succeeds");
+    let again = migrations::apply(
+        db.config(),
+        &tree_through(PRIORITY_STORE),
+        &unscripted_floors(),
+    )
+    .await
+    .expect("a second run succeeds");
     assert!(again.applied.is_empty(), "a second run applies nothing");
     assert_eq!(columns(&admin, "jobs").await, jobs);
     assert_eq!(catalog(&admin).await, catalogued);
@@ -5190,9 +5262,13 @@ async fn old_job_names_migrate_to_the_generated_names() {
         .expect("the attempt log is stored");
     let old = stored_names(&admin).await;
 
-    migrations::apply(db.config(), &tree_through(JOB_V1_NAMES))
-        .await
-        .expect("the job/v1 names migration applies");
+    migrations::apply(
+        db.config(),
+        &tree_through(JOB_V1_NAMES),
+        &unscripted_floors(),
+    )
+    .await
+    .expect("the job/v1 names migration applies");
     let migrated = catalog(&admin).await;
     let renamed = stored_names(&admin).await;
     assert_eq!(renamed.len(), old.len());
@@ -5226,7 +5302,7 @@ async fn old_job_names_migrate_to_the_generated_names() {
     run_migration(&admin, JOB_V1_UP, "the job/v1 names' up migration").await;
     assert_eq!(catalog(&admin).await, migrated);
 
-    migrations::apply(db.config(), migrations::embedded())
+    migrations::apply(db.config(), migrations::embedded(), &unscripted_floors())
         .await
         .expect("the later migrations apply");
     queue.schema_ready().await.expect("the schema is ready");
@@ -5312,9 +5388,13 @@ async fn old_attempt_outcomes_migrate_to_the_generated_names() {
     let seeded = attempt_outcomes(&admin).await;
     assert_eq!(seeded.len(), expected.len());
 
-    migrations::apply(db.config(), &tree_through(ATTEMPT_OUTCOME_NAMES))
-        .await
-        .expect("the attempt outcome names migration applies");
+    migrations::apply(
+        db.config(),
+        &tree_through(ATTEMPT_OUTCOME_NAMES),
+        &unscripted_floors(),
+    )
+    .await
+    .expect("the attempt outcome names migration applies");
     let migrated = attempt_outcomes(&admin).await;
     assert_eq!(migrated.len(), expected.len());
     for ((id, stored), (old, outcome)) in migrated.iter().zip(&expected) {
@@ -5349,7 +5429,7 @@ async fn old_attempt_outcomes_migrate_to_the_generated_names() {
     .await;
     assert_eq!(attempt_outcomes(&admin).await, migrated);
 
-    migrations::apply(db.config(), migrations::embedded())
+    migrations::apply(db.config(), migrations::embedded(), &unscripted_floors())
         .await
         .expect("the later migrations apply");
     queue.schema_ready().await.expect("the schema is ready");
@@ -5731,9 +5811,13 @@ async fn old_kinds_counters_and_escalations_migrate_to_the_generated_names() {
     }
     let old = stored_kinds(&admin).await;
 
-    migrations::apply(db.config(), &tree_through(JOB_KIND_NAMES))
-        .await
-        .expect("the job kind names migration applies");
+    migrations::apply(
+        db.config(),
+        &tree_through(JOB_KIND_NAMES),
+        &unscripted_floors(),
+    )
+    .await
+    .expect("the job kind names migration applies");
     let migrated = catalog(&admin).await;
     for (table, rows) in [("jobs", &jobs), ("job_attempts", &attempts)] {
         for (id, kind) in rows {
@@ -5773,7 +5857,7 @@ async fn old_kinds_counters_and_escalations_migrate_to_the_generated_names() {
     run_migration(&admin, JOB_KIND_UP, "the job kind names' up migration").await;
     assert_eq!(catalog(&admin).await, migrated);
 
-    migrations::apply(db.config(), migrations::embedded())
+    migrations::apply(db.config(), migrations::embedded(), &unscripted_floors())
         .await
         .expect("the later migrations apply");
     queue.schema_ready().await.expect("the schema is ready");
@@ -5941,9 +6025,13 @@ async fn old_assign_reasons_migrate_to_the_generated_names() {
     ];
     let old = stored_payloads(&admin).await;
 
-    migrations::apply(db.config(), &tree_through(ASSIGN_REASON_NAMES))
-        .await
-        .expect("the assign reason names migration applies");
+    migrations::apply(
+        db.config(),
+        &tree_through(ASSIGN_REASON_NAMES),
+        &unscripted_floors(),
+    )
+    .await
+    .expect("the assign reason names migration applies");
     for (id, reason) in &assigns {
         let value: Value = serde_json::from_str(&stored(&admin, "jobs", "payload", *id).await)
             .expect("the payload is JSON");
@@ -5976,7 +6064,7 @@ async fn old_assign_reasons_migrate_to_the_generated_names() {
     .await;
     assert_eq!(stored_payloads(&admin).await, migrated);
 
-    migrations::apply(db.config(), migrations::embedded())
+    migrations::apply(db.config(), migrations::embedded(), &unscripted_floors())
         .await
         .expect("the later migrations apply");
     queue.schema_ready().await.expect("the schema is ready");

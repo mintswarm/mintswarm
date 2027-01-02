@@ -6,7 +6,8 @@
 //! scripted [`PinHost`](crate::pins::PinHost) and
 //! [`ProjectProbeHost`](crate::probe::ProjectProbeHost) in [`host`], a scripted
 //! [`PermissionSource`](crate::trust_permissions::PermissionSource) in [`permissions`], a
-//! scripted [`OwnershipReads`](crate::accepted_states::OwnershipReads) in [`ownership`], and,
+//! scripted [`OwnershipReads`](crate::accepted_states::OwnershipReads) in [`ownership`], a
+//! scripted [`MergeReads`](mintswarm_domain::hosting::MergeReads) in [`merge_reads`], and,
 //! behind the `pg-tests`
 //! feature, pinned permission policies and short-lived Postgres instances, and, behind the
 //! `test-fixtures` feature, a fake OpenID Connect issuer in `oidc_issuer`.
@@ -15,6 +16,7 @@ pub mod blob;
 pub mod handles;
 pub mod host;
 pub mod item_dag;
+pub mod merge_reads;
 #[cfg(feature = "test-fixtures")]
 pub mod oidc_issuer;
 pub mod ownership;

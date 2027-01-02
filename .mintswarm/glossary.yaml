@@ -382,8 +382,8 @@ terms:
   - term: "command"
     definition: >-
       A line of a tracker comment, standing alone outside quotes and code, that gives one of the
-      command words the plane acts on: approve, reject or help; a reject may name a target
-      stage, and the comment's other lines are its note.
+      command words the plane acts on: approve, changes, reject or help; a reject may name a
+      target stage, and the comment's other lines are its note.
     kind: "project"
     see: ["partial reading", "stage"]
     refs: ["crates/rules/src/command.rs"]
@@ -1089,11 +1089,11 @@ terms:
 
   - term: "approval record"
     definition: >-
-      The comment posted when a plan, a design or a decomposition is approved or rejected, by a
-      person or under a delegated policy: its decision marker and steer line, the answer marker
-      of the command it answers, the stable line with who decided and when, the same in a
-      sentence, the package's URL and digest line, the binding list, and the note. It is the
-      commit point of the decision.
+      The comment posted when a plan, a design or a decomposition is approved, sent back with
+      changes requested or rejected, by a person or under a delegated policy: its decision
+      marker and steer line, the answer marker of the command it answers, the stable line with
+      who decided and when, the same in a sentence, the package's URL and digest line, the
+      binding list, and the note. It is the commit point of the decision.
     kind: "project"
     see: ["approval package", "binding list", "keeper", "stable line"]
     not: ["decision record"]
@@ -4005,10 +4005,11 @@ terms:
     definition: >-
       The directory worktrees/<work>/ in the runner directory that holds everything one work
       item makes: a writable tree under repos/<repo-key>/ for each repository the item's
-      components belong to, which is one repository for an implementation item, and inputs/,
+      components belong to, which is one repository for an implementation item, the item's
+      pinned factory definitions read-only under definitions/, beside repos/, and inputs/,
       outputs/, scratch/, harness/ and tools/. Removing it removes all of that.
     kind: "project"
-    see: ["runner directory", "repo key", "work item", "snapshot"]
+    see: ["runner directory", "repo key", "work item", "snapshot", "definitions commit"]
     refs: ["docs/architecture/runner-layout.md", "crates/runner/src/exec/store/mod.rs"]
 
   - term: "snapshot"
@@ -4768,7 +4769,7 @@ terms:
     definition: >-
       A redirect sign-in of a native client in which the browser returns the authorisation code
       to a listener the client opened on 127.0.0.1; the CLI and the console MCP pass the code to
-      the plane with CompleteLogin.
+      the plane with CompleteLogin for a login, or with CompleteFreshSignIn for a fresh sign-in.
     kind: "domain"
     see: ["device flow", "login provider", "pre-session"]
     refs: ["https://www.rfc-editor.org/rfc/rfc8252#section-7.3", "docs/architecture/authentication.md#messages"]
@@ -4913,7 +4914,7 @@ terms:
       A check of one tracker that an operator runs by hand with their own token through project
       fields check, comparing each field role's listed options with the tracker mapping and
       checking the settings location's code-owner protection, the roles each tracker can serve
-      and settings on a fork's work branch.
+      and settings or definitions on a fork's work branch.
     kind: "project"
     see: ["field role", "tracker mapping"]
     refs: ["docs/architecture/field-maps.md#clearing", "docs/architecture/project-trackers.md"]
@@ -5262,6 +5263,223 @@ terms:
       It is declared by a migration's code-floor header and kept in the migration ledger's floor
       columns, and down refuses to revert across a row that has one.
     kind: "project"
-    see: ["migration ledger"]
+    see: ["migration ledger", "code-floor header"]
     not: ["floor"]
     refs: ["crates/core/src/migrations/ledger.rs"]
+
+  - term: "auth_time"
+    definition: >-
+      The ID token claim that states when the issuer last authenticated the person, in seconds
+      since the Unix epoch; an issuer must include it when the request asked for max_age.
+    kind: "domain"
+    see: ["ID token", "fresh sign-in"]
+    refs: ["https://openid.net/specs/openid-connect-core-1_0.html#IDToken"]
+
+  - term: "plane-facts pass"
+    definition: >-
+      The session's pass over the tracker, Session procedure step 14, that finds the keeper's
+      approval and merge-ready records the plane posted and runs, once per record, the skills
+      that do the writes the plane leaves to the session.
+    kind: "project"
+    see: ["plane fact", "approval record", "merge-ready record"]
+    refs: [".mintswarm/dogfood/github/README.md"]
+
+  - term: "placeholder run"
+    definition: >-
+      The stage run a fact attaches to when the item's run of that stage was never recorded as
+      started, named unrecorded-<stage> and marked with the gap run_unrecorded.
+    kind: "project"
+    see: ["stage run", "fact"]
+    refs: ["crates/rules/src/decision_facts.rs"]
+    symbols: ["placeholder", "PLACEHOLDER_PREFIX", "RUN_UNRECORDED"]
+
+  - term: "narrowing change"
+    aliases: ["narrowing"]
+    definition: >-
+      A schema change in a migration that old code running against the new schema may break on,
+      such as a drop, a rename, a type change, a new not-null column without a default or a new
+      unique constraint or index.
+    kind: "project"
+    see: ["code floor rule", "code floor"]
+    refs: ["crates/core/src/migrations/narrowing.rs"]
+    symbols: ["Narrowing"]
+
+  - term: "merge base"
+    definition: >-
+      The best common ancestor of two commits, as git merge-base gives it: the commit a branch
+      and its base branch last shared.
+    kind: "domain"
+    refs: ["https://git-scm.com/docs/git-merge-base"]
+
+  - term: "held approval"
+    definition: >-
+      An approving answer to a human call that cannot end the call yet, because an overrule that
+      the approval covers is still pending.
+    kind: "project"
+    see: ["human call", "approving outcome"]
+    not: ["held interaction"]
+    refs: ["docs/architecture/control-api.md#writes"]
+
+  - term: "plane source repository"
+    definition: >-
+      The repository, owner/name, that mintswarm-server itself is built from, named in the
+      plane's settings with mintswarm/mintswarm as its default and read through the hosting
+      integration, optionally with a token of its own, for merge commits and commit ancestry.
+    kind: "project"
+    see: ["code floor", "migration ledger"]
+    not: ["source tracker"]
+    refs: ["crates/config/src/plane.rs"]
+
+  - term: "build commit"
+    definition: >-
+      The commit a mintswarm-server binary was built from, given to the build as a full commit
+      id through a build-time variable and reported in the binary's version output; a binary
+      built without it has no build commit.
+    kind: "project"
+    see: ["code floor"]
+    refs: ["docker/server/Dockerfile"]
+
+  - term: "code-floor header"
+    definition: >-
+      The header line '-- migrate: code-floor #N' of an up migration file, naming the merged
+      change N that is the migration's code floor. Apply resolves N on the plane source
+      repository and records the change, its merge commit and the repository in the migration
+      ledger's floor columns.
+    kind: "project"
+    see: ["code floor", "migration ledger", "plane source repository"]
+    refs: ["crates/core/src/migrations/tree.rs"]
+
+  - term: "code floor strict mode"
+    definition: >-
+      The opt-in mode of migrate and serve, switched on with --strict-code-floors, in which a
+      pending file whose code-floor header does not resolve to a merge commit refuses the whole
+      apply before any file runs. Without it, the file is applied and its migration ledger row
+      is recorded with no floor_commit.
+    kind: "project"
+    see: ["code-floor header", "code floor"]
+    refs: ["crates/core/src/migrations/apply.rs"]
+
+  - term: "code floor narrowing"
+    definition: >-
+      A narrowing change, in a new up migration file of a change, on an object that existed at
+      the merge base: one that a statement of the base's migration files brings into being, by
+      creating it, explicitly or implicitly, conditionally or not, or by renaming or moving an
+      object to it, itself or the relation or type holding it, or that no statement of the
+      change's new up files creates. Its file needs a code-floor header.
+    kind: "project"
+    see: ["narrowing change", "code-floor header", "merge base", "code floor rule"]
+    refs: ["crates/core/src/migrations/narrowing.rs"]
+
+  - term: "descent gate"
+    aliases: ["deploy gate"]
+    definition: >-
+      The fail-closed check of mintswarm-server, before it applies migrations and before serve
+      ingests or serves, that refuses a binary whose build commit it cannot show descends, on
+      the plane source repository, from the floor_commit of every code floor row in the
+      migration ledger.
+    kind: "project"
+    see: ["code floor", "build commit", "plane source repository", "migration ledger"]
+    refs: ["crates/server/README.md"]
+
+  - term: "code floor rule"
+    definition: >-
+      The rule that a narrowing change of an object that existed before needs a code-floor
+      header on its file: migrate check requires it in every new up file for an object that
+      existed at the merge base, and apply refuses a headerless one of an object its database
+      held before the pending set, in a file above the code floor cut-over.
+    kind: "project"
+    see: ["code floor narrowing", "code-floor header", "code floor cut-over"]
+    refs: ["crates/core/src/migrations/apply.rs", "crates/core/src/migrations/check.rs"]
+    symbols: ["NarrowingRefusal"]
+    replaces: ["interim narrowing rule"]
+
+  - term: "code floor cut-over"
+    definition: >-
+      The migration version, fixed in mintswarm-server's code, at or below which apply admits a
+      headerless narrowing change of an object created before the pending set, and above which
+      it refuses one.
+    kind: "project"
+    see: ["code floor rule", "code-floor header"]
+    refs: ["crates/core/src/migrations/apply.rs"]
+    symbols: ["CODE_FLOOR_CUT_OVER"]
+
+  - term: "definitions commit"
+    definition: >-
+      The commit of the project's factory definitions location that a work item pins and every
+      job of the item reads its factory definitions at. In the repository whose tree holds the
+      definitions it is the job's base commit. Otherwise it is the head of the location's ref
+      when the item is assigned.
+    kind: "project"
+    see: ["pin", "factory definitions", "location"]
+    refs: ["docs/architecture/projects.md#pins"]
+
+  - term: "harness file"
+    definition: >-
+      A file rendered for a harness into a git work tree it runs in, such as a per-job agent, as
+      opposed to one of the tree's committed files. The renderer lists it in the exclude file
+      git reads for that tree, so it is never committed.
+    kind: "project"
+    see: ["harness", "per-job agent", "work root"]
+    refs: ["docs/architecture/runner-layout.md"]
+
+  - term: "fork"
+    definition: >-
+      A repository copied on the host from another repository, its parent repository, whose pull
+      requests can go back to that parent.
+    kind: "domain"
+    see: ["parent repository"]
+
+  - term: "parent repository"
+    aliases: ["upstream"]
+    definition: >-
+      The repository a fork was copied from, which the host names as the fork's parent.
+    kind: "domain"
+    see: ["fork"]
+
+  - term: "fork onboarding"
+    definition: >-
+      Setup's handling of a code repository that is a fork: when the setup file has no tracking
+      tracker, a finding that proposes the fork as tracking and decision tracker with its parent
+      repository as a source, or offers both, writing to neither; the settings branch kept in
+      the fork; and advice against settings or definitions on the fork's work branch.
+    kind: "project"
+    see: ["fork", "tracking tracker", "source tracker", "settings branch", "setup step"]
+    refs: ["docs/architecture/project-trackers.md"]
+
+  - term: "ported tool"
+    definition: >-
+      A dogfood script whose behaviour a mintswarm-runner tool subcommand now provides. The
+      Ported tools table of the dogfooding README lists it with its Python script, its Rust
+      command, its gate and whether the session has switched to it.
+    kind: "project"
+    see: ["dogfooding"]
+    refs: [".mintswarm/dogfood/README.md#lockstep-with-rust"]
+
+  - term: "self-test switch"
+    definition: >-
+      The setting MSW_IMPL=rust with MSW_RUST_BIN, under which a dogfood tool's self-test runs
+      against its Rust command instead of its Python script.
+    kind: "project"
+    see: ["ported tool"]
+    refs: [".mintswarm/dogfood/README.md#lockstep-with-rust"]
+
+  - term: "review line"
+    definition: >-
+      The line of a plan, design or decomposition approval package that sums up the artefact
+      review before it: the rounds, the last verdict, the finding counts by severity with the
+      fixed, disputed and left counts, and the links to the review artefacts that hold accepted
+      findings.
+    kind: "project"
+    see: ["approval package", "artefact review", "review round"]
+    refs: [".mintswarm/dogfood/plan-approval/README.md", ".mintswarm/dogfood/design-approval/README.md"]
+
+  - term: "creation step"
+    definition: >-
+      One step of creating or recovering a GitHub App through the manifest flow, from the
+      manifest check before the page to the settings write, which reports done, waiting, or
+      failed with its reason, what already exists on GitHub and locally, and the next safe
+      action.
+    kind: "project"
+    see: ["manifest flow"]
+    not: ["setup step"]
+    refs: ["docs/architecture/authentication.md"]

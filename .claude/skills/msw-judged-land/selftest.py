@@ -97,10 +97,12 @@ It checks, with no network and no credential:
   `open-threads`) and its exit 1 (exit 2) post, mark, write and record nothing;
 - the facts the skills record, through the real `msw_fact` and a stubbed `msw_tool` that logs
   each `tool fact` call as a JSON line and can be made to fail its Nth call: `package-request.sh`,
-  `pr-ready.sh`, `record-approval.sh` (on keeper approval and rejection records, with and without
-  an answer marker, the rules crate's approval-record fixture among them, its skip of a judged-80
-  approval, and its `not-a-record` refusal of any other comment), `pr-ready.sh`'s journal import
-  right after the request, through the real `msw_facts_import` and a stubbed `mintswarm-server facts
+  `pr-ready.sh`, `record-approval.sh` (which records none: on keeper approval, changes and rejection
+  records, with and without an answer marker, the rules crate's approval-record fixture among them,
+  `implementing` written for an approved plan only while the stubbed `msw-state.py get` reads `plan
+  approved`, its skip of a judged-80 approval, and its `not-a-record` refusal of any other comment),
+  the journal import of `pr-ready.sh`, `package-request.sh` and `plan-package.sh` right after the
+  request, through the real `msw_facts_import` and a stubbed `mintswarm-server facts
   import` that exits `$MSW_STUB_IMPORT`, refusing `fact-not-recorded` after the last write on a
   missing plane settings file or a failed import, `land.sh` (on a PR the keeper merged, with its
   merge-ready record at the head, through the real `finish.sh`, recording no fact; its `pr-not-merged`
@@ -132,8 +134,10 @@ It checks, with no network and no credential:
   passes;
 - the design and decomposition packages `package-post.sh` posts and `package-request.sh` records: the
   artefacts published, the data bound, and a bad data file or remark, a failed render and a package the
-  plane cannot read posting nothing; a failed fact, after which the `record` form records the posted
-  package, posting nothing, and refuses any other comment; its refusals, with nothing published, while a decomposition's return is open and unless
+  plane cannot read posting nothing; the post path's awaiting Status line and `awaiting approval`;
+  a failed fact, after which the `record` form records the posted package, posting nothing, writes
+  the Status line only while the stubbed `msw-state.py get` reads `awaiting approval`, and refuses
+  any other comment; its refusals, with nothing published, while a decomposition's return is open and unless
   `judged-decomposition.sh` bound the saved assessment to the decomposition; that script stopping on a
   failed render before its record and the children; and the floor's result in the data;
 - the approval mode `human`: `save-output.sh plan-floor` runs the dependency screen alone, and
@@ -2288,6 +2292,10 @@ FAKE_GITHUB = {
     # frontmatter's `short_title: NAME` line and exit 0, or exit 1 when the frontmatter has none.
     "msw-state.py": "import sys\n\n"
     "if sys.argv[1] == 'verdict':\n    print('verdict', *sys.argv[2:])\n    sys.exit(0)\n"
+    # `msw-state.py get NUMBER --base BASE`: `msw-state: $MSW_STUB_STATE_VALUE`, `awaiting approval`
+    # when unset.
+    "if sys.argv[1] == 'get':\n    import os\n"
+    "    print('msw-state: ' + os.environ.get('MSW_STUB_STATE_VALUE', 'awaiting approval'))\n    sys.exit(0)\n"
     "text = open(sys.argv[3]).read()\n"
     "block = text.split('---\\n')[1] if text.startswith('---\\n') else ''\n"
     "names = [line[len('short_title: '):] for line in block.splitlines() if line.startswith('short_title: ')]\n"
@@ -2355,6 +2363,13 @@ def import_line(stub: Path) -> str:
     """The stub log's line of `msw_facts_import` in the stub world of `stub`: no `--journal`, which
     the import resolves as the runner does."""
     return f"server facts import --config {stub / 'plane.yaml'}\n"
+
+
+def awaited(log: str) -> bool:
+    """Whether the stub log ends with plan-package.sh's `awaiting approval` and then its import of the
+    journal, whatever the stub world's settings path."""
+    lines = log.splitlines()
+    return lines[-2:-1] == ["state 1 awaiting approval"] and lines[-1].startswith("server facts import --config ")
 
 
 def finished(log: str) -> bool:
@@ -3588,7 +3603,9 @@ def decision_body(kind: str, ruling: str, answer, approver: str = "owner") -> st
     marker = f"<!-- mintswarm: {kind} {ruling} -->\n<!-- mintswarm: steer -->\n"
     marker += f"<!-- mintswarm: answer {answer} -->\n" if answer else ""
     marker += decided_line(ruling, approver) + "\n"
-    body = f"{marker}\n**{kind.capitalize()} {ruling}** by `{approver}` at `2026-12-08T10:00:00Z`.\n\n"
+    body = (
+        f"{marker}\n**{kind.capitalize()} {ruling.replace('_', ' ')}** by `{approver}` at `2026-12-08T10:00:00Z`.\n\n"
+    )
     return body + f"- Package: https://example.invalid/p\n- {kind.capitalize()} sha256: {'c' * 64}\n\nNote: none.\n"
 
 
@@ -3664,59 +3681,39 @@ STORED_JUDGED = """<!-- mintswarm: decomposition approved -->
 """
 
 
-def decision_fact(kind: str, stage: str, url: str, package: str, at: str, actor: str, verdict: str) -> list:
-    want = ["decision", "--repo", "example/repo", "--issue", "1", "--kind", f"{kind}_approval", "--stage", stage]
-    want += ["--url", url, "--request-url", package, "--time", at]
-    return want + ["--actor-kind", "human", "--actor", actor, "--verdict", verdict]
-
-
 def test_record_approval(tmp: Path):
-    """record-approval.sh records the facts of a keeper record and posts nothing."""
+    """record-approval.sh takes a keeper record, posts nothing and records no fact; for an approved plan
+    it sets implementing only while msw-state still reads plan approved."""
     repo, _, stub = stubbed(tmp)
     script = repo / ".claude" / "skills" / "msw-record-approval" / "record-approval.sh"
-    command = "https://example.invalid/issues/1#issuecomment-71"
-    fixture = "https://github.com/o/r/issues/7#issuecomment-70"
-    for name, body, want, states in (
-        ("the fixture plan approval records the command's decision and sets implementing",
-         RECORD.read_text(),
-         decision_fact("plan", "plan", command, fixture, "2026-12-08T09:59:00Z", "maintainer", "approved"),
-         ["pipeline-state 1 Implementing", "state 1 implementing"]),
-        ("a plan approval with no answer (a label) records the record's own URL and time",
-         decision_body("plan", "approved", None),
-         decision_fact("plan", "plan", "https://example.invalid/issues/1#issuecomment-80", "https://example.invalid/p",
-                       "2026-12-08T10:00:05Z", "owner", "approved"),
-         ["pipeline-state 1 Implementing", "state 1 implementing"]),
-        ("a plan rejection records the rejected decision and sets no state",
-         decision_body("plan", "rejected", 72),
-         decision_fact("plan", "plan", "https://example.invalid/issues/1#issuecomment-72", "https://example.invalid/p",
-                       "2026-12-08T09:59:00Z", "owner", "rejected"),
-         []),
-        ("a design approval records the design decision and sets no state",
-         decision_body("design", "approved", 73),
-         decision_fact("design", "design", "https://example.invalid/issues/1#issuecomment-73",
-                       "https://example.invalid/p", "2026-12-08T09:59:00Z", "owner", "approved"),
-         []),
-        ("a reworded plan approval records the person its stable line names",
-         reworded(decision_body("plan", "approved", 71)),
-         decision_fact("plan", "plan", command, "https://example.invalid/p", "2026-12-08T09:59:00Z", "owner",
-                       "approved"),
-         ["pipeline-state 1 Implementing", "state 1 implementing"]),
-        ("a reworded plan rejection, with CRLF line ends, records the rejected decision",
-         reworded(decision_body("plan", "rejected", 72)).replace("\n", "\r\n"),
-         decision_fact("plan", "plan", "https://example.invalid/issues/1#issuecomment-72", "https://example.invalid/p",
-                       "2026-12-08T09:59:00Z", "owner", "rejected"),
-         []),
-        ("a stored plan approval without the stable line records its decision",
-         STORED_PLAN,
-         decision_fact("plan", "plan", "https://example.invalid/issues/1#issuecomment-7869597200",
-                       "https://github.com/mintswarm/mintswarm/issues/2039#issuecomment-7868224160",
-                       "2026-12-08T09:59:00Z", "zmij", "approved"),
-         ["pipeline-state 1 Implementing", "state 1 implementing"]),
+    read = f"as-keeper msw-state.py get 1 --base {git(repo, 'rev-parse', 'HEAD').strip()}"
+    implementing = [read, "pipeline-state 1 Implementing", "state 1 implementing"]
+    for name, body, value, states in (
+        ("the fixture plan approval sets implementing", RECORD.read_text(), "plan approved", implementing),
+        ("a plan approval with no answer (a label) sets implementing",
+         decision_body("plan", "approved", None), "plan approved", implementing),
+        ("a plan approval whose msw-state has moved on writes nothing",
+         decision_body("plan", "approved", 71), "implementing", [read]),
+        ("a plan rejection sets no state", decision_body("plan", "rejected", 72), "plan approved", []),
+        ("a plan changes request sets no state",
+         decision_body("plan", "changes_requested", 75), "planning", []),
+        ("a design approval sets no state", decision_body("design", "approved", 73), "planning", []),
+        ("a design changes request sets no state",
+         decision_body("design", "changes_requested", 76), "planning", []),
+        ("a decomposition changes request, without the stable line, sets no state",
+         with_line(decision_body("decomposition", "changes_requested", 77)), "planning", []),
+        ("a reworded plan approval takes the person its stable line names",
+         reworded(decision_body("plan", "approved", 71)), "plan approved", implementing),
+        ("a reworded plan rejection, with CRLF line ends, sets no state",
+         reworded(decision_body("plan", "rejected", 72)).replace("\n", "\r\n"), "plan approved", []),
+        ("a stored plan approval without the stable line sets implementing",
+         STORED_PLAN, "plan approved", implementing),
     ):  # fmt: skip
         url = keeper_record(stub, body)
-        done, log = stub_run(f'bash "{script}" 1 x "{url}"', stub, tmp)
+        done, log = stub_run(f'bash "{script}" 1 x "{url}"', stub, tmp, MSW_STUB_STATE_VALUE=value)
         calls = facts(stub)
-        ok = done.returncode == 0 and calls == [want] and log.splitlines() == states
+        ok = done.returncode == 0 and calls == [] and log.splitlines() == states
+        ok = ok and done.stdout.startswith("record ") and "fact-not-recorded" not in done.stderr
         check(f"record-approval: {name}", ok,
               f"exit {done.returncode}, calls {calls}, log {log[-300:]!r}, {done.stderr.strip()[:300]}")  # fmt: skip
     for name, body, login, issue in (
@@ -3877,26 +3874,18 @@ def test_landing_pre_waits(tmp: Path):
 
 
 def test_record_approval_facts(tmp: Path):
-    """A decomposition approval records the decision and the decomposed root; a failing fact refuses
-    fact-not-recorded after the other calls ran."""
+    """No record makes record-approval.sh call tool fact, a failing one included: a decomposition
+    approval, a changes request and a rejection exit 0 with no fact call and no fact-not-recorded."""
     repo, _, stub = stubbed(tmp)
     script = repo / ".claude" / "skills" / "msw-record-approval" / "record-approval.sh"
-    url = keeper_record(stub, decision_body("decomposition", "approved", 74))
-    for fail, name in (("0", "records the decision and the decomposed root"), ("1", "a failing first call")):
-        done, log = stub_run(f'bash "{script}" 1 x "{url}"', stub, tmp, MSW_STUB_FACT_FAIL=fail)
+    for ruling, answer in (("approved", 74), ("changes_requested", 75), ("rejected", 76)):
+        url = keeper_record(stub, decision_body("decomposition", ruling, answer))
+        done, log = stub_run(f'bash "{script}" 1 x "{url}"', stub, tmp, MSW_STUB_FACT_FAIL="1",
+                             MSW_STUB_STATE_VALUE="planning")  # fmt: skip
         calls = facts(stub)
-        want = decision_fact("decomposition", "decompose", "https://example.invalid/issues/1#issuecomment-74",
-                             "https://example.invalid/p", "2026-12-08T09:59:00Z", "owner", "approved")  # fmt: skip
-        ok = len(calls) == 2 and calls[0] == want and log == ""
-        ok = ok and calls[1][1:] == ["--repo", "example/repo", "--base", git(repo, "rev-parse", "HEAD").strip(),
-                                     "--issue", "1", "--outcome", "decomposed", "--end", "2026-12-08T09:59:00Z"]  # fmt: skip
-        ok = ok and json.loads((stub / "facts.jsonl").read_text().splitlines()[1])["token"]
-        if fail == "0":
-            ok = ok and done.returncode == 0
-        else:
-            ok = ok and done.returncode == 1 and refused(done) == "fact-not-recorded"
-            ok = ok and "fact not recorded" in done.stderr
-        check(f"record-approval decomposition {name}", ok,
+        ok = done.returncode == 0 and calls == [] and log == "" and refused(done) is None
+        ok = ok and "fact not recorded" not in done.stderr
+        check(f"record-approval records no fact for a decomposition {ruling} record", ok,
               f"exit {done.returncode}, calls {calls}, {done.stderr.strip()[:300]}")  # fmt: skip
 
 
@@ -4044,32 +4033,40 @@ def test_keeper_routes():
 
 
 def test_package_request(tmp: Path):
+    """package-request.sh records the request and imports the journal right after it, writing no Status
+    line and no state; a failed import refuses fact-not-recorded."""
     repo, _, stub = stubbed(tmp)
     script = repo / ".claude" / "skills" / "msw-package-request" / "package-request.sh"
     url = "https://example.invalid/issues/1#issuecomment-44"
-    for kind, stage, login, refusal in (
-        ("design", "design", "bee", None),
-        ("decomposition", "decompose", "bee", None),
-        ("design", "design", "owner", "not-a-package"),
+    for kind, stage, login, refusal, env in (
+        ("design", "design", "bee", None, {}),
+        ("decomposition", "decompose", "bee", None, {}),
+        ("design", "design", "owner", "not-a-package", {}),
+        ("decomposition", "decompose", "bee", "fact-not-recorded", {"MSW_STUB_IMPORT": "1"}),
     ):
         comment = {"user": {"login": login}, "created_at": "2026-12-03T09:00:00Z"}
         comment["body"] = f"<!-- mintswarm: {kind} approval package -->\n## Approval package\n"
         write(stub, "comment.json", comment)
-        done, log = stub_run(f'bash "{script}" 1 {kind} "{url}"', stub, tmp)
+        done, log = stub_run(f'bash "{script}" 1 {kind} "{url}"', stub, tmp, **env)
         calls = facts(stub)
+        want = ["request", "--repo", "example/repo", "--issue", "1", "--kind", f"{kind}_approval", "--stage", stage]
+        want += ["--url", url, "--time", "2026-12-03T09:00:00Z"]
         if refusal is None:
-            want = ["request", "--repo", "example/repo", "--issue", "1", "--kind", f"{kind}_approval", "--stage", stage]
-            ok = (
-                done.returncode == 0
-                and calls == [want + ["--url", url, "--time", "2026-12-03T09:00:00Z"]]
-                and log == ""
-            )
-            name = f"records the {kind} request at the comment's time"
-        else:
+            ok = done.returncode == 0 and calls == [want] and log == import_line(stub)
+            name = f"records the {kind} request at the comment's time and imports the journal"
+        elif refusal == "not-a-package":
             ok = done.returncode == 1 and refused(done) == refusal and calls == [] and log == ""
-            name = f"refuses {refusal} for a comment not by the bee"
+            name = f"refuses {refusal} for a comment not by the bee, importing nothing"
+        else:
+            ok = done.returncode == 1 and refused(done) == refusal and calls == [want] and log == import_line(stub)
+            ok = ok and "fact not recorded: facts import" in done.stderr
+            name = f"refuses {refusal} on a failed journal import after recording the request"
         ok = ok and (stub / "comments.md").read_text() == ""
-        check(f"package-request {name}", ok, f"exit {done.returncode}, calls {calls}, {done.stderr.strip()[-600:]}")
+        check(
+            f"package-request {name}",
+            ok,
+            f"exit {done.returncode}, calls {calls}, log {log!r}, {done.stderr.strip()[-600:]}",
+        )
 
 
 def test_pr_ready(tmp: Path):
@@ -4351,7 +4348,8 @@ def journal_lines(journal: Path) -> list:
 
 
 def test_real_facts(tmp: Path):
-    """The real binary writes the request of pr-ready.sh, and nothing for land.sh, then a placeholder."""
+    """The real binary writes the request of pr-ready.sh, and nothing for land.sh, then a decision's
+    placeholder run."""
     journal = tmp / "journal"
     seed(journal, "landing", "landing")
     repo, job, stub = stubbed(tmp / "landing")
@@ -4369,9 +4367,12 @@ def test_real_facts(tmp: Path):
     journal = tmp / "placeholder"
     seed(journal, None, "decomposition")
     repo, _, stub = stubbed(tmp / "placeholder-repo")
-    url = keeper_record(stub, decision_body("decomposition", "approved", 74))
-    done, _ = stub_run(f'bash "{repo}/.claude/skills/msw-record-approval/record-approval.sh" 1 x "{url}"',
-                       stub, tmp, MINTSWARM_JOURNAL=str(journal))  # fmt: skip
+    # The person's decomposition decision as `tool fact decision` records it, through the real msw_fact.
+    decide = f'source "{repo}/.claude/skills/msw-new-job/common.sh" && msw_fact decision --issue 1 '
+    decide += "--kind decomposition_approval --stage decompose --url https://example.invalid/issues/1#issuecomment-74 "
+    decide += "--request-url https://example.invalid/p --time 2026-12-08T09:59:00Z --actor-kind human --actor owner "
+    decide += "--verdict approved && msw_facts_done"
+    done, _ = stub_run(decide, stub, tmp, MINTSWARM_JOURNAL=str(journal))
     gaps = []
     for path in journal.glob("*.jsonl"):
         for line in path.read_text().splitlines():
@@ -4469,11 +4470,12 @@ def test_plan_package_facts(tmp: Path):
         )
         want = ["request", "--repo", "example/repo", "--issue", "1", "--kind", "plan_approval", "--stage", "plan"]
         want += ["--url", "https://example.invalid/comment", "--time", "2026-12-03T10:00:00Z"]
-        ok = done.returncode == 0 and facts(stub) == [want] and log.endswith("state 1 awaiting approval\n")
+        ok = done.returncode == 0 and facts(stub) == [want]
+        ok = ok and log.endswith("state 1 awaiting approval\n" + import_line(stub))
         tip = git(repo, "rev-parse", "refs/remotes/origin/feat/1-x").strip()
         setup = project_setup(repo)
         ok = ok and f"server assign --repo example/repo --project-setup {setup} --base {tip} 1 plan\n" in log
-        check(f"plan-package with {name} assigns the owner as the keeper, then records the plan request at the package's created_at",
+        check(f"plan-package with {name} assigns the owner as the keeper, then records the plan request at the package's created_at and imports the journal",
               ok, f"exit {done.returncode}, calls {facts(stub)}, log {log[-200:]!r}, {done.stderr.strip()[-300:]}")  # fmt: skip
         mode = "- **Mode `judged`:** decision **human** ([decision](https://example.invalid/decision), [shadow record](https://example.invalid/shadow)).\n"
         commands = "<details><summary>Commands</summary>\n\nplan commands\n\n</details>\n"
@@ -5805,8 +5807,10 @@ def floor_record(decomposition: Path, *hits: str) -> dict:
 
 
 def test_package_post(tmp: Path):
-    """package-post.sh publishes, renders, posts and records a design and a decomposition package; a bad
-    data file or remark, a failed render and a package the plane cannot read post nothing."""
+    """package-post.sh publishes, renders, posts and records a design and a decomposition package, writes
+    its awaiting Status line and `awaiting approval` and imports the journal; its record form writes
+    the Status line only while msw-state reads `awaiting approval`; a bad data file or remark, a
+    failed render and a package the plane cannot read post nothing."""
     note = write(tmp, "note.md", "Re-classified from Task to Plan.\n")
     design = write(tmp, "design.json", DESIGN_FILE)
     for kind, stage, argument, published in (
@@ -5825,14 +5829,17 @@ def test_package_post(tmp: Path):
         posted = (stub / "comments.md").read_text()
         want = ["request", "--repo", "example/repo", "--issue", "1", "--kind", f"{kind}_approval", "--stage", stage]
         want += ["--url", COMMENT_URL, "--time", "2026-12-03T09:00:00Z"]
-        check(f"package-post posts the {kind} package and records its request at the comment's time",
+        awaiting = f"pipeline-state 1 Awaiting {kind} approval\n"
+        check(f"package-post posts the {kind} package, records its request at the comment's time and imports the journal",
               done.returncode == 0 and posted == head + body and facts(stub) == [want]
-              and f"package {COMMENT_URL}\n" in done.stdout, shown(done, log) + posted)  # fmt: skip
+              and f"package {COMMENT_URL}\n" in done.stdout
+              and log.endswith(awaiting + "state 1 awaiting approval\n" + import_line(stub)), shown(done, log) + posted)  # fmt: skip
         found = [line.split()[2].split(".")[0] for line in log.splitlines() if line.startswith("publish ")]
         band = [line for line in log.splitlines() if "verdict set 1 decomp likely-safe" in line]
         told = [line for line in log.splitlines() if line.startswith(("state", "pipeline-state", "server assign", "record"))]  # fmt: skip
-        check(f"package-post publishes the {kind}'s artefacts and leaves the assignment and the state to the session",
-              found == published and len(band) == (kind == "decomposition") and not told, log)  # fmt: skip
+        check(f"package-post publishes the {kind}'s artefacts, writes only its Status line and awaiting approval, and assigns nobody",
+              found == published and len(band) == (kind == "decomposition")
+              and told == [awaiting.strip(), "state 1 awaiting approval"], log)  # fmt: skip
         bound = bound_package(stub)
         if kind == "design":
             ok = (bound["decision"], bound["decisions"], bound["revision"]) == ("pick.", ["One store."], [])
@@ -5885,12 +5892,18 @@ def test_package_post(tmp: Path):
               done.returncode == 1 and refused(done) == "fact-not-recorded" and f"package {COMMENT_URL}\n" in done.stdout
               and log.splitlines().count("comment 1") == 1, shown(done, log))  # fmt: skip
 
-        def record(issue: int, named: str, url: str) -> tuple:
-            return stub_run(f'bash "{skill}/package-post.sh" record {issue} {named} "{url}"', stub, sub, **env)
+        def record(issue: int, named: str, url: str, **more: str) -> tuple:
+            return stub_run(f'bash "{skill}/package-post.sh" record {issue} {named} "{url}"', stub, sub, **env, **more)
 
+        read = f"as-keeper msw-state.py get 1 --base {git(repo, 'rev-parse', 'origin/feat/1-x').strip()}\n"
         done, log = record(1, kind, COMMENT_URL)
-        check(f"package-post record records that {kind} package afterwards and posts nothing",
-              done.returncode == 0 and facts(stub) == [want] and log == ""
+        check(f"package-post record records that {kind} package afterwards, imports the journal, writes its Status line while awaiting approval, and posts nothing",
+              done.returncode == 0 and facts(stub) == [want] and log == import_line(stub) + read + awaiting
+              and (stub / "comments.md").read_text() == "", shown(done, log))  # fmt: skip
+        done, log = record(1, kind, COMMENT_URL, MSW_STUB_STATE_VALUE="planning")
+        check(f"package-post record of a {kind} package after its decision records the request and writes neither the Status line nor the state",
+              done.returncode == 0 and facts(stub) == [want] and log == import_line(stub) + read
+              and "the Status line is left alone" in done.stdout
               and (stub / "comments.md").read_text() == "", shown(done, log))  # fmt: skip
         comment = json.loads((stub / "comment.json").read_text())
         other = "decomposition" if kind == "design" else "design"
@@ -6570,7 +6583,7 @@ def test_plan_returns(tmp: Path):
           and len(returns_kept(case.env, "plan")) == 3 and not person_writes(log, case.stub), shown(done, log))  # fmt: skip
     done, log = case.package(document)
     check("the fourth unsafe verdict goes to a person",
-          done.returncode == 0 and log.endswith("state 1 awaiting approval\n")
+          done.returncode == 0 and awaited(log)
           and len(returns_kept(case.env, "plan")) == 3, shown(done, log))  # fmt: skip
     (case.state / "mintswarm/jobs/mintswarm-1-x/returns/plan-3/return.json").write_text("{}\n")
     done, log = case.judged(document)
@@ -6634,7 +6647,7 @@ def test_plan_missing_verdict(tmp: Path):
           and not person_writes(log, case.stub), shown(done, log))  # fmt: skip
     done, log = case.package(second)
     check("plan: a verdict missing after the rerun goes to a person",
-          done.returncode == 0 and log.endswith("state 1 awaiting approval\n"), shown(done, log))  # fmt: skip
+          done.returncode == 0 and awaited(log), shown(done, log))  # fmt: skip
     case.save(2)
     done, log = case.judged(first)
     check("plan: a changed plan has its own rerun", refused(done) == "missing-verdict" and "once more" in done.stderr,
@@ -6707,7 +6720,7 @@ def test_plan_base_without_globs(tmp: Path):
         safe = job.assessment("Safe.", SAFE_PLAN)
         done, log = job.package(safe)
         check(f"plan-package on a base with {name} posts the package",
-              done.returncode == 0 and log.endswith("state 1 awaiting approval\n"), shown(done, log))  # fmt: skip
+              done.returncode == 0 and awaited(log), shown(done, log))  # fmt: skip
         done, log = job.judged(safe)
         check(f"judged-plan on a base with {name} approves on a safe verdict",
               done.returncode == 0 and "state 1 plan approved" in log.splitlines(), shown(done, log))  # fmt: skip
@@ -6753,7 +6766,7 @@ def test_plan_package_returns(tmp: Path):
         case.save(4)
         done, log = case.package(case.assessment("Unsafe 4.", UNSAFE_PLAN), option)
         check(f"plan-package alone posts the package {name} after three answered returns",
-              done.returncode == 0 and log.endswith("state 1 awaiting approval\n"), shown(done, log))  # fmt: skip
+              done.returncode == 0 and awaited(log), shown(done, log))  # fmt: skip
 
 
 class LandingCase:
@@ -6922,7 +6935,7 @@ def test_trigger_returns(tmp: Path):
               and not person_writes(log, case.stub), shown(done, log))  # fmt: skip
         done, log = case.package(document)
         check(f"the fourth unsafe {trigger} on a plan goes to a person",
-              done.returncode == 0 and log.endswith("state 1 awaiting approval\n")
+              done.returncode == 0 and awaited(log)
               and len(returns_kept(case.env, "plan")) == 3, shown(done, log))  # fmt: skip
         done, log = case.judged(case.assessment("Safe.", SAFE_PLAN, verdict("safe", trigger)))
         check(f"a plan with a safe verdict on {trigger} is approved",

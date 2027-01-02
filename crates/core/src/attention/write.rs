@@ -1,5 +1,5 @@
-//! `AttentionService`'s writes and `ListDrafts` (design #926, §8.1): `Respond`, `SaveDraft` and
-//! `AnswerPermission`, each in one locked transaction of the job queue through the shared write
+//! `AttentionService`'s writes and `ListDrafts` (design #926, §8.1): `Respond`, `SaveDraft`,
+//! `AnswerPermission` and `Answer`, each but `Answer` in one locked transaction of the job queue through the shared write
 //! rules of `api_write.rs`, over the replies' and the item rules' stores.
 //!
 //! - **The caller** is the request's `session`, as `session:<uuid>`: the action record's
@@ -17,6 +17,8 @@
 //!   holds.
 //! - **`AnswerPermission`** runs [`PgItemRules::answer_in`] with the request's project and
 //!   subject digest.
+//! - **`Answer`** is not served yet: it is answered `UNIMPLEMENTED` with `ANSWER_UNIMPLEMENTED`
+//!   before anything of the request is read, until #1966.
 //! - **`ListDrafts`** reads a page of the session's drafts by issue, in one snapshot, after a
 //!   page token bound to the project and the session.
 
@@ -408,6 +410,16 @@ pub(super) fn answer_refused(refused: &AnswerRefused, interaction: &str) -> Stat
     }
 }
 
+/// `UNIMPLEMENTED` with `ANSWER_UNIMPLEMENTED`: `Answer` is not served yet (#1966).
+fn answer_unimplemented() -> Status {
+    error(
+        Code::Unimplemented,
+        "ANSWER_UNIMPLEMENTED",
+        "Answer is not served yet",
+        &[],
+    )
+}
+
 /// The person's answer of `request`: a decision is given, a `message` comes only with a reject,
 /// and a `prefix` only with an allow similar, which needs one that reads as a prefix matcher.
 pub(super) fn person_answer(
@@ -725,6 +737,15 @@ impl AttentionService {
         .await?;
         Ok(Response::new(answered))
     }
+
+    /// `Answer`: not served yet, so answered `UNIMPLEMENTED` before anything of the request is
+    /// read or recorded (#1966).
+    pub async fn answer(
+        &self,
+        _: Request<pb::AnswerRequest>,
+    ) -> Result<Response<pb::AnswerResponse>, Status> {
+        Err(answer_unimplemented())
+    }
 }
 
 #[cfg(test)]
@@ -744,8 +765,8 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        answer_refused, answerer_client, budgeted, person_answer, reply_of, reply_proto,
-        respond_refused,
+        answer_refused, answer_unimplemented, answerer_client, budgeted, person_answer, reply_of,
+        reply_proto, respond_refused,
     };
     use crate::api_write::CLIENT_HEADER;
     use crate::intake::DETAIL_MAX_BYTES;
@@ -779,6 +800,13 @@ mod tests {
             .find(|any| any.type_url == url)
             .expect("a RespondRefusalDetail");
         pb::RespondRefusalDetail::decode(&any.value[..]).expect("the detail")
+    }
+
+    #[test]
+    fn answer_is_unimplemented() {
+        let status = answer_unimplemented();
+        assert_eq!(status.code(), Code::Unimplemented);
+        assert_eq!(reason(&status), "ANSWER_UNIMPLEMENTED");
     }
 
     fn at() -> SystemTime {

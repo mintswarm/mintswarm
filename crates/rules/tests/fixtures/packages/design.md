@@ -82,5 +82,6 @@ An approval commits these changes to the glossary at the base commit:
 <details><summary>Commands</summary>
 
 - `approve`: approve the design in the latest approval package; the comment's other lines are a note.
+- `changes`: ask for changes to the design in the latest approval package; the comment's other lines say what to change.
 
 </details>
