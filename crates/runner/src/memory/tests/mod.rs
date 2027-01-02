@@ -15,12 +15,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use mintswarm_domain::ids::RevId;
+use mintswarm_domain::memory::{Created, Memory, Provenance, Scope};
 use mintswarm_proto::fakes::plane::{FakePlane, RunningFakePlane};
 use mintswarm_proto::runner::v1::{MemoryStoreLocation, ProjectRepository};
+use mintswarm_rules::memory::{path_for, slug_from_title, write};
 use tempfile::TempDir;
 
 use super::store::{StoreClone, StoredMemory};
-use super::{Created, Memory, Provenance, Scope, path_for, slug_from_title, write};
 use crate::daemon::session::{Backoff, Session, SessionConfig};
 use crate::exec::git::GitHostSettings;
 use crate::exec::git::tests::{fixture_command, git_probe, run_fixture, text};

@@ -21,6 +21,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use mintswarm_domain::ids::RevId;
+use mintswarm_domain::memory::{Memory, Scope};
 use mintswarm_domain::vcs::{RefOrId, Remote, Token, Vcs};
 use mintswarm_proto::runner::v1::credential_request::Binding;
 use mintswarm_proto::runner::v1::credential_target::Place;
@@ -28,10 +29,11 @@ use mintswarm_proto::runner::v1::{
     CredentialRequest, CredentialTarget, FetchBinding, MemoryStoreLocation, MemoryStoreTarget,
     ProbeResult,
 };
+use mintswarm_rules::memory::{MEMORIES_ROOT, MemoryParseError, parse, scope_path_matches};
 
+use super::recall;
 #[cfg(test)]
 use super::save::SaveHook;
-use super::{MEMORIES_ROOT, Memory, MemoryParseError, Scope, parse, recall, scope_path_matches};
 use crate::corpus::stored::sha256_hex;
 use crate::daemon::session::{CredentialError, Session};
 use crate::exec::git::{GitError, GitHostSettings, GitStore};

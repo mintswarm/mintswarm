@@ -1,8 +1,9 @@
 //! Recall's ranking, without git: scope filters, the order by distinct matching words then path,
 //! and the limit.
 
+use mintswarm_domain::memory::Scope;
+
 use super::{memory, stored};
-use crate::memory::Scope;
 use crate::memory::recall::{rank, words};
 use crate::memory::store::StoredMemory;
 
