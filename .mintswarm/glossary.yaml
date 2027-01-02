@@ -5534,3 +5534,13 @@ terms:
     kind: "project"
     see: ["service job", "auto-acceptance", "question set"]
     refs: ["docs/architecture/job-queue.md"]
+
+  - term: "App spec"
+    definition: >-
+      The manifest settings of one App role: its description, permissions, subscribed events and
+      whether it takes user authorisation, from which setup apps builds that role's App
+      manifest.
+    kind: "project"
+    see: ["App role", "manifest flow"]
+    refs: ["crates/config/src/app_manifest.rs"]
+    symbols: ["AppSpec"]
