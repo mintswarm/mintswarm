@@ -1,6 +1,13 @@
 //! Work roots, design #152 §12: `worktrees/<work>/` in the runner directory holds everything one
-//! work item makes, a writable tree per repository under `repos/<repo-key>/`, and `inputs/`,
+//! work item makes, a writable tree per repository under `repos/<repo-key>/`, the item's pinned
+//! factory definitions read-only under `definitions/`, beside `repos/`, and `inputs/`,
 //! `outputs/`, `scratch/`, `harness/` and `tools/`. Removing the root removes all of it.
+//!
+//! `definitions/` holds the files of the definitions location at the definitions commit, relative
+//! to the location's path, read through the location's store as a [`DefinitionsSource`] names
+//! it: the shared code store when the location is on a code repository, and the location store
+//! otherwise. [`WorkRoot::stage`] writes it in the root's temporary sibling, so no root is ever
+//! without it.
 //!
 //! Which repositories get a tree is chosen by the item's kind and components ([`item_repos`]):
 //! every repository whose repository file declares one of a design or plan item's components,
@@ -23,10 +30,11 @@ use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use mintswarm_domain::ids::RepoKey;
+use mintswarm_domain::ids::{RepoKey, RevId};
+use mintswarm_domain::project::Location;
 
-use super::GitError;
-use super::snapshot::remove_tree;
+use super::snapshot::{remove_tree, write_location_tree};
+use super::{GitError, GitStore, RepoStoreError, RepoStores};
 
 pub use clone::{CloneMode, CloneReport};
 pub use item::{ItemReposError, ItemRootError, RepoSource, item_repos};
@@ -41,6 +49,7 @@ const TEMPORARY: &str = ".tmp-";
 /// The directories of a work root, besides `repos/`.
 const PARTS: [&str; 5] = [INPUTS, OUTPUTS, SCRATCH, HARNESS, TOOLS];
 const REPOS: &str = "repos";
+const DEFINITIONS: &str = "definitions";
 const INPUTS: &str = "inputs";
 const OUTPUTS: &str = "outputs";
 const SCRATCH: &str = "scratch";
@@ -101,6 +110,39 @@ pub struct WorkNameError {
     pub message: String,
 }
 
+/// Where a work root's `definitions/` is read from: the definitions location's store, the
+/// pinned definitions commit and the location's path in that commit's tree.
+#[derive(Clone, Debug)]
+pub struct DefinitionsSource<'a> {
+    /// The store that holds the location's commits.
+    pub store: &'a GitStore,
+    /// The definitions commit, `StageJob.instructions`.
+    pub rev: RevId,
+    /// The location's directory in the tree: empty for its root.
+    pub path: String,
+}
+
+impl<'a> DefinitionsSource<'a> {
+    /// The definitions at `rev` of `location`, read through the store [`RepoStores::store_for`]
+    /// gives for it: a code repository's store when the location is on one, and the location
+    /// store otherwise.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`RepoStores::store_for`] for a location with no store.
+    pub fn through_stores(
+        stores: &'a RepoStores,
+        location: &Location,
+        rev: RevId,
+    ) -> Result<DefinitionsSource<'a>, RepoStoreError> {
+        Ok(DefinitionsSource {
+            store: stores.store_for(location)?,
+            rev,
+            path: location.path.clone(),
+        })
+    }
+}
+
 /// One work root, `worktrees/<work>/` in the runner directory.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorkRoot {
@@ -116,29 +158,32 @@ impl WorkRoot {
     }
 
     /// Create the work root `name` under `runner_dir`, with an empty `repos/<repo-key>/` for each
-    /// of `repos` and empty `inputs/`, `outputs/`, `scratch/`, `harness/` and `tools/`.
-    /// `worktrees/` is created with mode 0700 when missing, and an existing root is refused. The
-    /// root is built in a temporary sibling that is renamed into place, so a failed create leaves
-    /// nothing.
+    /// of `repos`, `definitions/` written read-only from `definitions` by
+    /// [`write_location_tree`], and empty `inputs/`, `outputs/`, `scratch/`, `harness/` and
+    /// `tools/`. `worktrees/` is created with mode 0700 when missing, and an existing root is
+    /// refused. The root is built in a temporary sibling that is renamed into place, so a failed
+    /// create, a refused `definitions/` included, leaves nothing.
     pub fn create(
         runner_dir: &Path,
         name: &WorkName,
         repos: &[RepoKey],
+        definitions: &DefinitionsSource<'_>,
     ) -> Result<WorkRoot, GitError> {
-        let staged = WorkRoot::stage(runner_dir, name, repos)?;
+        let staged = WorkRoot::stage(runner_dir, name, repos, definitions)?;
         staged.finish().inspect_err(|_| {
             let _ = remove_tree(staged.root.path());
         })
     }
 
     /// Build the work root `name` under `runner_dir` as [`WorkRoot::create`] does, but leave it in
-    /// its temporary sibling: `worktrees/` is created with mode 0700 when missing, an existing
-    /// root is refused, and a failed build removes the temporary. [`Staged::finish`] renames it
-    /// into place.
+    /// its temporary sibling, `definitions/` included: `worktrees/` is created with mode 0700
+    /// when missing, an existing root is refused, and a failed build removes the temporary.
+    /// [`Staged::finish`] renames it into place.
     pub(crate) fn stage(
         runner_dir: &Path,
         name: &WorkName,
         repos: &[RepoKey],
+        definitions: &DefinitionsSource<'_>,
     ) -> Result<Staged, GitError> {
         let parent = runner_dir.join(crate::exec::store::WORKTREES_DIR);
         match DirBuilder::new().mode(PRIVATE_MODE).create(&parent) {
@@ -180,7 +225,16 @@ impl WorkRoot {
             .mode(PRIVATE_MODE)
             .create(&temporary)
             .map_err(io(format!("cannot create {}", temporary.display())))?;
-        if let Err(error) = build(&temporary, repos) {
+        let built = build(&temporary, repos).and_then(|()| {
+            write_location_tree(
+                definitions.store,
+                &definitions.rev,
+                &definitions.path,
+                &temporary.join(DEFINITIONS),
+            )
+            .map(drop)
+        });
+        if let Err(error) = built {
             let _ = remove_tree(&temporary);
             return Err(error);
         }
@@ -213,6 +267,11 @@ impl WorkRoot {
     /// The tree of `repo`: `repos/<repo-key>/`.
     pub fn repo(&self, repo: &RepoKey) -> PathBuf {
         self.path.join(REPOS).join(repo.as_str())
+    }
+
+    /// `definitions/`: the pinned definitions, read-only.
+    pub fn definitions(&self) -> PathBuf {
+        self.path.join(DEFINITIONS)
     }
 
     /// `inputs/`.

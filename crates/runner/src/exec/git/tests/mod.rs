@@ -3,6 +3,7 @@
 
 mod bundle;
 mod commit_files;
+mod definitions;
 mod fresh_store;
 mod history;
 mod landing_bundle;
