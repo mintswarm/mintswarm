@@ -308,6 +308,9 @@ pub struct Facts {
     pub cleanup: Option<String>,
     /// Our own words for why a local step failed, such as a store's error chain.
     pub detail: Option<String>,
+    /// The App is kept without a key or secrets, as the dogfood envoy's is: only its key-less
+    /// config is stored.
+    pub keyless: bool,
 }
 
 impl Facts {
@@ -326,6 +329,7 @@ impl Facts {
             recover: None,
             cleanup: None,
             detail: None,
+            keyless: false,
         }
     }
 
@@ -689,6 +693,12 @@ impl Report {
             f.apps_url(),
             f.recover_or_delete()
         );
+        // What a stored App holds here, after its writes.
+        let app_stored = if f.keyless {
+            "only its key-less config is stored; its key and secrets were discarded"
+        } else {
+            "its credentials are stored"
+        };
         let stored_here = |stored: &str| {
             let mut parts = Vec::new();
             if !f.fields.is_empty() {
@@ -856,7 +866,7 @@ impl Report {
                     f.listed()
                 ),
                 github: format!("{app} exists, at {}", f.settings_url()),
-                here: "its credentials are stored".to_owned(),
+                here: app_stored.to_owned(),
                 next: format!(
                     "correct them on {app}'s settings page, {}",
                     f.settings_url()
@@ -868,7 +878,7 @@ impl Report {
                      be compared with the manifest"
                 ),
                 github: format!("{app} exists, at {}", f.settings_url()),
-                here: "its credentials are stored".to_owned(),
+                here: app_stored.to_owned(),
                 next: format!(
                     "compare them on {app}'s settings page, {}",
                     f.settings_url()
@@ -877,7 +887,7 @@ impl Report {
             (Step::Permissions, _) => Failure {
                 reason: format!("stopped while comparing {app}'s permissions and events"),
                 github: format!("{app} exists, at {}", f.settings_url()),
-                here: "its credentials are stored".to_owned(),
+                here: app_stored.to_owned(),
                 next: format!(
                     "compare them on {app}'s settings page, {}",
                     f.settings_url()

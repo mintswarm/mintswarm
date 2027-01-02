@@ -187,6 +187,22 @@ fn a_malformed_code_says_to_paste_again_while_the_page_is_served() {
 }
 
 #[test]
+fn a_keyless_app_s_permission_reports_say_only_its_config_is_stored() {
+    let mut facts = Facts::new(NAME);
+    facts.id = Some(1_424_242);
+    facts.fields = vec!["permission:contents=read".to_owned()];
+    facts.keyless = true;
+    for outcome in [Outcome::Differ, Outcome::Uncompared, Outcome::Stopped] {
+        let lines = lines(Step::Permissions, outcome, facts.clone());
+        assert_eq!(
+            lines[2],
+            "here: only its key-less config is stored; its key and secrets were discarded",
+            "{outcome:?}"
+        );
+    }
+}
+
+#[test]
 fn permissions_that_cannot_be_compared_say_where_to_compare_them() {
     let mut facts = Facts::new(NAME);
     facts.id = Some(1_424_242);
