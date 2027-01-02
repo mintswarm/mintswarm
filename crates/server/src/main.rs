@@ -203,14 +203,16 @@ struct HostSetupArgs {
 /// The `setup` subcommands.
 #[derive(Debug, Subcommand)]
 enum HostSetupAction {
-    /// Create the installation's sign-in App through GitHub's manifest flow: check that the
-    /// SecretStore opens, apply the migrations and probe the store's writes, serve a page that
-    /// posts the manifest (also written to setup-apps-page.html beside the settings file), take
-    /// the code from GitHub's redirect or pasted at the prompt, convert it once, store the App's
-    /// private key, client secret and webhook secret in the SecretStore, add apps.sign-in with
-    /// only their references to the settings file, and walk through turning on Device Flow until
-    /// a device-code request succeeds. With apps.sign-in already set it only runs that check.
-    /// Exit 0 when done, 2 for a refusal before anything is created, 1 after
+    /// Create the installation's sign-in, keeper and bee Apps through GitHub's manifest flow, in
+    /// that order, each role whose apps entry is not set: check that the SecretStore opens, apply
+    /// the migrations and probe the store's writes, then for each App serve a page that posts its
+    /// manifest (also written to setup-apps-page.html beside the settings file), take the code
+    /// from GitHub's redirect or pasted at the prompt, convert it once, store the App's private
+    /// key and webhook secret, with the sign-in App's client secret, in the SecretStore, and add
+    /// apps.sign-in, apps.keeper or apps.bee with only their references to the settings file.
+    /// Last, walk through turning on Device Flow on the sign-in App until a device-code request
+    /// succeeds. With every apps entry already set it only runs that check. Exit 0 when done, 2
+    /// for a refusal before anything is created, 1 after
     Apps(SetupAppsArgs),
     /// Choose the installation's ownership policy: show the rules of the config repository's
     /// default branch, and of a separate settings branch, read from their rulesets as the keeper
@@ -234,13 +236,14 @@ struct SetupOwnershipArgs {
 /// The `setup apps` options.
 #[derive(Debug, Args)]
 struct SetupAppsArgs {
-    /// The plane's settings file, which gains apps.sign-in
+    /// The plane's settings file, which gains apps.sign-in, apps.keeper and apps.bee
     #[arg(long, default_value = DEFAULT_CONFIG)]
     config: PathBuf,
-    /// The installation's base name, such as mintswarm-acme, which the App names are built from
+    /// The installation's base name, such as mintswarm-acme, which the sign-in, keeper and bee
+    /// App names are built from
     #[arg(long, value_name = "NAME", value_parser = NonEmptyStringValueParser::new())]
     base_name: String,
-    /// The organisation that owns the App; without it, the signed-in person does
+    /// The organisation that owns the Apps; without it, the signed-in person does
     #[arg(long, value_name = "ORG")]
     owner: Option<String>,
     /// Where the page that posts the manifest listens

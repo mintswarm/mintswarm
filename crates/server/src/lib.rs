@@ -31,9 +31,9 @@
 //! and its two rulesets as the envoy's signed-in user, which the `project setup memories`
 //! subcommand does, and [`setup_landing`] requires `mintswarm/landing` and the always-run CI
 //! checks on a repository's work branch through a ruleset made as that user, which the `project
-//! setup landing` subcommand does. [`setup_apps`] creates the installation's sign-in App through
-//! GitHub's manifest flow, stores its secrets in the SecretStore and writes their references into
-//! the plane's settings, which the `setup apps` subcommand does, and [`setup_ownership`] shows a
+//! setup landing` subcommand does. [`setup_apps`] creates the installation's sign-in, keeper and
+//! bee Apps through GitHub's manifest flow, stores their secrets in the SecretStore and writes
+//! their references into the plane's settings, which the `setup apps` subcommand does, and [`setup_ownership`] shows a
 //! branch's rules and the config owners, then writes `installation.ownership` and records the
 //! first accepted state once the host operator types `yes`, which the `setup ownership`
 //! subcommand does. [`cla`] moves the plane's CLA records between its database and the files

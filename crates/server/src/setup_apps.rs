@@ -1,42 +1,50 @@
-//! `mintswarm-server setup apps`: creates the installation's sign-in App through GitHub's
-//! manifest flow, stores its secrets in the SecretStore, writes only their references into the
-//! plane's settings, and walks the operator through the settings a manifest cannot hold.
+//! `mintswarm-server setup apps`: creates the installation's sign-in, keeper and bee Apps through
+//! GitHub's manifest flow, stores their secrets in the SecretStore, writes only their references
+//! into the plane's settings, and walks the operator through the sign-in App's settings a
+//! manifest cannot hold.
 //!
-//! [`run`] goes in this order:
+//! The roles are taken in [`APP_SPECS`] order, sign-in, keeper, bee, and only those without an
+//! `apps` entry are created: a rerun creates the roles a stopped run left, and with none left it
+//! only checks Device Flow. [`run`] goes in this order:
 //!
-//! 1. **Checks before anything is made**, each a refusal with [`REFUSED`]: it loads the settings;
-//!    with `apps.sign-in` and its `client_id` already set it skips to the walk-through (a rerun
-//!    finishes a stopped run), and with `apps.sign-in` but no `client_id` it refuses. It checks
-//!    the App's name, [`app_name`] of the base name, opens the SecretStore, applies the embedded
-//!    migrations as `migrate` does, writes a probe version of each of the three entries in one
+//! 1. **Checks before anything is made**, each a refusal with [`REFUSED`]: it loads the settings,
+//!    refuses `apps.sign-in` without its `client_id`, and names each role whose `apps` entry is
+//!    set. With every role set it skips to the walk-through. Otherwise it checks each missing
+//!    App's name, [`app_name`] of the base name, opens the SecretStore, applies the embedded
+//!    migrations as `migrate` does, writes a probe version of every missing role's entries in one
 //!    transaction that it rolls back, and binds the page listener.
-//! 2. **The manifest**, from [`SIGN_IN_SPEC`], redirecting to the page listener's `/callback`,
-//!    with `public_origin` and the HTTP edge's callback path as its callback URL. Without the
-//!    envoy's webhook URL it has no `hook_attributes`, and the command prints
-//!    `installation.webhook_url`'s warning.
-//! 3. **The page**, which posts the manifest to GitHub with a random state, served at `GET /`
-//!    and written to [`PAGE_FILE`], mode 0600, beside the settings file, removed when the code
-//!    phase ends and on every exit, a stop by [`run`]'s `stop` (SIGINT or SIGTERM in the binary)
-//!    among them.
-//! 4. **The code**, from `GET /callback` with exactly one `code` and the `state`, on a loopback
-//!    Host, or pasted at the prompt as the redirect address or the bare code: the first valid one
-//!    wins, the listener is shut down, and the code is converted once with
-//!    [`convert_manifest`].
-//! 5. **The writes**: the private key, client secret and webhook secret, a random one when GitHub
-//!    sent none, in one transaction, retried [`WRITE_RETRIES`] times a second apart and then on
-//!    each Enter, the values kept in memory meanwhile; then an `apps.sign-in` block of the slug,
-//!    the id, the client id and the three references, inserted into the settings text with every
-//!    other line kept.
-//! 6. **The walk-through**: the steps that turn on expiring user tokens and Device Flow on the
-//!    App's settings page, then a device-code request on each Enter until one succeeds.
+//! 2. **One round per missing role**, each written before the next starts, on the same page
+//!    listener address:
+//!    1. **the manifest**, from the role's spec, redirecting to the page listener's `/callback`,
+//!       with `public_origin` and the HTTP edge's callback path as the sign-in App's callback URL.
+//!       Without the role's webhook URL it has no `hook_attributes`, and the command prints
+//!       `installation.webhook_url`'s warning once;
+//!    2. **the page**, which posts the manifest to GitHub with a fresh random state, served at
+//!       `GET /` and written to [`PAGE_FILE`], mode 0600, beside the settings file, removed when
+//!       the code phase ends and on every exit, a stop by [`run`]'s `stop` (SIGINT or SIGTERM in
+//!       the binary) among them;
+//!    3. **the code**, from `GET /callback` with exactly one `code` and the `state`, on a loopback
+//!       Host, or pasted at the prompt as the redirect address or the bare code: the first valid
+//!       one wins, the listener is shut down, and the code is converted once with
+//!       [`convert_manifest`];
+//!    4. **the writes**: the private key and the webhook secret, a random one when GitHub sent
+//!       none, with the sign-in App's client secret, in one transaction, retried
+//!       [`WRITE_RETRIES`] times a second apart and then on each Enter, the values kept in memory
+//!       meanwhile; the keeper's and the bee's client secrets are dropped, never stored or shown.
+//!       Then an `apps.<role>` block of the slug, the id, the sign-in App's client id and the
+//!       references, inserted into the settings text with every other line kept. A failed
+//!       settings write stops the run, printing the block to add by hand before a rerun.
+//! 3. **The walk-through**: the steps that turn on expiring user tokens and Device Flow on the
+//!    sign-in App's settings page, then a device-code request on each Enter until one succeeds.
 //!
 //! Stdin is read by one thread for the whole command, whose lines every phase takes from one
 //! channel. The code, the state, the pasted lines and the secrets are never written to stdout,
 //! stderr or an error: a refused line is reported only as "not a redirect address or code" or
 //! "state does not match". Exit codes are [`REFUSED`] before anything is created and [`FAILED`]
-//! after. A stop's line gives the advice that end of input gives in the same phase: after the
-//! conversion, to delete the App when the secrets are not stored, and once `apps.sign-in` is
-//! written, to run the command again to finish Device Flow.
+//! after. A stop's line gives the advice that end of input gives in the same phase: after a
+//! conversion, to delete that App when its secrets are not stored; once an `apps` block is
+//! written, which ones are and to run the command again to create the rest; and once every
+//! block is written, to run the command again to finish Device Flow.
 
 use std::error::Error;
 use std::ffi::OsString;
@@ -56,10 +64,10 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::Html;
 use axum::routing::get;
 use mintswarm_config::{
-    PlaneConfig, SIGN_IN_SPEC, app_name, load_plane_config, manifest, parse_yaml,
+    APP_SPECS, AppSpec, PlaneConfig, app_name, load_plane_config, manifest, parse_yaml,
 };
 use mintswarm_core::auth_service::web::CALLBACK_PATH;
-use mintswarm_core::auth_service::{host_pool, mint_login_token};
+use mintswarm_core::auth_service::{Pool, host_pool, mint_login_token};
 use mintswarm_core::ext::{PgSecretStore, PgTx, SecretStore, SecretStoreError};
 use mintswarm_core::{plane, plane_source};
 use mintswarm_domain::auth::SecretRef;
@@ -211,9 +219,11 @@ where
 enum Phase {
     /// The checks before anything is made.
     Checks,
-    /// The page file is written and no code is converted yet.
-    Shown,
-    /// GitHub may hold the App: the advice the end-of-input exit of the phase gives.
+    /// A page file is written and its code is not converted yet: the text is [`rest`] of the
+    /// blocks written so far.
+    Shown(String),
+    /// GitHub may hold an App, or a block is written: the advice the end-of-input exit of the
+    /// phase gives.
     Created(String),
 }
 
@@ -229,8 +239,8 @@ fn stopped(phase: &Phase) -> (String, u8) {
             "stopped by a signal; no App was created".to_owned(),
             REFUSED,
         ),
-        Phase::Shown => (
-            "stopped by a signal; the page file is removed".to_owned(),
+        Phase::Shown(rest) => (
+            format!("stopped by a signal; the page file is removed{rest}"),
             FAILED,
         ),
         Phase::Created(advice) => (format!("stopped by a signal: {advice}"), FAILED),
@@ -242,9 +252,50 @@ fn unstored(delete: &str) -> String {
     format!("the secrets were not stored and cannot be recovered; {delete}")
 }
 
-/// The advice once `apps.sign-in` is set and Device Flow is not confirmed on `slug`.
+/// The advice once every `apps` block is written and Device Flow is not confirmed on `slug`.
 fn unconfirmed(slug: &str) -> String {
     format!("{slug} is stored, but Device Flow is unconfirmed; run setup apps again to finish")
+}
+
+/// The `apps` keys of `roles`, such as `apps.sign-in and apps.keeper`.
+fn keys_of(roles: &[AppRole]) -> String {
+    let keys: Vec<String> = roles.iter().map(|role| format!("apps.{role}")).collect();
+    match keys.split_last() {
+        None => String::new(),
+        Some((last, [])) => last.clone(),
+        Some((last, others)) => format!("{} and {last}", others.join(", ")),
+    }
+}
+
+/// Which `apps` entries this run has written, or that it has written none.
+fn so_far(written: &[AppRole]) -> String {
+    if written.is_empty() {
+        "this run wrote no apps entry".to_owned()
+    } else {
+        format!("this run wrote {}", keys_of(written))
+    }
+}
+
+/// What a stop or end of input adds once this run has written a block: which, and to run the
+/// command again to create the rest. Empty while none is written.
+fn rest(written: &[AppRole]) -> String {
+    if written.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "; {}; run setup apps again to create the rest",
+            so_far(written)
+        )
+    }
+}
+
+/// The sign-in App `config` names with its client id, as the walk-through needs it.
+fn set_sign_in(config: &PlaneConfig) -> Option<Created> {
+    let app = config.apps.get(&AppRole::SignIn)?;
+    Some(Created {
+        slug: app.slug.clone(),
+        client_id: app.client_id.clone()?,
+    })
 }
 
 /// The steps of [`run`], which keep `phase` as they go.
@@ -274,26 +325,36 @@ where
         return refuse(stderr, "--owner is not an account name", REFUSED);
     }
     let mut lines = Lines::read(stdin);
-    if let Some(app) = config.apps.get(&AppRole::SignIn) {
-        let Some(client_id) = &app.client_id else {
-            return refuse(
-                stderr,
-                "apps.sign-in is set without a client_id; give it the App's client id, or remove \
-                 apps.sign-in to create a new App",
-                REFUSED,
-            );
-        };
-        say(
-            stdout,
-            &format!(
-                "apps.sign-in is set: creating nothing, checking Device Flow on {}",
-                app.slug
-            ),
+    if config
+        .apps
+        .get(&AppRole::SignIn)
+        .is_some_and(|app| app.client_id.is_none())
+    {
+        return refuse(
+            stderr,
+            "apps.sign-in is set without a client_id; give it the App's client id, or remove \
+             apps.sign-in to create a new App",
+            REFUSED,
         );
-        let app = Created {
-            slug: app.slug.clone(),
-            client_id: client_id.clone(),
-        };
+    }
+    let mut rounds = Vec::new();
+    for spec in &APP_SPECS {
+        if config.apps.contains_key(&spec.role) {
+            say(
+                stdout,
+                &format!("apps.{} is set: creating nothing for it", spec.role),
+            );
+        } else {
+            rounds.push(Round {
+                spec,
+                name: app_name(&request.base_name, spec.role),
+            });
+        }
+    }
+    if rounds.is_empty()
+        && let Some(app) = set_sign_in(&config)
+    {
+        say(stdout, &format!("checking Device Flow on {}", app.slug));
         reach(phase, Phase::Created(unconfirmed(&app.slug)));
         return walk_through(
             &config,
@@ -305,21 +366,31 @@ where
         )
         .await;
     }
-    let name = app_name(&request.base_name, AppRole::SignIn);
-    if !valid_slug(&name) {
-        return refuse(
-            stderr,
-            &format!("the App name {name} is not made of letters, digits and -"),
-            REFUSED,
-        );
+    for round in &rounds {
+        if !valid_slug(&round.name) {
+            return refuse(
+                stderr,
+                &format!(
+                    "the App name {} is not made of letters, digits and -",
+                    round.name
+                ),
+                REFUSED,
+            );
+        }
     }
-    let Some(prepared) = prepare(request, &config, &name, host, stdout, stderr).await else {
+    let Some(prepared) = prepare(request, &config, &rounds, host, stdout, stderr).await else {
         return REFUSED;
     };
     create(
-        request, &config, &text, &name, prepared, &mut lines, stdout, stderr, phase,
+        request, &config, &text, &rounds, prepared, &mut lines, stdout, stderr, phase,
     )
     .await
+}
+
+/// One App `setup apps` creates: its role's spec and its name.
+struct Round<'a> {
+    spec: &'a AppSpec,
+    name: String,
 }
 
 /// What the checks give the creation: the store, its database and the bound page listener.
@@ -329,12 +400,12 @@ struct Prepared {
     listener: TcpListener,
 }
 
-/// The checks of step 1 after the settings: the store, the migrations, the probe write and the
-/// page listener. `None` after a refusal, which it reports.
+/// The checks of step 1 after the settings: the store, the migrations, the probe write of every
+/// round's entries and the page listener. `None` after a refusal, which it reports.
 async fn prepare<L>(
     request: &Request,
     config: &PlaneConfig,
-    name: &str,
+    rounds: &[Round<'_>],
     host: HostEnv<'_, L>,
     stdout: &mut (dyn Write + Send),
     stderr: &mut (dyn Write + Send),
@@ -388,7 +459,10 @@ async fn prepare<L>(
         Ok(pool) => pool,
         Err(error) => return fail(stderr, chain(&error)),
     };
-    let entries = Entries::of(name);
+    let entries: Vec<Entries> = rounds
+        .iter()
+        .map(|round| Entries::of(&round.name, round.spec.role))
+        .collect();
     let probed = match PgTx::begin(&pool).await {
         Ok(tx) => probe(tx, &store, &entries).await,
         Err(error) => Err(error.into()),
@@ -415,52 +489,66 @@ async fn prepare<L>(
     })
 }
 
-/// The three SecretStore entries of the App `slug`.
+/// The SecretStore entries of the App `slug` that plays `role`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entries {
     /// `<slug>-private-key`.
     pub private_key: SecretRef,
-    /// `<slug>-client-secret`.
-    pub client_secret: SecretRef,
+    /// `<slug>-client-secret`, for the sign-in App alone: the keeper and the bee use none.
+    pub client_secret: Option<SecretRef>,
     /// `<slug>-webhook-secret`.
     pub webhook_secret: SecretRef,
 }
 
 impl Entries {
-    /// The entries of the App `slug`.
-    pub fn of(slug: &str) -> Self {
+    /// The entries of the App `slug` that plays `role`.
+    pub fn of(slug: &str, role: AppRole) -> Self {
         Self {
             private_key: SecretRef(format!("{slug}-private-key")),
-            client_secret: SecretRef(format!("{slug}-client-secret")),
+            client_secret: (role == AppRole::SignIn)
+                .then(|| SecretRef(format!("{slug}-client-secret"))),
             webhook_secret: SecretRef(format!("{slug}-webhook-secret")),
         }
     }
 
-    fn all(&self) -> [&SecretRef; 3] {
-        [&self.private_key, &self.client_secret, &self.webhook_secret]
+    fn all(&self) -> Vec<&SecretRef> {
+        let mut all = vec![&self.private_key];
+        all.extend(&self.client_secret);
+        all.push(&self.webhook_secret);
+        all
     }
 }
 
-/// Writes a probe version of each entry in `tx` and rolls it back.
+/// Writes a probe version of each of `entries` in `tx` and rolls it back.
 async fn probe(
     tx: PgTx,
     store: &PgSecretStore,
-    entries: &Entries,
+    entries: &[Entries],
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    for entry in entries.all() {
+    for entry in entries.iter().flat_map(Entries::all) {
         store.write(&tx, entry, PROBE).await?;
     }
     tx.rollback().await?;
     Ok(())
 }
 
-/// The created App, as the walk-through needs it.
+/// The sign-in App, as the walk-through needs it.
 struct Created {
     slug: String,
     client_id: String,
 }
 
-/// Steps 2 to 6, once the checks have passed.
+/// What every round shares.
+struct Shared<'a> {
+    request: &'a Request,
+    config: &'a PlaneConfig,
+    store: &'a PgSecretStore,
+    pool: Option<Pool>,
+    /// The address the first bind gave, where every round's page listener listens.
+    bound: SocketAddr,
+}
+
+/// Step 2 for each of `rounds`, then step 3, once the checks have passed.
 #[allow(
     clippy::too_many_arguments,
     reason = "one call site, which passes each phase's inputs"
@@ -469,42 +557,182 @@ async fn create(
     request: &Request,
     config: &PlaneConfig,
     text: &str,
-    name: &str,
+    rounds: &[Round<'_>],
     prepared: Prepared,
     lines: &mut Lines,
     stdout: &mut (dyn Write + Send),
     stderr: &mut (dyn Write + Send),
     phase: &Mutex<Phase>,
 ) -> u8 {
-    let web = config.github.web.trim_end_matches('/');
-    let owner = request.owner.as_deref();
     let Prepared {
         store,
         database,
         listener,
     } = prepared;
-    let bound = listener.local_addr().unwrap_or(request.page_listen);
-    let port = bound.port();
-    let redirect = format!("http://127.0.0.1:{port}/callback");
-    let callback = format!("{}{CALLBACK_PATH}", config.installation.public_origin);
-    if config.installation.webhook_url(AppRole::SignIn).is_none()
+    if rounds
+        .iter()
+        .any(|round| config.installation.webhook_url(round.spec.role).is_none())
         && let Some(warning) = config.installation.webhook_warning()
     {
         tell(stderr, &warning);
     }
+    let pool = match host_pool(&database) {
+        Ok(pool) => Some(pool),
+        Err(error) => {
+            tell(stderr, &chain(&error));
+            None
+        }
+    };
+    let shared = Shared {
+        request,
+        config,
+        store: &store,
+        pool,
+        bound: listener.local_addr().unwrap_or(request.page_listen),
+    };
+    let mut text = text.to_owned();
+    let mut written = Vec::new();
+    let mut sign_in = set_sign_in(config);
+    let mut listener = Some(listener);
+    for (index, round) in rounds.iter().enumerate() {
+        let listener = match listener.take() {
+            Some(listener) => listener,
+            None => match TcpListener::bind(shared.bound).await {
+                Ok(listener) => listener,
+                Err(error) => {
+                    return refuse(
+                        stderr,
+                        &format!(
+                            "cannot listen on {} again: {error}{}",
+                            shared.bound,
+                            rest(&written)
+                        ),
+                        FAILED,
+                    );
+                }
+            },
+        };
+        let block = match one_round(
+            &shared, round, listener, &written, lines, stdout, stderr, phase,
+        )
+        .await
+        {
+            Ok(block) => block,
+            Err(code) => return code,
+        };
+        let edited = insert_app(&text, &block)
+            .map_err(|error| error.to_string())
+            .and_then(|edited| {
+                replace(&request.config, &edited)
+                    .map(|()| edited)
+                    .map_err(|error| format!("cannot write: {error}"))
+            });
+        text = match edited {
+            Ok(edited) => edited,
+            Err(error) => {
+                let remaining: Vec<AppRole> = rounds[index + 1..]
+                    .iter()
+                    .map(|round| round.spec.role)
+                    .collect();
+                return failed_write(
+                    stdout,
+                    stderr,
+                    &error,
+                    &request.config,
+                    &block,
+                    &written,
+                    &remaining,
+                );
+            }
+        };
+        say(
+            stdout,
+            &format!("wrote apps.{} to {}", block.role, request.config.display()),
+        );
+        written.push(block.role);
+        if let Some(client_id) = &block.client_id {
+            sign_in = Some(Created {
+                slug: block.slug.clone(),
+                client_id: client_id.clone(),
+            });
+        }
+        reach(
+            phase,
+            Phase::Created(format!(
+                "{}; run setup apps again to create the rest",
+                so_far(&written)
+            )),
+        );
+    }
+    let Some(app) = sign_in else {
+        return refuse(
+            stderr,
+            "apps.sign-in holds no client_id, so Device Flow cannot be checked",
+            FAILED,
+        );
+    };
+    reach(phase, Phase::Created(unconfirmed(&app.slug)));
+    walk_through(
+        config,
+        &app,
+        request.owner.as_deref(),
+        lines,
+        stdout,
+        stderr,
+    )
+    .await
+}
+
+/// The manifest, page, code and store writes of `round`, on `listener`, with `written` the
+/// blocks this run wrote before it: the `apps` block to insert, or the exit code once the round
+/// has stopped, which it reports.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one call site, which passes each phase's inputs"
+)]
+async fn one_round(
+    shared: &Shared<'_>,
+    round: &Round<'_>,
+    listener: TcpListener,
+    written: &[AppRole],
+    lines: &mut Lines,
+    stdout: &mut (dyn Write + Send),
+    stderr: &mut (dyn Write + Send),
+    phase: &Mutex<Phase>,
+) -> Result<AppBlock, u8> {
+    let Shared {
+        request,
+        config,
+        store,
+        ref pool,
+        bound,
+    } = *shared;
+    let (spec, name) = (round.spec, round.name.as_str());
+    let web = config.github.web.trim_end_matches('/');
+    let owner = request.owner.as_deref();
+    let rest = rest(written);
+    let nothing = if written.is_empty() {
+        "; no App was created".to_owned()
+    } else {
+        rest.clone()
+    };
+    let port = bound.port();
+    let redirect = format!("http://127.0.0.1:{port}/callback");
+    let callback = format!("{}{CALLBACK_PATH}", config.installation.public_origin);
     let manifest = manifest(
-        &SIGN_IN_SPEC,
+        spec,
         &request.base_name,
         &config.installation,
         &redirect,
         &callback,
     );
+    let code = if written.is_empty() { REFUSED } else { FAILED };
     let Ok(state) = mint_login_token() else {
-        return refuse(
+        return Err(refuse(
             stderr,
-            "no random state could be made; no App was created",
-            REFUSED,
-        );
+            &format!("no random state could be made{nothing}"),
+            code,
+        ));
     };
     let action = match owner {
         Some(owner) => format!("{web}/organizations/{owner}/settings/apps/new?state={state}"),
@@ -518,14 +746,14 @@ async fn create(
     let page_file = match PageFile::write(&directory.join(PAGE_FILE), &page) {
         Ok(file) => file,
         Err(error) => {
-            return refuse(
+            return Err(refuse(
                 stderr,
-                &format!("cannot write the page file: {error}; no App was created"),
-                REFUSED,
-            );
+                &format!("cannot write the page file: {error}{nothing}"),
+                code,
+            ));
         }
     };
-    reach(phase, Phase::Shown);
+    reach(phase, Phase::Shown(rest.clone()));
     let page_address = if bound.ip().is_unspecified() {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)
     } else {
@@ -551,11 +779,11 @@ async fn create(
     let code = code_phase(listener, state, port, page, lines, stderr).await;
     drop(page_file);
     let Some(code) = code else {
-        return refuse(
+        return Err(refuse(
             stderr,
-            "the page listener stopped; no code was received",
+            &format!("the page listener stopped; no code was received{rest}"),
             FAILED,
-        );
+        ));
     };
     let delete = |slug: &str| {
         format!(
@@ -565,53 +793,50 @@ async fn create(
     };
     reach(
         phase,
-        Phase::Created(format!("if GitHub created {name}, {}", delete(name))),
+        Phase::Created(format!("if GitHub created {name}, {}{rest}", delete(name))),
     );
     let converted = match convert_manifest(&config.github.api, &code).await {
         Ok(converted) => converted,
         Err(error) => {
-            return refuse(
+            return Err(refuse(
                 stderr,
                 &format!(
-                    "the conversion failed: {error}; if GitHub created {name}, {}",
+                    "the conversion failed: {error}; if GitHub created {name}, {}{rest}",
                     delete(name)
                 ),
                 FAILED,
-            );
+            ));
         }
     };
     drop(code);
-    reach(phase, Phase::Created(unstored(&delete(&converted.slug))));
+    reach(
+        phase,
+        Phase::Created(format!("{}{rest}", unstored(&delete(&converted.slug)))),
+    );
     let webhook_secret = match converted.webhook_secret.clone() {
         Some(secret) => secret,
         None => match mint_login_token() {
             Ok(secret) => SecretBytes::new(secret.into_bytes()),
             Err(_) => {
-                return refuse(
+                return Err(refuse(
                     stderr,
                     &format!(
-                        "no webhook secret could be made, so nothing was stored; {}",
+                        "no webhook secret could be made, so nothing was stored; {}{rest}",
                         delete(&converted.slug)
                     ),
                     FAILED,
-                );
+                ));
             }
         },
     };
-    let entries = Entries::of(&converted.slug);
-    let values = [
-        (&entries.private_key, &converted.pem),
-        (&entries.client_secret, &converted.client_secret),
-        (&entries.webhook_secret, &webhook_secret),
-    ];
-    let pool = match host_pool(&database) {
-        Ok(pool) => Some(pool),
-        Err(error) => {
-            tell(stderr, &chain(&error));
-            None
-        }
-    };
-    let (pool, store, values) = (&pool, &store, &values);
+    let entries = Entries::of(&converted.slug, spec.role);
+    let mut values = vec![(&entries.private_key, &converted.pem)];
+    // The keeper's and the bee's client secrets are dropped with `converted`, never stored.
+    if let Some(client_secret) = &entries.client_secret {
+        values.push((client_secret, &converted.client_secret));
+    }
+    values.push((&entries.webhook_secret, &webhook_secret));
+    let values = values.as_slice();
     let stored = write_with_retries(
         move || async move {
             let Some(pool) = pool else {
@@ -627,51 +852,53 @@ async fn create(
     )
     .await;
     if !stored {
-        return refuse(
+        return Err(refuse(
             stderr,
-            &format!("end of input: {}", unstored(&delete(&converted.slug))),
+            &format!("end of input: {}{rest}", unstored(&delete(&converted.slug))),
             FAILED,
-        );
+        ));
     }
-    say(
-        stdout,
-        &format!(
-            "stored {}, {} and {}",
-            entries.private_key.0, entries.client_secret.0, entries.webhook_secret.0
-        ),
-    );
-    let block = SignIn {
+    let names: Vec<&str> = entries.all().iter().map(|entry| entry.0.as_str()).collect();
+    say(stdout, &format!("stored {}", names.join(", ")));
+    Ok(AppBlock {
+        role: spec.role,
         slug: converted.slug.clone(),
         id: converted.id,
-        client_id: converted.client_id.clone(),
+        client_id: (spec.role == AppRole::SignIn).then(|| converted.client_id.clone()),
         entries,
+    })
+}
+
+/// Reports a settings write of `block` that failed with `error`, in `path`, after this run wrote
+/// `written`, with `remaining` still to create: the error and the block on stdout to add by
+/// hand before a rerun, which would otherwise create `block`'s App again. Gives [`FAILED`].
+fn failed_write(
+    stdout: &mut (dyn Write + Send),
+    stderr: &mut (dyn Write + Send),
+    error: &str,
+    path: &Path,
+    block: &AppBlock,
+    written: &[AppRole],
+    remaining: &[AppRole],
+) -> u8 {
+    let rerun = if remaining.is_empty() {
+        "running setup apps again".to_owned()
+    } else {
+        format!("running setup apps again for {}", keys_of(remaining))
     };
-    let written = insert_sign_in(text, &block)
-        .map_err(|error| error.to_string())
-        .and_then(|edited| {
-            replace(&request.config, &edited).map_err(|error| format!("cannot write: {error}"))
-        });
-    if let Err(error) = written {
-        tell(
-            stderr,
-            &format!(
-                "{error}; add this under apps: in {} by hand",
-                request.config.display()
-            ),
-        );
-        let _ = stdout.write_all(block.yaml("  ").as_bytes());
-        return FAILED;
-    }
-    say(
-        stdout,
-        &format!("wrote apps.sign-in to {}", request.config.display()),
+    tell(
+        stderr,
+        &format!(
+            "{error}; add this under apps: in {} by hand; {}; add it before {rerun}, or the rerun \
+             creates {} again",
+            path.display(),
+            so_far(written),
+            block.slug
+        ),
     );
-    let app = Created {
-        slug: converted.slug,
-        client_id: converted.client_id,
-    };
-    reach(phase, Phase::Created(unconfirmed(&app.slug)));
-    walk_through(config, &app, owner, lines, stdout, stderr).await
+    let _ = stdout.write_all(block.yaml("  ").as_bytes());
+    let _ = stdout.flush();
+    FAILED
 }
 
 /// The page file, removed when dropped.
@@ -803,6 +1030,8 @@ async fn code_phase(
         .is_err()
     {
         server.abort();
+        // Awaited so that the listener is closed before the next round binds its address.
+        let _ = server.await;
     }
     code
 }
@@ -974,49 +1203,70 @@ where
     }
 }
 
-/// The `apps.sign-in` block `setup apps` writes.
+/// The `apps.<role>` block `setup apps` writes for one App.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SignIn {
+pub struct AppBlock {
+    /// The role the App plays, whose name is the block's key under `apps`.
+    pub role: AppRole,
     /// The App's slug.
     pub slug: String,
     /// The App's id.
     pub id: u64,
-    /// The App's client id.
-    pub client_id: String,
+    /// The App's client id, for the sign-in App alone.
+    pub client_id: Option<String>,
     /// The entries of its secrets.
     pub entries: Entries,
 }
 
-impl SignIn {
+impl AppBlock {
     /// The block's lines under an `apps:` mapping indented by `indent`.
     fn yaml(&self, indent: &str) -> String {
         let child = format!("{indent}{indent}");
-        format!(
-            "{indent}sign-in:\n{child}slug: {}\n{child}id: {}\n{child}client_id: {}\n\
-             {child}private_key: {}\n{child}client_secret: {}\n{child}webhook_secret: {}\n",
+        let mut yaml = format!(
+            "{indent}{}:\n{child}slug: {}\n{child}id: {}\n",
+            self.role,
             flow_scalar(&self.slug),
             self.id,
-            flow_scalar(&self.client_id),
-            flow_scalar(&self.entries.private_key.0),
-            flow_scalar(&self.entries.client_secret.0),
-            flow_scalar(&self.entries.webhook_secret.0),
-        )
+        );
+        if let Some(client_id) = &self.client_id {
+            yaml.push_str(&format!("{child}client_id: {}\n", flow_scalar(client_id)));
+        }
+        yaml.push_str(&format!(
+            "{child}private_key: {}\n",
+            flow_scalar(&self.entries.private_key.0)
+        ));
+        if let Some(client_secret) = &self.entries.client_secret {
+            yaml.push_str(&format!(
+                "{child}client_secret: {}\n",
+                flow_scalar(&client_secret.0)
+            ));
+        }
+        yaml.push_str(&format!(
+            "{child}webhook_secret: {}\n",
+            flow_scalar(&self.entries.webhook_secret.0)
+        ));
+        yaml
     }
 
     /// The block as the settings read it back.
     fn value(&self) -> Value {
-        json!({
+        let mut value = json!({
             "slug": self.slug,
             "id": self.id,
-            "client_id": self.client_id,
             "private_key": self.entries.private_key.0,
-            "client_secret": self.entries.client_secret.0,
             "webhook_secret": self.entries.webhook_secret.0,
-        })
+        });
+        if let Some(client_id) = &self.client_id {
+            value["client_id"] = json!(client_id);
+        }
+        if let Some(client_secret) = &self.entries.client_secret {
+            value["client_secret"] = json!(client_secret.0);
+        }
+        value
     }
 }
 
-/// Why the `apps.sign-in` block could not be inserted.
+/// Why an `apps` block could not be inserted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum InsertError {
     /// `apps` is written in flow style, or with a value on its own line.
@@ -1025,8 +1275,10 @@ pub enum InsertError {
     /// The settings name `apps` more than once at the top level.
     #[error("apps appears more than once")]
     Repeated,
-    /// The edited text does not read back as the original with `apps.sign-in` added.
-    #[error("the edited settings do not read back as the original with apps.sign-in added")]
+    /// The edited text does not read back as the original with only the block added.
+    #[error(
+        "the edited settings do not read back as the original with only the new apps entry added"
+    )]
     Mismatch,
 }
 
@@ -1038,8 +1290,8 @@ fn apps_rest(content: &str) -> Option<&str> {
 
 /// `text` with `block` added as the last entry of its block-style top-level `apps` mapping, or a
 /// new `apps:` at its end when it has none, every other line's bytes kept. The result is checked
-/// by reading it back: it must parse as the original with only `apps.sign-in` added.
-pub fn insert_sign_in(text: &str, block: &SignIn) -> Result<String, InsertError> {
+/// by reading it back: it must parse as the original with only `apps.<role>` of the block added.
+pub fn insert_app(text: &str, block: &AppBlock) -> Result<String, InsertError> {
     let lines = lines(text);
     let mut found = lines
         .iter()
@@ -1099,8 +1351,8 @@ pub fn insert_sign_in(text: &str, block: &SignIn) -> Result<String, InsertError>
     Ok(edited)
 }
 
-/// Whether `edited` reads back as `original` with only `apps.sign-in` set to `block`.
-fn check_insertion(original: &str, edited: &str, block: &SignIn) -> Result<(), InsertError> {
+/// Whether `edited` reads back as `original` with only `apps.<role>` set to `block`.
+fn check_insertion(original: &str, edited: &str, block: &AppBlock) -> Result<(), InsertError> {
     let mut expected = if original.trim().is_empty() {
         json!({})
     } else {
@@ -1112,10 +1364,11 @@ fn check_insertion(original: &str, edited: &str, block: &SignIn) -> Result<(), I
         *apps = json!({});
     }
     let apps = apps.as_object_mut().ok_or(InsertError::Mismatch)?;
-    if apps.contains_key("sign-in") {
+    let key = block.role.as_str();
+    if apps.contains_key(key) {
         return Err(InsertError::Mismatch);
     }
-    apps.insert("sign-in".to_owned(), block.value());
+    apps.insert(key.to_owned(), block.value());
     let read = parse_yaml(edited).map_err(|_| InsertError::Mismatch)?;
     if read == expected {
         Ok(())
@@ -1124,7 +1377,7 @@ fn check_insertion(original: &str, edited: &str, block: &SignIn) -> Result<(), I
     }
 }
 
-/// Step 6: the settings steps for `app`, then a device-code request on each line until one
+/// Step 3: the settings steps for the sign-in App `app`, then a device-code request on each line until one
 /// succeeds.
 async fn walk_through(
     config: &PlaneConfig,
@@ -1208,11 +1461,15 @@ mod tests {
     use std::cell::Cell;
     use std::time::Duration;
 
+    use std::path::Path;
+
+    use mintswarm_domain::project::AppRole;
     use tokio::sync::mpsc;
 
     use super::{
-        Entries, FAILED, Input, InsertError, Lines, Pasted, Phase, REFUSED, SignIn, code_and_state,
-        insert_sign_in, pasted, same, stopped, unstored, write_with_retries,
+        AppBlock, Entries, FAILED, Input, InsertError, Lines, Pasted, Phase, REFUSED,
+        code_and_state, failed_write, insert_app, pasted, rest, same, stopped, unstored,
+        write_with_retries,
     };
 
     #[derive(Debug, thiserror::Error)]
@@ -1287,9 +1544,18 @@ mod tests {
     #[test]
     fn a_stop_gives_the_advice_of_its_phase() {
         assert_eq!(stopped(&Phase::Checks).1, REFUSED);
-        let (line, code) = stopped(&Phase::Shown);
+        let (line, code) = stopped(&Phase::Shown(rest(&[])));
         assert_eq!(code, FAILED);
         assert!(line.contains("the page file is removed"), "{line}");
+        assert!(!line.contains("run setup apps again"), "{line}");
+        let (line, _) = stopped(&Phase::Shown(rest(&[AppRole::SignIn])));
+        assert!(
+            line.ends_with(
+                "the page file is removed; this run wrote apps.sign-in; run setup apps again to \
+                 create the rest"
+            ),
+            "{line}"
+        );
         let delete = "delete the App at https://github.test/settings/apps/acme";
         let (line, code) = stopped(&Phase::Created(unstored(delete)));
         assert_eq!(code, FAILED);
@@ -1325,19 +1591,30 @@ mod tests {
         assert!(!same("abc", "ab"));
     }
 
-    fn block() -> SignIn {
-        SignIn {
+    fn block() -> AppBlock {
+        AppBlock {
+            role: AppRole::SignIn,
             slug: "mintswarm-acme".to_owned(),
             id: 42,
-            client_id: "Iv1abc".to_owned(),
-            entries: Entries::of("mintswarm-acme"),
+            client_id: Some("Iv1abc".to_owned()),
+            entries: Entries::of("mintswarm-acme", AppRole::SignIn),
+        }
+    }
+
+    fn keeper() -> AppBlock {
+        AppBlock {
+            role: AppRole::Keeper,
+            slug: "mintswarm-acme-keeper".to_owned(),
+            id: 43,
+            client_id: None,
+            entries: Entries::of("mintswarm-acme-keeper", AppRole::Keeper),
         }
     }
 
     #[test]
     fn the_block_goes_under_an_existing_apps_mapping_and_keeps_every_line() {
         let text = "listen: 127.0.0.1:8080 # the plane\napps:\n    bee: { slug: b, id: 1, private_key: k }\n# a comment\nsecret_store: {}\n";
-        let edited = insert_sign_in(text, &block()).expect("the block is inserted");
+        let edited = insert_app(text, &block()).expect("the block is inserted");
         assert!(edited.starts_with(
             "listen: 127.0.0.1:8080 # the plane\napps:\n    bee: { slug: b, id: 1, private_key: k }\n    sign-in:\n        slug: mintswarm-acme\n"
         ), "{edited}");
@@ -1349,22 +1626,87 @@ mod tests {
 
     #[test]
     fn without_apps_a_new_mapping_is_appended() {
-        let edited = insert_sign_in("listen: 127.0.0.1:8080", &block()).expect("inserted");
+        let edited = insert_app("listen: 127.0.0.1:8080", &block()).expect("inserted");
         assert!(
             edited.starts_with(
                 "listen: 127.0.0.1:8080\napps:\n  sign-in:\n    slug: mintswarm-acme\n"
             ),
             "{edited}"
         );
-        let edited = insert_sign_in("apps:\nlisten: 1\n", &block()).expect("inserted");
+        let edited = insert_app("apps:\nlisten: 1\n", &block()).expect("inserted");
         assert!(edited.starts_with("apps:\n  sign-in:\n"), "{edited}");
     }
 
     #[test]
     fn a_flow_style_apps_is_refused() {
         assert_eq!(
-            insert_sign_in("apps: {}\n", &block()),
+            insert_app("apps: {}\n", &block()),
             Err(InsertError::NotBlock)
         );
+    }
+
+    #[test]
+    fn a_keeper_block_holds_no_client_id_or_client_secret() {
+        let text = "apps:\n  sign-in: { slug: s, id: 1, client_id: c }\n";
+        let edited = insert_app(text, &keeper()).expect("inserted");
+        assert_eq!(
+            edited,
+            "apps:\n  sign-in: { slug: s, id: 1, client_id: c }\n  keeper:\n    slug: \
+             mintswarm-acme-keeper\n    id: 43\n    private_key: \
+             mintswarm-acme-keeper-private-key\n    webhook_secret: \
+             mintswarm-acme-keeper-webhook-secret\n"
+        );
+        assert_eq!(
+            insert_app(&edited, &keeper()),
+            Err(InsertError::Mismatch),
+            "a second keeper block"
+        );
+    }
+
+    #[test]
+    fn a_failed_write_names_what_is_written_and_prints_the_block() {
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        let code = failed_write(
+            &mut stdout,
+            &mut stderr,
+            "apps is not a block mapping",
+            Path::new("/etc/mintswarm.yaml"),
+            &keeper(),
+            &[AppRole::SignIn],
+            &[AppRole::Bee],
+        );
+        assert_eq!(code, FAILED);
+        let (stdout, stderr) = (
+            String::from_utf8_lossy(&stdout),
+            String::from_utf8_lossy(&stderr),
+        );
+        assert!(
+            stderr.contains("add this under apps: in /etc/mintswarm.yaml by hand"),
+            "{stderr}"
+        );
+        assert!(stderr.contains("this run wrote apps.sign-in;"), "{stderr}");
+        assert!(
+            stderr.contains("add it before running setup apps again for apps.bee"),
+            "{stderr}"
+        );
+        assert!(stdout.starts_with("  keeper:\n"), "{stdout}");
+        assert!(
+            stdout.contains("private_key: mintswarm-acme-keeper-private-key"),
+            "{stdout}"
+        );
+
+        let mut stderr = Vec::new();
+        failed_write(
+            &mut Vec::new(),
+            &mut stderr,
+            "cannot write",
+            Path::new("/etc/mintswarm.yaml"),
+            &block(),
+            &[],
+            &[AppRole::Keeper, AppRole::Bee],
+        );
+        let stderr = String::from_utf8_lossy(&stderr);
+        assert!(stderr.contains("this run wrote no apps entry"), "{stderr}");
+        assert!(stderr.contains("for apps.keeper and apps.bee"), "{stderr}");
     }
 }
