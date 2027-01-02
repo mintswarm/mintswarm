@@ -41,7 +41,7 @@ pub(crate) use approvals::deciding;
 /// The App that must have made every required CI check's run and every run of its suite.
 pub const ACTIONS_APP: &str = "github-actions";
 /// The prefix of every factory branch.
-pub const BRANCH_PREFIX: &str = "mintswarm/";
+pub use mintswarm_rules::branch::BRANCH_PREFIX;
 /// The label that holds a pull request back from the merge.
 pub const HOLD_LABEL: &str = "hold";
 /// The most commit statuses one page shows; more cannot all be checked.
@@ -359,12 +359,7 @@ pub struct Outcome {
 /// The issue a factory branch names: `N` of `mintswarm/<N>-<slug>`, or `None` for any other
 /// branch.
 pub fn linked_issue(branch: &BranchName) -> Option<IssueNumber> {
-    let rest = branch.0.strip_prefix(BRANCH_PREFIX)?;
-    let (number, slug) = rest.split_once('-')?;
-    if number.is_empty() || slug.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    number.parse().ok().map(IssueNumber)
+    mintswarm_rules::branch::factory_issue(branch)
 }
 
 /// The reasons found so far, each class kept once, and every refusal with its detail.
