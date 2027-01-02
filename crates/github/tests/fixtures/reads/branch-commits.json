@@ -1,0 +1,234 @@
+[
+  {
+    "author": {
+      "gravatar_id": "",
+      "id": 1000010,
+      "login": "widgets-bee[bot]",
+      "node_id": "BOT_placeholder1000010",
+      "site_admin": false,
+      "type": "Bot",
+      "user_view_type": "public"
+    },
+    "comments_url": "https://api.github.com/repos/acme/widgets/commits/e43e381d99a47856ad891fa360725f2028c6501f/comments",
+    "commit": {
+      "author": {
+        "date": "2027-01-02T16:53:50Z",
+        "email": "widgets-bee@example.com",
+        "name": "widgets-bee[bot]"
+      },
+      "comment_count": 0,
+      "committer": {
+        "date": "2027-01-02T16:53:50Z",
+        "email": "noreply@example.com",
+        "name": "GitHub"
+      },
+      "message": "feat(domain,runner,docs): memory types move to crates/domain and the reader, writer and output check to crates/rules, with person provenance, change kinds and the internal-host rule (#2754)\n\n* feat(domain,runner): memory types move to crates/domain and the reader, writer and output check to crates/rules, with person provenance, change kinds and the internal-host rule\n\n* test(domain): person provenance, the internal-host rule and memory change checks\n\n* docs(docs): the memory types, reader, writer and output check in crates/domain and crates/rules\n\n* fix(domain): MEMORIES_ROOT's doc names no private item\n\n---------\n\nCo-authored-by: widgets-bee[bot] <widgets-bee@example.com>",
+      "tree": {
+        "sha": "fa00eb435fd16d9cbcd964dd8aea7b5d75b9cb34",
+        "url": "https://api.github.com/repos/acme/widgets/git/trees/fa00eb435fd16d9cbcd964dd8aea7b5d75b9cb34"
+      },
+      "url": "https://api.github.com/repos/acme/widgets/git/commits/e43e381d99a47856ad891fa360725f2028c6501f",
+      "verification": {
+        "payload": "tree fa00eb435fd16d9cbcd964dd8aea7b5d75b9cb34\nparent 1d830ddd9a5f8b45b52b4585fd0521b415ddbca7\nauthor widgets-bee[bot] <widgets-bee@example.com> 1798908830 +0000\ncommitter GitHub <noreply@example.com> 1798908830 +0000\n\nfeat(domain,runner,docs): memory types move to crates/domain and the reader, writer and output check to crates/rules, with person provenance, change kinds and the internal-host rule (#2754)\n\n* feat(domain,runner): memory types move to crates/domain and the reader, writer and output check to crates/rules, with person provenance, change kinds and the internal-host rule\n\n* test(domain): person provenance, the internal-host rule and memory change checks\n\n* docs(docs): the memory types, reader, writer and output check in crates/domain and crates/rules\n\n* fix(domain): MEMORIES_ROOT's doc names no private item\n\n---------\n\nCo-authored-by: widgets-bee[bot] <widgets-bee@example.com>",
+        "reason": "valid",
+        "signature": "-----BEGIN PGP SIGNATURE-----\n\nplaceholder\n-----END PGP SIGNATURE-----\n",
+        "verified": true,
+        "verified_at": "2027-01-02T16:53:51Z"
+      }
+    },
+    "committer": {
+      "gravatar_id": "",
+      "id": 1000001,
+      "login": "web-flow",
+      "node_id": "U_placeholder1000001",
+      "site_admin": false,
+      "type": "User",
+      "user_view_type": "public"
+    },
+    "html_url": "https://github.com/acme/widgets/commit/e43e381d99a47856ad891fa360725f2028c6501f",
+    "node_id": "C_placeholder1000400",
+    "parents": [
+      {
+        "html_url": "https://github.com/acme/widgets/commit/1d830ddd9a5f8b45b52b4585fd0521b415ddbca7",
+        "sha": "1d830ddd9a5f8b45b52b4585fd0521b415ddbca7",
+        "url": "https://api.github.com/repos/acme/widgets/commits/1d830ddd9a5f8b45b52b4585fd0521b415ddbca7"
+      }
+    ],
+    "sha": "e43e381d99a47856ad891fa360725f2028c6501f",
+    "url": "https://api.github.com/repos/acme/widgets/commits/e43e381d99a47856ad891fa360725f2028c6501f"
+  },
+  {
+    "author": {
+      "gravatar_id": "",
+      "id": 1000010,
+      "login": "widgets-bee[bot]",
+      "node_id": "BOT_placeholder1000010",
+      "site_admin": false,
+      "type": "Bot",
+      "user_view_type": "public"
+    },
+    "comments_url": "https://api.github.com/repos/acme/widgets/commits/1d830ddd9a5f8b45b52b4585fd0521b415ddbca7/comments",
+    "commit": {
+      "author": {
+        "date": "2027-01-02T15:32:29Z",
+        "email": "widgets-bee@example.com",
+        "name": "widgets-bee[bot]"
+      },
+      "comment_count": 0,
+      "committer": {
+        "date": "2027-01-02T15:32:29Z",
+        "email": "noreply@example.com",
+        "name": "GitHub"
+      },
+      "message": "docs(agents): glossary: add deadline job; change service job, plane time (#2753)\n\nSource: https://github.com/acme/widgets/issues/1971#issuecomment-8309795323\n\nCo-authored-by: Alice <alice@example.com>",
+      "tree": {
+        "sha": "5f37c5cf9c999ec4ea4cd816e06d147937dc8e95",
+        "url": "https://api.github.com/repos/acme/widgets/git/trees/5f37c5cf9c999ec4ea4cd816e06d147937dc8e95"
+      },
+      "url": "https://api.github.com/repos/acme/widgets/git/commits/1d830ddd9a5f8b45b52b4585fd0521b415ddbca7",
+      "verification": {
+        "payload": "tree 5f37c5cf9c999ec4ea4cd816e06d147937dc8e95\nparent ce1aed09d00865267af2f72b16f4cbdc38b9f6fd\nauthor widgets-bee[bot] <widgets-bee@example.com> 1798903949 +0000\ncommitter GitHub <noreply@example.com> 1798903949 +0000\n\ndocs(agents): glossary: add deadline job; change service job, plane time (#2753)\n\nSource: https://github.com/acme/widgets/issues/1971#issuecomment-8309795323\n\nCo-authored-by: Alice <alice@example.com>",
+        "reason": "valid",
+        "signature": "-----BEGIN PGP SIGNATURE-----\n\nplaceholder\n-----END PGP SIGNATURE-----\n",
+        "verified": true,
+        "verified_at": "2027-01-02T15:32:30Z"
+      }
+    },
+    "committer": {
+      "gravatar_id": "",
+      "id": 1000001,
+      "login": "web-flow",
+      "node_id": "U_placeholder1000001",
+      "site_admin": false,
+      "type": "User",
+      "user_view_type": "public"
+    },
+    "html_url": "https://github.com/acme/widgets/commit/1d830ddd9a5f8b45b52b4585fd0521b415ddbca7",
+    "node_id": "C_placeholder1000401",
+    "parents": [
+      {
+        "html_url": "https://github.com/acme/widgets/commit/ce1aed09d00865267af2f72b16f4cbdc38b9f6fd",
+        "sha": "ce1aed09d00865267af2f72b16f4cbdc38b9f6fd",
+        "url": "https://api.github.com/repos/acme/widgets/commits/ce1aed09d00865267af2f72b16f4cbdc38b9f6fd"
+      }
+    ],
+    "sha": "1d830ddd9a5f8b45b52b4585fd0521b415ddbca7",
+    "url": "https://api.github.com/repos/acme/widgets/commits/1d830ddd9a5f8b45b52b4585fd0521b415ddbca7"
+  },
+  {
+    "author": {
+      "gravatar_id": "",
+      "id": 1000010,
+      "login": "widgets-bee[bot]",
+      "node_id": "BOT_placeholder1000010",
+      "site_admin": false,
+      "type": "Bot",
+      "user_view_type": "public"
+    },
+    "comments_url": "https://api.github.com/repos/acme/widgets/commits/ce1aed09d00865267af2f72b16f4cbdc38b9f6fd/comments",
+    "commit": {
+      "author": {
+        "date": "2027-01-02T15:27:54Z",
+        "email": "widgets-bee@example.com",
+        "name": "widgets-bee[bot]"
+      },
+      "comment_count": 0,
+      "committer": {
+        "date": "2027-01-02T15:27:54Z",
+        "email": "noreply@example.com",
+        "name": "GitHub"
+      },
+      "message": "feat(domain,agents,docs): the approval.memory settings knob, checked as shadow or judged and set to shadow in the dogfood config (#2751)\n\n* feat(domain): MemoryMode, the memory pipeline's two approval modes\n\n* feat(domain): approval.memory is checked as shadow or judged and read typed, judged at 25 when absent\n\n* feat(agents): set approval.memory to shadow at 25 in the dogfood config\n\n* docs(docs): document the approval.memory knob\n\n---------\n\nCo-authored-by: widgets-bee[bot] <widgets-bee@example.com>",
+      "tree": {
+        "sha": "400a04ff3531988ef186b4c8106086e68574dd95",
+        "url": "https://api.github.com/repos/acme/widgets/git/trees/400a04ff3531988ef186b4c8106086e68574dd95"
+      },
+      "url": "https://api.github.com/repos/acme/widgets/git/commits/ce1aed09d00865267af2f72b16f4cbdc38b9f6fd",
+      "verification": {
+        "payload": "tree 400a04ff3531988ef186b4c8106086e68574dd95\nparent b2cd90672d1624b18c6f3abbf86f234452171c4a\nauthor widgets-bee[bot] <widgets-bee@example.com> 1798903674 +0000\ncommitter GitHub <noreply@example.com> 1798903674 +0000\n\nfeat(domain,agents,docs): the approval.memory settings knob, checked as shadow or judged and set to shadow in the dogfood config (#2751)\n\n* feat(domain): MemoryMode, the memory pipeline's two approval modes\n\n* feat(domain): approval.memory is checked as shadow or judged and read typed, judged at 25 when absent\n\n* feat(agents): set approval.memory to shadow at 25 in the dogfood config\n\n* docs(docs): document the approval.memory knob\n\n---------\n\nCo-authored-by: widgets-bee[bot] <widgets-bee@example.com>",
+        "reason": "valid",
+        "signature": "-----BEGIN PGP SIGNATURE-----\n\nplaceholder\n-----END PGP SIGNATURE-----\n",
+        "verified": true,
+        "verified_at": "2027-01-02T15:27:54Z"
+      }
+    },
+    "committer": {
+      "gravatar_id": "",
+      "id": 1000001,
+      "login": "web-flow",
+      "node_id": "U_placeholder1000001",
+      "site_admin": false,
+      "type": "User",
+      "user_view_type": "public"
+    },
+    "html_url": "https://github.com/acme/widgets/commit/ce1aed09d00865267af2f72b16f4cbdc38b9f6fd",
+    "node_id": "C_placeholder1000402",
+    "parents": [
+      {
+        "html_url": "https://github.com/acme/widgets/commit/b2cd90672d1624b18c6f3abbf86f234452171c4a",
+        "sha": "b2cd90672d1624b18c6f3abbf86f234452171c4a",
+        "url": "https://api.github.com/repos/acme/widgets/commits/b2cd90672d1624b18c6f3abbf86f234452171c4a"
+      }
+    ],
+    "sha": "ce1aed09d00865267af2f72b16f4cbdc38b9f6fd",
+    "url": "https://api.github.com/repos/acme/widgets/commits/ce1aed09d00865267af2f72b16f4cbdc38b9f6fd"
+  },
+  {
+    "author": {
+      "gravatar_id": "",
+      "id": 1000010,
+      "login": "widgets-bee[bot]",
+      "node_id": "BOT_placeholder1000010",
+      "site_admin": false,
+      "type": "Bot",
+      "user_view_type": "public"
+    },
+    "comments_url": "https://api.github.com/repos/acme/widgets/commits/b2cd90672d1624b18c6f3abbf86f234452171c4a/comments",
+    "commit": {
+      "author": {
+        "date": "2027-01-02T15:05:09Z",
+        "email": "widgets-bee@example.com",
+        "name": "widgets-bee[bot]"
+      },
+      "comment_count": 0,
+      "committer": {
+        "date": "2027-01-02T15:05:09Z",
+        "email": "noreply@example.com",
+        "name": "GitHub"
+      },
+      "message": "docs(agents): glossary: change memory output check (#2752)\n\nSource: https://github.com/acme/widgets/issues/2724#issuecomment-8309138384\n\nCo-authored-by: Alice <alice@example.com>",
+      "tree": {
+        "sha": "3120b6103957c1832d7fbc4ddb633533d3cb52de",
+        "url": "https://api.github.com/repos/acme/widgets/git/trees/3120b6103957c1832d7fbc4ddb633533d3cb52de"
+      },
+      "url": "https://api.github.com/repos/acme/widgets/git/commits/b2cd90672d1624b18c6f3abbf86f234452171c4a",
+      "verification": {
+        "payload": "tree 3120b6103957c1832d7fbc4ddb633533d3cb52de\nparent da0029fb604afe8ff28df62612d74903bdd3d5eb\nauthor widgets-bee[bot] <widgets-bee@example.com> 1798902309 +0000\ncommitter GitHub <noreply@example.com> 1798902309 +0000\n\ndocs(agents): glossary: change memory output check (#2752)\n\nSource: https://github.com/acme/widgets/issues/2724#issuecomment-8309138384\n\nCo-authored-by: Alice <alice@example.com>",
+        "reason": "valid",
+        "signature": "-----BEGIN PGP SIGNATURE-----\n\nplaceholder\n-----END PGP SIGNATURE-----\n",
+        "verified": true,
+        "verified_at": "2027-01-02T15:05:10Z"
+      }
+    },
+    "committer": {
+      "gravatar_id": "",
+      "id": 1000001,
+      "login": "web-flow",
+      "node_id": "U_placeholder1000001",
+      "site_admin": false,
+      "type": "User",
+      "user_view_type": "public"
+    },
+    "html_url": "https://github.com/acme/widgets/commit/b2cd90672d1624b18c6f3abbf86f234452171c4a",
+    "node_id": "C_placeholder1000403",
+    "parents": [
+      {
+        "html_url": "https://github.com/acme/widgets/commit/da0029fb604afe8ff28df62612d74903bdd3d5eb",
+        "sha": "da0029fb604afe8ff28df62612d74903bdd3d5eb",
+        "url": "https://api.github.com/repos/acme/widgets/commits/da0029fb604afe8ff28df62612d74903bdd3d5eb"
+      }
+    ],
+    "sha": "b2cd90672d1624b18c6f3abbf86f234452171c4a",
+    "url": "https://api.github.com/repos/acme/widgets/commits/b2cd90672d1624b18c6f3abbf86f234452171c4a"
+  }
+]

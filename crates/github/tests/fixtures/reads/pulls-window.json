@@ -1,0 +1,756 @@
+[
+  {
+    "active_lock_reason": null,
+    "assignee": null,
+    "assignees": [],
+    "author_association": "CONTRIBUTOR",
+    "auto_merge": null,
+    "base": {
+      "label": "acme:master",
+      "ref": "master",
+      "repo": {
+        "default_branch": "master",
+        "full_name": "acme/widgets",
+        "html_url": "https://github.com/acme/widgets",
+        "id": 1000200,
+        "name": "widgets",
+        "node_id": "R_placeholder1000200",
+        "owner": {
+          "gravatar_id": "",
+          "id": 1000100,
+          "login": "acme",
+          "node_id": "O_placeholder1000100",
+          "site_admin": false,
+          "type": "Organization",
+          "user_view_type": "public"
+        },
+        "private": false,
+        "url": "https://api.github.com/repos/acme/widgets"
+      },
+      "sha": "b2cd90672d1624b18c6f3abbf86f234452171c4a",
+      "user": {
+        "gravatar_id": "",
+        "id": 1000100,
+        "login": "acme",
+        "node_id": "O_placeholder1000100",
+        "site_admin": false,
+        "type": "Organization",
+        "user_view_type": "public"
+      }
+    },
+    "body": "Moves the memory types to `crates/domain` and the memory reader, writer, path rules and output check from `crates/runner` to `crates/rules`, so `crates/core` can call the check. Adds person provenance, memory change kinds with a sha256 subject, the change and removal checks, and the `internal-host` rule.\n\nCloses #2724\n",
+    "closed_at": "2027-01-02T16:53:51Z",
+    "comments_url": "https://api.github.com/repos/acme/widgets/issues/2754/comments",
+    "commits_url": "https://api.github.com/repos/acme/widgets/pulls/2754/commits",
+    "created_at": "2027-01-02T15:25:36Z",
+    "diff_url": "https://github.com/acme/widgets/pull/2754.diff",
+    "draft": false,
+    "head": {
+      "label": "acme:mintswarm/2724-memory-rules",
+      "ref": "mintswarm/2724-memory-rules",
+      "repo": {
+        "default_branch": "master",
+        "full_name": "acme/widgets",
+        "html_url": "https://github.com/acme/widgets",
+        "id": 1000200,
+        "name": "widgets",
+        "node_id": "R_placeholder1000200",
+        "owner": {
+          "gravatar_id": "",
+          "id": 1000100,
+          "login": "acme",
+          "node_id": "O_placeholder1000100",
+          "site_admin": false,
+          "type": "Organization",
+          "user_view_type": "public"
+        },
+        "private": false,
+        "url": "https://api.github.com/repos/acme/widgets"
+      },
+      "sha": "2a094f38262e68cd77f7337a54a2ffd9f242ac3f",
+      "user": {
+        "gravatar_id": "",
+        "id": 1000100,
+        "login": "acme",
+        "node_id": "O_placeholder1000100",
+        "site_admin": false,
+        "type": "Organization",
+        "user_view_type": "public"
+      }
+    },
+    "html_url": "https://github.com/acme/widgets/pull/2754",
+    "id": 2002754,
+    "issue_url": "https://api.github.com/repos/acme/widgets/issues/2754",
+    "labels": [
+      {
+        "archived_at": null,
+        "archived_by": null,
+        "color": "0e8a16",
+        "default": false,
+        "description": "mintswarm verdict",
+        "id": 1000515,
+        "name": "msw-verdict:safe",
+        "node_id": "LA_placeholder1000515",
+        "url": "https://api.github.com/repos/acme/widgets/labels/msw-verdict:safe"
+      }
+    ],
+    "locked": false,
+    "merge_commit_sha": "e43e381d99a47856ad891fa360725f2028c6501f",
+    "merged_at": "2027-01-02T16:53:51Z",
+    "milestone": null,
+    "node_id": "PR_placeholder2002754",
+    "number": 2754,
+    "patch_url": "https://github.com/acme/widgets/pull/2754.patch",
+    "requested_reviewers": [
+      {
+        "gravatar_id": "",
+        "id": 1000000,
+        "login": "alice",
+        "node_id": "U_placeholder1000000",
+        "site_admin": false,
+        "type": "User",
+        "user_view_type": "public"
+      }
+    ],
+    "requested_teams": [],
+    "review_comment_url": "https://api.github.com/repos/acme/widgets/pulls/comments{/number}",
+    "review_comments_url": "https://api.github.com/repos/acme/widgets/pulls/2754/comments",
+    "state": "closed",
+    "statuses_url": "https://api.github.com/repos/acme/widgets/statuses/2a094f38262e68cd77f7337a54a2ffd9f242ac3f",
+    "title": "feat(domain,runner,docs): memory types move to crates/domain and the reader, writer and output check to crates/rules, with person provenance, change kinds and the internal-host rule",
+    "updated_at": "2027-01-02T16:53:53Z",
+    "url": "https://api.github.com/repos/acme/widgets/pulls/2754",
+    "user": {
+      "gravatar_id": "",
+      "id": 1000010,
+      "login": "widgets-bee[bot]",
+      "node_id": "BOT_placeholder1000010",
+      "site_admin": false,
+      "type": "Bot",
+      "user_view_type": "public"
+    }
+  },
+  {
+    "active_lock_reason": null,
+    "assignee": null,
+    "assignees": [],
+    "author_association": "CONTRIBUTOR",
+    "auto_merge": null,
+    "base": {
+      "label": "acme:master",
+      "ref": "master",
+      "repo": {
+        "default_branch": "master",
+        "full_name": "acme/widgets",
+        "html_url": "https://github.com/acme/widgets",
+        "id": 1000200,
+        "name": "widgets",
+        "node_id": "R_placeholder1000200",
+        "owner": {
+          "gravatar_id": "",
+          "id": 1000100,
+          "login": "acme",
+          "node_id": "O_placeholder1000100",
+          "site_admin": false,
+          "type": "Organization",
+          "user_view_type": "public"
+        },
+        "private": false,
+        "url": "https://api.github.com/repos/acme/widgets"
+      },
+      "sha": "49729a2ddcceccd69a7ac0816ed1e0d324a8ebbc",
+      "user": {
+        "gravatar_id": "",
+        "id": 1000100,
+        "login": "acme",
+        "node_id": "O_placeholder1000100",
+        "site_admin": false,
+        "type": "Organization",
+        "user_view_type": "public"
+      }
+    },
+    "body": "Every App-creation step now reports done, waiting or failed through one Rust model, and a failure names the reason, what exists on GitHub and locally, and the next safe action. `setup apps --recover` finishes an App that GitHub created but whose credentials or settings were not stored, and `store-credentials.sh create` prints the same reports through `setup app-report`.\n\nCloses #750\n",
+    "closed_at": null,
+    "comments_url": "https://api.github.com/repos/acme/widgets/issues/2722/comments",
+    "commits_url": "https://api.github.com/repos/acme/widgets/pulls/2722/commits",
+    "created_at": "2027-01-02T11:21:57Z",
+    "diff_url": "https://github.com/acme/widgets/pull/2722.diff",
+    "draft": true,
+    "head": {
+      "label": "acme:mintswarm/750-app-retry",
+      "ref": "mintswarm/750-app-retry",
+      "repo": {
+        "default_branch": "master",
+        "full_name": "acme/widgets",
+        "html_url": "https://github.com/acme/widgets",
+        "id": 1000200,
+        "name": "widgets",
+        "node_id": "R_placeholder1000200",
+        "owner": {
+          "gravatar_id": "",
+          "id": 1000100,
+          "login": "acme",
+          "node_id": "O_placeholder1000100",
+          "site_admin": false,
+          "type": "Organization",
+          "user_view_type": "public"
+        },
+        "private": false,
+        "url": "https://api.github.com/repos/acme/widgets"
+      },
+      "sha": "0549686cd125e686199eaa69f514227b14c12f0c",
+      "user": {
+        "gravatar_id": "",
+        "id": 1000100,
+        "login": "acme",
+        "node_id": "O_placeholder1000100",
+        "site_admin": false,
+        "type": "Organization",
+        "user_view_type": "public"
+      }
+    },
+    "html_url": "https://github.com/acme/widgets/pull/2722",
+    "id": 2002722,
+    "issue_url": "https://api.github.com/repos/acme/widgets/issues/2722",
+    "labels": [],
+    "locked": false,
+    "merge_commit_sha": "1d1417deafb3d69aadc6fbf5253054eedf6916ba",
+    "merged_at": null,
+    "milestone": null,
+    "node_id": "PR_placeholder2002722",
+    "number": 2722,
+    "patch_url": "https://github.com/acme/widgets/pull/2722.patch",
+    "requested_reviewers": [],
+    "requested_teams": [],
+    "review_comment_url": "https://api.github.com/repos/acme/widgets/pulls/comments{/number}",
+    "review_comments_url": "https://api.github.com/repos/acme/widgets/pulls/2722/comments",
+    "state": "open",
+    "statuses_url": "https://api.github.com/repos/acme/widgets/statuses/0549686cd125e686199eaa69f514227b14c12f0c",
+    "title": "feat(domain,core,agents,docs): App creation reports every step and setup apps --recover finishes a half-stored App",
+    "updated_at": "2027-01-02T16:49:46Z",
+    "url": "https://api.github.com/repos/acme/widgets/pulls/2722",
+    "user": {
+      "gravatar_id": "",
+      "id": 1000010,
+      "login": "widgets-bee[bot]",
+      "node_id": "BOT_placeholder1000010",
+      "site_admin": false,
+      "type": "Bot",
+      "user_view_type": "public"
+    }
+  },
+  {
+    "active_lock_reason": null,
+    "assignee": null,
+    "assignees": [],
+    "author_association": "CONTRIBUTOR",
+    "auto_merge": null,
+    "base": {
+      "label": "acme:master",
+      "ref": "master",
+      "repo": {
+        "default_branch": "master",
+        "full_name": "acme/widgets",
+        "html_url": "https://github.com/acme/widgets",
+        "id": 1000200,
+        "name": "widgets",
+        "node_id": "R_placeholder1000200",
+        "owner": {
+          "gravatar_id": "",
+          "id": 1000100,
+          "login": "acme",
+          "node_id": "O_placeholder1000100",
+          "site_admin": false,
+          "type": "Organization",
+          "user_view_type": "public"
+        },
+        "private": false,
+        "url": "https://api.github.com/repos/acme/widgets"
+      },
+      "sha": "b2cd90672d1624b18c6f3abbf86f234452171c4a",
+      "user": {
+        "gravatar_id": "",
+        "id": 1000100,
+        "login": "acme",
+        "node_id": "O_placeholder1000100",
+        "site_admin": false,
+        "type": "Organization",
+        "user_view_type": "public"
+      }
+    },
+    "body": "<!-- mintswarm: glossary -->\nGlossary changes, proposed by `mintswarm-runner tool glossary propose`.\n",
+    "closed_at": "2027-01-02T15:32:30Z",
+    "comments_url": "https://api.github.com/repos/acme/widgets/issues/2753/comments",
+    "commits_url": "https://api.github.com/repos/acme/widgets/pulls/2753/commits",
+    "created_at": "2027-01-02T15:16:36Z",
+    "diff_url": "https://github.com/acme/widgets/pull/2753.diff",
+    "draft": false,
+    "head": {
+      "label": "acme:mintswarm-glossary/deadline-job",
+      "ref": "mintswarm-glossary/deadline-job",
+      "repo": {
+        "default_branch": "master",
+        "full_name": "acme/widgets",
+        "html_url": "https://github.com/acme/widgets",
+        "id": 1000200,
+        "name": "widgets",
+        "node_id": "R_placeholder1000200",
+        "owner": {
+          "gravatar_id": "",
+          "id": 1000100,
+          "login": "acme",
+          "node_id": "O_placeholder1000100",
+          "site_admin": false,
+          "type": "Organization",
+          "user_view_type": "public"
+        },
+        "private": false,
+        "url": "https://api.github.com/repos/acme/widgets"
+      },
+      "sha": "75a00f18ba518a4440a386830af69ad0f898b4ff",
+      "user": {
+        "gravatar_id": "",
+        "id": 1000100,
+        "login": "acme",
+        "node_id": "O_placeholder1000100",
+        "site_admin": false,
+        "type": "Organization",
+        "user_view_type": "public"
+      }
+    },
+    "html_url": "https://github.com/acme/widgets/pull/2753",
+    "id": 2002753,
+    "issue_url": "https://api.github.com/repos/acme/widgets/issues/2753",
+    "labels": [
+      {
+        "archived_at": null,
+        "archived_by": null,
+        "color": "ededed",
+        "default": false,
+        "description": null,
+        "id": 1000516,
+        "name": "mintswarm:glossary",
+        "node_id": "LA_placeholder1000516",
+        "url": "https://api.github.com/repos/acme/widgets/labels/mintswarm:glossary"
+      }
+    ],
+    "locked": false,
+    "merge_commit_sha": "1d830ddd9a5f8b45b52b4585fd0521b415ddbca7",
+    "merged_at": "2027-01-02T15:32:30Z",
+    "milestone": null,
+    "node_id": "PR_placeholder2002753",
+    "number": 2753,
+    "patch_url": "https://github.com/acme/widgets/pull/2753.patch",
+    "requested_reviewers": [
+      {
+        "gravatar_id": "",
+        "id": 1000000,
+        "login": "alice",
+        "node_id": "U_placeholder1000000",
+        "site_admin": false,
+        "type": "User",
+        "user_view_type": "public"
+      }
+    ],
+    "requested_teams": [],
+    "review_comment_url": "https://api.github.com/repos/acme/widgets/pulls/comments{/number}",
+    "review_comments_url": "https://api.github.com/repos/acme/widgets/pulls/2753/comments",
+    "state": "closed",
+    "statuses_url": "https://api.github.com/repos/acme/widgets/statuses/75a00f18ba518a4440a386830af69ad0f898b4ff",
+    "title": "docs(agents): glossary: add deadline job; change service job, plane time",
+    "updated_at": "2027-01-02T15:32:33Z",
+    "url": "https://api.github.com/repos/acme/widgets/pulls/2753",
+    "user": {
+      "gravatar_id": "",
+      "id": 1000010,
+      "login": "widgets-bee[bot]",
+      "node_id": "BOT_placeholder1000010",
+      "site_admin": false,
+      "type": "Bot",
+      "user_view_type": "public"
+    }
+  },
+  {
+    "active_lock_reason": null,
+    "assignee": null,
+    "assignees": [],
+    "author_association": "CONTRIBUTOR",
+    "auto_merge": null,
+    "base": {
+      "label": "acme:master",
+      "ref": "master",
+      "repo": {
+        "default_branch": "master",
+        "full_name": "acme/widgets",
+        "html_url": "https://github.com/acme/widgets",
+        "id": 1000200,
+        "name": "widgets",
+        "node_id": "R_placeholder1000200",
+        "owner": {
+          "gravatar_id": "",
+          "id": 1000100,
+          "login": "acme",
+          "node_id": "O_placeholder1000100",
+          "site_admin": false,
+          "type": "Organization",
+          "user_view_type": "public"
+        },
+        "private": false,
+        "url": "https://api.github.com/repos/acme/widgets"
+      },
+      "sha": "a6dfc730e5c6834bb8b1c5bc1e655effb8a16725",
+      "user": {
+        "gravatar_id": "",
+        "id": 1000100,
+        "login": "acme",
+        "node_id": "O_placeholder1000100",
+        "site_admin": false,
+        "type": "Organization",
+        "user_view_type": "public"
+      }
+    },
+    "body": "Every work root now holds the pinned definitions read-only at `definitions/`: exactly the files of the definitions location at the assignment's definitions commit, path prefix stripped, files 0444 (0555 when executable) and directories 0555. It is written in the staged sibling before the root is renamed into place, through the location's store, whether the location is in a code repository or a separate one, and never inside a `repos/<repo-key>/` tree.\n\nCloses #2369\n",
+    "closed_at": "2027-01-02T12:18:19Z",
+    "comments_url": "https://api.github.com/repos/acme/widgets/issues/2707/comments",
+    "commits_url": "https://api.github.com/repos/acme/widgets/pulls/2707/commits",
+    "created_at": "2027-01-01T17:17:46Z",
+    "diff_url": "https://github.com/acme/widgets/pull/2707.diff",
+    "draft": false,
+    "head": {
+      "label": "acme:mintswarm/2369-definitions-readonly",
+      "ref": "mintswarm/2369-definitions-readonly",
+      "repo": {
+        "default_branch": "master",
+        "full_name": "acme/widgets",
+        "html_url": "https://github.com/acme/widgets",
+        "id": 1000200,
+        "name": "widgets",
+        "node_id": "R_placeholder1000200",
+        "owner": {
+          "gravatar_id": "",
+          "id": 1000100,
+          "login": "acme",
+          "node_id": "O_placeholder1000100",
+          "site_admin": false,
+          "type": "Organization",
+          "user_view_type": "public"
+        },
+        "private": false,
+        "url": "https://api.github.com/repos/acme/widgets"
+      },
+      "sha": "abc4b55c386ea47b9cd849cf73468b97c8e9af7c",
+      "user": {
+        "gravatar_id": "",
+        "id": 1000100,
+        "login": "acme",
+        "node_id": "O_placeholder1000100",
+        "site_admin": false,
+        "type": "Organization",
+        "user_view_type": "public"
+      }
+    },
+    "html_url": "https://github.com/acme/widgets/pull/2707",
+    "id": 2002707,
+    "issue_url": "https://api.github.com/repos/acme/widgets/issues/2707",
+    "labels": [
+      {
+        "archived_at": null,
+        "archived_by": null,
+        "color": "006b75",
+        "default": false,
+        "description": "mintswarm verdict",
+        "id": 1000517,
+        "name": "msw-verdict:likely-safe",
+        "node_id": "LA_placeholder1000517",
+        "url": "https://api.github.com/repos/acme/widgets/labels/msw-verdict:likely-safe"
+      }
+    ],
+    "locked": false,
+    "merge_commit_sha": "c54f7f09d77031bf4f1f8b86a2d241bc796fc82f",
+    "merged_at": "2027-01-02T12:18:19Z",
+    "milestone": null,
+    "node_id": "PR_placeholder2002707",
+    "number": 2707,
+    "patch_url": "https://github.com/acme/widgets/pull/2707.patch",
+    "requested_reviewers": [
+      {
+        "gravatar_id": "",
+        "id": 1000000,
+        "login": "alice",
+        "node_id": "U_placeholder1000000",
+        "site_admin": false,
+        "type": "User",
+        "user_view_type": "public"
+      }
+    ],
+    "requested_teams": [],
+    "review_comment_url": "https://api.github.com/repos/acme/widgets/pulls/comments{/number}",
+    "review_comments_url": "https://api.github.com/repos/acme/widgets/pulls/2707/comments",
+    "state": "closed",
+    "statuses_url": "https://api.github.com/repos/acme/widgets/statuses/abc4b55c386ea47b9cd849cf73468b97c8e9af7c",
+    "title": "feat(runner,docs): the pinned definitions read-only at definitions/ in every work root",
+    "updated_at": "2027-01-02T12:18:21Z",
+    "url": "https://api.github.com/repos/acme/widgets/pulls/2707",
+    "user": {
+      "gravatar_id": "",
+      "id": 1000010,
+      "login": "widgets-bee[bot]",
+      "node_id": "BOT_placeholder1000010",
+      "site_admin": false,
+      "type": "Bot",
+      "user_view_type": "public"
+    }
+  },
+  {
+    "active_lock_reason": null,
+    "assignee": null,
+    "assignees": [],
+    "author_association": "CONTRIBUTOR",
+    "auto_merge": null,
+    "base": {
+      "label": "acme:master",
+      "ref": "master",
+      "repo": {
+        "default_branch": "master",
+        "full_name": "acme/widgets",
+        "html_url": "https://github.com/acme/widgets",
+        "id": 1000200,
+        "name": "widgets",
+        "node_id": "R_placeholder1000200",
+        "owner": {
+          "gravatar_id": "",
+          "id": 1000100,
+          "login": "acme",
+          "node_id": "O_placeholder1000100",
+          "site_admin": false,
+          "type": "Organization",
+          "user_view_type": "public"
+        },
+        "private": false,
+        "url": "https://api.github.com/repos/acme/widgets"
+      },
+      "sha": "21efa767e4f77cf45c6f1c781d2d79e495874695",
+      "user": {
+        "gravatar_id": "",
+        "id": 1000100,
+        "login": "acme",
+        "node_id": "O_placeholder1000100",
+        "site_admin": false,
+        "type": "Organization",
+        "user_view_type": "public"
+      }
+    },
+    "body": "Adds mintswarm-server tool tag-release, the keeper's release tag tool. On a keeper Q&A record of the maintainer's request it checks the issue, that the tag is absent, that the commit is on the work branch and that the root Cargo.toml's workspace version is the tag's, all before the first write; only then does it create the annotated tag object and its ref as the keeper and post a keyed keeper note citing the request, the tag object and the commit. Pushing the tag starts the release workflow.\n\nCloses #1558\n",
+    "closed_at": "2027-01-02T00:24:37Z",
+    "comments_url": "https://api.github.com/repos/acme/widgets/issues/2720/comments",
+    "commits_url": "https://api.github.com/repos/acme/widgets/pulls/2720/commits",
+    "created_at": "2027-01-01T23:49:11Z",
+    "diff_url": "https://github.com/acme/widgets/pull/2720.diff",
+    "draft": false,
+    "head": {
+      "label": "acme:mintswarm/1558-release-tag",
+      "ref": "mintswarm/1558-release-tag",
+      "repo": {
+        "default_branch": "master",
+        "full_name": "acme/widgets",
+        "html_url": "https://github.com/acme/widgets",
+        "id": 1000200,
+        "name": "widgets",
+        "node_id": "R_placeholder1000200",
+        "owner": {
+          "gravatar_id": "",
+          "id": 1000100,
+          "login": "acme",
+          "node_id": "O_placeholder1000100",
+          "site_admin": false,
+          "type": "Organization",
+          "user_view_type": "public"
+        },
+        "private": false,
+        "url": "https://api.github.com/repos/acme/widgets"
+      },
+      "sha": "1553215f418b408513150c00c499a1341457495d",
+      "user": {
+        "gravatar_id": "",
+        "id": 1000100,
+        "login": "acme",
+        "node_id": "O_placeholder1000100",
+        "site_admin": false,
+        "type": "Organization",
+        "user_view_type": "public"
+      }
+    },
+    "html_url": "https://github.com/acme/widgets/pull/2720",
+    "id": 2002720,
+    "issue_url": "https://api.github.com/repos/acme/widgets/issues/2720",
+    "labels": [
+      {
+        "archived_at": null,
+        "archived_by": null,
+        "color": "006b75",
+        "default": false,
+        "description": "mintswarm verdict",
+        "id": 1000517,
+        "name": "msw-verdict:likely-safe",
+        "node_id": "LA_placeholder1000517",
+        "url": "https://api.github.com/repos/acme/widgets/labels/msw-verdict:likely-safe"
+      }
+    ],
+    "locked": false,
+    "merge_commit_sha": "7b864861824520d307289a09cf184c351f5b3318",
+    "merged_at": "2027-01-02T00:24:37Z",
+    "milestone": null,
+    "node_id": "PR_placeholder2002720",
+    "number": 2720,
+    "patch_url": "https://github.com/acme/widgets/pull/2720.patch",
+    "requested_reviewers": [
+      {
+        "gravatar_id": "",
+        "id": 1000000,
+        "login": "alice",
+        "node_id": "U_placeholder1000000",
+        "site_admin": false,
+        "type": "User",
+        "user_view_type": "public"
+      }
+    ],
+    "requested_teams": [],
+    "review_comment_url": "https://api.github.com/repos/acme/widgets/pulls/comments{/number}",
+    "review_comments_url": "https://api.github.com/repos/acme/widgets/pulls/2720/comments",
+    "state": "closed",
+    "statuses_url": "https://api.github.com/repos/acme/widgets/statuses/1553215f418b408513150c00c499a1341457495d",
+    "title": "feat(domain,core,agents,docs): the keeper tags a release with tool tag-release",
+    "updated_at": "2027-01-02T00:24:39Z",
+    "url": "https://api.github.com/repos/acme/widgets/pulls/2720",
+    "user": {
+      "gravatar_id": "",
+      "id": 1000010,
+      "login": "widgets-bee[bot]",
+      "node_id": "BOT_placeholder1000010",
+      "site_admin": false,
+      "type": "Bot",
+      "user_view_type": "public"
+    }
+  },
+  {
+    "active_lock_reason": null,
+    "assignee": null,
+    "assignees": [],
+    "author_association": "CONTRIBUTOR",
+    "auto_merge": null,
+    "base": {
+      "label": "acme:master",
+      "ref": "master",
+      "repo": {
+        "default_branch": "master",
+        "full_name": "acme/widgets",
+        "html_url": "https://github.com/acme/widgets",
+        "id": 1000200,
+        "name": "widgets",
+        "node_id": "R_placeholder1000200",
+        "owner": {
+          "gravatar_id": "",
+          "id": 1000100,
+          "login": "acme",
+          "node_id": "O_placeholder1000100",
+          "site_admin": false,
+          "type": "Organization",
+          "user_view_type": "public"
+        },
+        "private": false,
+        "url": "https://api.github.com/repos/acme/widgets"
+      },
+      "sha": "70f85424f9bd300e56ffb59248b3b261f5af2048",
+      "user": {
+        "gravatar_id": "",
+        "id": 1000100,
+        "login": "acme",
+        "node_id": "O_placeholder1000100",
+        "site_admin": false,
+        "type": "Organization",
+        "user_view_type": "public"
+      }
+    },
+    "body": "CONTRIBUTING.md's master protection section now records this factory's ownership policy: the host's installation.ownership has changes: github, the default, and no bypass_by_owner, and under changes: reviewed the maintainer's Admin-bypass merges would count only with bypass_by_owner: true.\n\nRefs #2570\n",
+    "closed_at": "2027-01-01T22:00:10Z",
+    "comments_url": "https://api.github.com/repos/acme/widgets/issues/2711/comments",
+    "commits_url": "https://api.github.com/repos/acme/widgets/pulls/2711/commits",
+    "created_at": "2027-01-01T19:10:30Z",
+    "diff_url": "https://github.com/acme/widgets/pull/2711.diff",
+    "draft": false,
+    "head": {
+      "label": "acme:mintswarm/2570-ownership-onboarding",
+      "ref": "mintswarm/2570-ownership-onboarding",
+      "repo": {
+        "default_branch": "master",
+        "full_name": "acme/widgets",
+        "html_url": "https://github.com/acme/widgets",
+        "id": 1000200,
+        "name": "widgets",
+        "node_id": "R_placeholder1000200",
+        "owner": {
+          "gravatar_id": "",
+          "id": 1000100,
+          "login": "acme",
+          "node_id": "O_placeholder1000100",
+          "site_admin": false,
+          "type": "Organization",
+          "user_view_type": "public"
+        },
+        "private": false,
+        "url": "https://api.github.com/repos/acme/widgets"
+      },
+      "sha": "310f9e31b8e1e1eda4474248d35abb85f1f0f317",
+      "user": {
+        "gravatar_id": "",
+        "id": 1000100,
+        "login": "acme",
+        "node_id": "O_placeholder1000100",
+        "site_admin": false,
+        "type": "Organization",
+        "user_view_type": "public"
+      }
+    },
+    "html_url": "https://github.com/acme/widgets/pull/2711",
+    "id": 2002711,
+    "issue_url": "https://api.github.com/repos/acme/widgets/issues/2711",
+    "labels": [
+      {
+        "archived_at": null,
+        "archived_by": null,
+        "color": "fbca04",
+        "default": false,
+        "description": "mintswarm verdict",
+        "id": 1000518,
+        "name": "msw-verdict:needs-review",
+        "node_id": "LA_placeholder1000518",
+        "url": "https://api.github.com/repos/acme/widgets/labels/msw-verdict:needs-review"
+      }
+    ],
+    "locked": false,
+    "merge_commit_sha": "21efa767e4f77cf45c6f1c781d2d79e495874695",
+    "merged_at": "2027-01-01T22:00:10Z",
+    "milestone": null,
+    "node_id": "PR_placeholder2002711",
+    "number": 2711,
+    "patch_url": "https://github.com/acme/widgets/pull/2711.patch",
+    "requested_reviewers": [],
+    "requested_teams": [],
+    "review_comment_url": "https://api.github.com/repos/acme/widgets/pulls/comments{/number}",
+    "review_comments_url": "https://api.github.com/repos/acme/widgets/pulls/2711/comments",
+    "state": "closed",
+    "statuses_url": "https://api.github.com/repos/acme/widgets/statuses/310f9e31b8e1e1eda4474248d35abb85f1f0f317",
+    "title": "docs(docs): record this factory's ownership policy in the master protection section",
+    "updated_at": "2027-01-01T22:00:17Z",
+    "url": "https://api.github.com/repos/acme/widgets/pulls/2711",
+    "user": {
+      "gravatar_id": "",
+      "id": 1000010,
+      "login": "widgets-bee[bot]",
+      "node_id": "BOT_placeholder1000010",
+      "site_admin": false,
+      "type": "Bot",
+      "user_view_type": "public"
+    }
+  }
+]

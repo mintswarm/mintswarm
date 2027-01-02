@@ -1,0 +1,222 @@
+[
+  {
+    "actor": {
+      "gravatar_id": "",
+      "id": 1000000,
+      "login": "alice",
+      "node_id": "U_placeholder1000000",
+      "site_admin": false,
+      "type": "User",
+      "user_view_type": "public"
+    },
+    "blocked_by": {
+      "issue_type": {
+        "color": "yellow",
+        "id": 1000502,
+        "name": "Task",
+        "node_id": "IT_placeholder1000502"
+      },
+      "number": 540,
+      "repository": {
+        "full_name": "acme/widgets",
+        "html_url": "https://github.com/acme/widgets",
+        "id": 1000200,
+        "name": "widgets",
+        "node_id": "R_placeholder1000200",
+        "owner": {
+          "gravatar_id": "",
+          "id": 1000100,
+          "login": "acme",
+          "node_id": "O_placeholder1000100",
+          "site_admin": false,
+          "type": "Organization",
+          "user_view_type": "public"
+        },
+        "private": false,
+        "url": "https://api.github.com/repos/acme/widgets"
+      },
+      "state": "open",
+      "state_reason": null,
+      "title": "feat(runner,domain,docs): backfill decisions, merges, steers, links and reverts from the GitHub trail"
+    },
+    "commit_id": null,
+    "commit_url": null,
+    "created_at": "2026-12-03T01:36:50Z",
+    "event": "blocked_by_added",
+    "id": 1000505,
+    "node_id": "BBAE_placeholder1000505",
+    "performed_via_github_app": null,
+    "url": "https://api.github.com/repos/acme/widgets/issues/events/1000505"
+  },
+  {
+    "actor": {
+      "gravatar_id": "",
+      "id": 1000000,
+      "login": "alice",
+      "node_id": "U_placeholder1000000",
+      "site_admin": false,
+      "type": "User",
+      "user_view_type": "public"
+    },
+    "blocked_by": {
+      "issue_type": {
+        "color": "blue",
+        "id": 1000507,
+        "name": "Plan",
+        "node_id": "IT_placeholder1000507"
+      },
+      "number": 541,
+      "repository": {
+        "full_name": "acme/widgets",
+        "html_url": "https://github.com/acme/widgets",
+        "id": 1000200,
+        "name": "widgets",
+        "node_id": "R_placeholder1000200",
+        "owner": {
+          "gravatar_id": "",
+          "id": 1000100,
+          "login": "acme",
+          "node_id": "O_placeholder1000100",
+          "site_admin": false,
+          "type": "Organization",
+          "user_view_type": "public"
+        },
+        "private": false,
+        "url": "https://api.github.com/repos/acme/widgets"
+      },
+      "state": "open",
+      "state_reason": null,
+      "title": "Plan: #411's allowlisted projection in tool metrics report"
+    },
+    "commit_id": null,
+    "commit_url": null,
+    "created_at": "2026-12-03T01:36:52Z",
+    "event": "blocked_by_added",
+    "id": 1000506,
+    "node_id": "BBAE_placeholder1000506",
+    "performed_via_github_app": null,
+    "url": "https://api.github.com/repos/acme/widgets/issues/events/1000506"
+  },
+  {
+    "actor": {
+      "gravatar_id": "",
+      "id": 1000000,
+      "login": "alice",
+      "node_id": "U_placeholder1000000",
+      "site_admin": false,
+      "type": "User",
+      "user_view_type": "public"
+    },
+    "blocked_by": {
+      "issue_type": {
+        "color": "blue",
+        "id": 1000507,
+        "name": "Plan",
+        "node_id": "IT_placeholder1000507"
+      },
+      "number": 545,
+      "repository": {
+        "full_name": "acme/widgets",
+        "html_url": "https://github.com/acme/widgets",
+        "id": 1000200,
+        "name": "widgets",
+        "node_id": "R_placeholder1000200",
+        "owner": {
+          "gravatar_id": "",
+          "id": 1000100,
+          "login": "acme",
+          "node_id": "O_placeholder1000100",
+          "site_admin": false,
+          "type": "Organization",
+          "user_view_type": "public"
+        },
+        "private": false,
+        "url": "https://api.github.com/repos/acme/widgets"
+      },
+      "state": "open",
+      "state_reason": null,
+      "title": "Plan: the plane's facts table, journal import, OTLP fact feed, totals and reports"
+    },
+    "commit_id": null,
+    "commit_url": null,
+    "created_at": "2026-12-03T01:36:53Z",
+    "event": "blocked_by_added",
+    "id": 1000508,
+    "node_id": "BBAE_placeholder1000508",
+    "performed_via_github_app": null,
+    "url": "https://api.github.com/repos/acme/widgets/issues/events/1000508"
+  },
+  {
+    "actor": {
+      "gravatar_id": "",
+      "id": 1000000,
+      "login": "alice",
+      "node_id": "U_placeholder1000000",
+      "site_admin": false,
+      "type": "User",
+      "user_view_type": "public"
+    },
+    "commit_id": null,
+    "commit_url": null,
+    "created_at": "2026-12-03T01:54:07Z",
+    "event": "labeled",
+    "id": 1000509,
+    "intent": null,
+    "label": {
+      "color": "5319e7",
+      "name": "mintswarm"
+    },
+    "node_id": "LE_placeholder1000509",
+    "performed_via_github_app": null,
+    "url": "https://api.github.com/repos/acme/widgets/issues/events/1000509"
+  },
+  {
+    "actor": {
+      "gravatar_id": "",
+      "id": 1000000,
+      "login": "alice",
+      "node_id": "U_placeholder1000000",
+      "site_admin": false,
+      "type": "User",
+      "user_view_type": "public"
+    },
+    "blocked_by": {
+      "issue_type": {
+        "color": "blue",
+        "id": 1000507,
+        "name": "Plan",
+        "node_id": "IT_placeholder1000507"
+      },
+      "number": 541,
+      "repository": {
+        "full_name": "acme/widgets",
+        "html_url": "https://github.com/acme/widgets",
+        "id": 1000200,
+        "name": "widgets",
+        "node_id": "R_placeholder1000200",
+        "owner": {
+          "gravatar_id": "",
+          "id": 1000100,
+          "login": "acme",
+          "node_id": "O_placeholder1000100",
+          "site_admin": false,
+          "type": "Organization",
+          "user_view_type": "public"
+        },
+        "private": false,
+        "url": "https://api.github.com/repos/acme/widgets"
+      },
+      "state": "open",
+      "state_reason": null,
+      "title": "Plan: #411's allowlisted projection in tool metrics report"
+    },
+    "commit_id": null,
+    "commit_url": null,
+    "created_at": "2026-12-03T01:54:30Z",
+    "event": "blocked_by_removed",
+    "id": 1000510,
+    "node_id": "BBRE_placeholder1000510",
+    "performed_via_github_app": null,
+    "url": "https://api.github.com/repos/acme/widgets/issues/events/1000510"
+  }
+]

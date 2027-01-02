@@ -1,0 +1,183 @@
+[
+  {
+    "actor": {
+      "gravatar_id": "",
+      "id": 1000010,
+      "login": "widgets-bee[bot]",
+      "node_id": "BOT_placeholder1000010",
+      "site_admin": false,
+      "type": "Bot",
+      "user_view_type": "public"
+    },
+    "commit_id": null,
+    "commit_url": null,
+    "created_at": "2026-12-08T00:36:54Z",
+    "event": "sub_issue_added",
+    "id": 1000511,
+    "node_id": "SIAE_placeholder1000511",
+    "performed_via_github_app": null,
+    "sub_issue": {
+      "issue_type": null,
+      "number": 1475,
+      "repository": {
+        "full_name": "acme/widgets",
+        "html_url": "https://github.com/acme/widgets",
+        "id": 1000200,
+        "name": "widgets",
+        "node_id": "R_placeholder1000200",
+        "owner": {
+          "gravatar_id": "",
+          "id": 1000100,
+          "login": "acme",
+          "node_id": "O_placeholder1000100",
+          "site_admin": false,
+          "type": "Organization",
+          "user_view_type": "public"
+        },
+        "private": false,
+        "url": "https://api.github.com/repos/acme/widgets"
+      },
+      "state": "closed",
+      "state_reason": "not_planned",
+      "title": "The envoy role profile: a key-less envoy-app.json read by crates/github and written by store-credentials.sh"
+    },
+    "url": "https://api.github.com/repos/acme/widgets/issues/events/1000511"
+  },
+  {
+    "actor": {
+      "gravatar_id": "",
+      "id": 1000000,
+      "login": "alice",
+      "node_id": "U_placeholder1000000",
+      "site_admin": false,
+      "type": "User",
+      "user_view_type": "public"
+    },
+    "commit_id": null,
+    "commit_url": null,
+    "created_at": "2026-12-08T00:37:41Z",
+    "event": "sub_issue_removed",
+    "id": 1000512,
+    "node_id": "SIRE_placeholder1000512",
+    "performed_via_github_app": null,
+    "sub_issue": {
+      "issue_type": null,
+      "number": 1475,
+      "repository": {
+        "full_name": "acme/widgets",
+        "html_url": "https://github.com/acme/widgets",
+        "id": 1000200,
+        "name": "widgets",
+        "node_id": "R_placeholder1000200",
+        "owner": {
+          "gravatar_id": "",
+          "id": 1000100,
+          "login": "acme",
+          "node_id": "O_placeholder1000100",
+          "site_admin": false,
+          "type": "Organization",
+          "user_view_type": "public"
+        },
+        "private": false,
+        "url": "https://api.github.com/repos/acme/widgets"
+      },
+      "state": "closed",
+      "state_reason": "not_planned",
+      "title": "The envoy role profile: a key-less envoy-app.json read by crates/github and written by store-credentials.sh"
+    },
+    "url": "https://api.github.com/repos/acme/widgets/issues/events/1000512"
+  },
+  {
+    "actor": {
+      "gravatar_id": "",
+      "id": 1000000,
+      "login": "alice",
+      "node_id": "U_placeholder1000000",
+      "site_admin": false,
+      "type": "User",
+      "user_view_type": "public"
+    },
+    "commit_id": null,
+    "commit_url": null,
+    "created_at": "2026-12-08T00:37:44Z",
+    "event": "sub_issue_removed",
+    "id": 1000513,
+    "node_id": "SIRE_placeholder1000513",
+    "performed_via_github_app": null,
+    "sub_issue": {
+      "issue_type": null,
+      "number": 1476,
+      "repository": {
+        "full_name": "acme/widgets",
+        "html_url": "https://github.com/acme/widgets",
+        "id": 1000200,
+        "name": "widgets",
+        "node_id": "R_placeholder1000200",
+        "owner": {
+          "gravatar_id": "",
+          "id": 1000100,
+          "login": "acme",
+          "node_id": "O_placeholder1000100",
+          "site_admin": false,
+          "type": "Organization",
+          "user_view_type": "public"
+        },
+        "private": false,
+        "url": "https://api.github.com/repos/acme/widgets"
+      },
+      "state": "closed",
+      "state_reason": "not_planned",
+      "title": "The envoy role profile: a key-less envoy-app.json read by crates/github and written by store-credentials.sh"
+    },
+    "url": "https://api.github.com/repos/acme/widgets/issues/events/1000513"
+  },
+  {
+    "actor": {
+      "gravatar_id": "",
+      "id": 1000000,
+      "login": "alice",
+      "node_id": "U_placeholder1000000",
+      "site_admin": false,
+      "type": "User",
+      "user_view_type": "public"
+    },
+    "blocking": {
+      "issue_type": {
+        "color": "yellow",
+        "id": 1000502,
+        "name": "Task",
+        "node_id": "IT_placeholder1000502"
+      },
+      "number": 1399,
+      "repository": {
+        "full_name": "acme/widgets",
+        "html_url": "https://github.com/acme/widgets",
+        "id": 1000200,
+        "name": "widgets",
+        "node_id": "R_placeholder1000200",
+        "owner": {
+          "gravatar_id": "",
+          "id": 1000100,
+          "login": "acme",
+          "node_id": "O_placeholder1000100",
+          "site_admin": false,
+          "type": "Organization",
+          "user_view_type": "public"
+        },
+        "private": false,
+        "url": "https://api.github.com/repos/acme/widgets"
+      },
+      "state": "closed",
+      "state_reason": null,
+      "title": "Render a per-job stage agent bound to the job MCP with tool job-agent"
+    },
+    "commit_id": null,
+    "commit_url": null,
+    "created_at": "2026-12-08T00:40:08Z",
+    "event": "blocking_removed",
+    "id": 1000514,
+    "node_id": "BRE_placeholder1000514",
+    "performed_via_github_app": null,
+    "url": "https://api.github.com/repos/acme/widgets/issues/events/1000514"
+  }
+]
