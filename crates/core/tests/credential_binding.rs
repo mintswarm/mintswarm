@@ -375,6 +375,7 @@ fn push(commit: &str, old_head: Option<&str>, sha256: &str) -> credential_reques
         commit: commit.to_owned(),
         expected_remote_head: old_head.map(str::to_owned),
         changes_bundle_sha256: sha256.to_owned(),
+        memory_change: None,
     })
 }
 

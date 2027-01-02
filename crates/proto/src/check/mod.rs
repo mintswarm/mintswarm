@@ -145,6 +145,9 @@ pub enum Rule {
     /// A commit id, such as `PushBinding.commit`, is not a full commit id of
     /// 40 or 64 lowercase hex characters, or is the all-zero id.
     MalformedCommit,
+    /// A number lies outside its range, such as a `MemoryAssessed.threshold`
+    /// outside -100 to 100.
+    OutOfRange,
 }
 
 impl fmt::Display for Rule {
@@ -173,6 +176,7 @@ impl fmt::Display for Rule {
             Rule::MalformedCommit => {
                 f.write_str("is not a full non-zero commit id of 40 or 64 lowercase hex characters")
             }
+            Rule::OutOfRange => f.write_str("lies outside its range"),
         }
     }
 }

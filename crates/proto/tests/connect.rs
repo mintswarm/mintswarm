@@ -25,17 +25,19 @@ use mintswarm_proto::runner::v1::{
     GoodbyeReason, Harness, HeadPushed, HeadRecorded, Heartbeat, HeartbeatAck, HeldAttempt, Hello,
     HelloAccepted, HelloAck, HelloRejected, HelloRejectionStatus, HelloRepository, InputRef,
     KeepRoundKind, KeepRoundParameters, LandingFactsParameters, Lease, LeaseState, LoadSummary,
-    LocationRole, LocationTarget, MemoryStoreLocation, MemoryStoreTarget, NeedBlobs, NoWork,
-    OpenPullRequestBinding, PermissionChangeDelete, PermissionChangeFile,
-    PermissionChangeParameters, PlaneAttemptState, PlaneHeldAttempt, ProbeResult, ProjectLocation,
-    ProjectRepository, PushBinding, PushParameters, Question, QuestionKind, QuestionOption,
-    QuestionRecommendation, QuestionSetAcknowledgement, QuestionSetOpened, QuestionSetRefusal,
-    QuestionSetRefused, QuestionSetRequest, QuestionSetViolation, QuestionShape, Reauthenticate,
-    Reauthenticated, Resend, RunnerMode, RunnerState, SessionLimits, SessionTimings, SourceRefs,
-    StageJob, StepJob, StepKind, SuspendReason, Telemetry, TrackerBinding, assignment,
-    claim_result, connect_request, connect_response, credential_request, credential_response,
-    credential_target, directive, field_binding, hello_ack, lease_state, permission_change_file,
-    probe_result, question_set_acknowledgement, source_refs, step_job, usage,
+    LocationRole, LocationTarget, MemoryApprovalMode, MemoryAssessed, MemoryAssessmentOutcome,
+    MemoryAssessmentRecorded, MemoryChange, MemoryChangeKind, MemoryProvenance,
+    MemoryStoreLocation, MemoryStoreTarget, NeedBlobs, NoWork, OpenPullRequestBinding,
+    PermissionChangeDelete, PermissionChangeFile, PermissionChangeParameters, PlaneAttemptState,
+    PlaneHeldAttempt, ProbeResult, ProjectLocation, ProjectRepository, PushBinding, PushParameters,
+    Question, QuestionKind, QuestionOption, QuestionRecommendation, QuestionSetAcknowledgement,
+    QuestionSetOpened, QuestionSetRefusal, QuestionSetRefused, QuestionSetRequest,
+    QuestionSetViolation, QuestionShape, Reauthenticate, Reauthenticated, Resend, RunnerMode,
+    RunnerState, SessionLimits, SessionTimings, SourceRefs, StageJob, StepJob, StepKind,
+    SuspendReason, Telemetry, TrackerBinding, Usage, assignment, claim_result, connect_request,
+    connect_response, credential_request, credential_response, credential_target, directive,
+    field_binding, hello_ack, lease_state, memory_provenance, permission_change_file, probe_result,
+    question_set_acknowledgement, source_refs, step_job, usage,
 };
 use prost::Message;
 use std::collections::{BTreeMap, HashMap};
@@ -437,6 +439,7 @@ fn credential_requests() -> Vec<CredentialRequest> {
             commit: "9a".repeat(20),
             expected_remote_head: None,
             changes_bundle_sha256: "bc".repeat(32),
+            memory_change: None,
         }),
         credential_request::Binding::OpenPullRequest(OpenPullRequestBinding {
             head_branch: "mintswarm/467-runner-protos".to_owned(),
@@ -525,6 +528,12 @@ fn directives() -> Vec<Directive> {
         directive::Kind::Upgrade(directive::UpgradeRequired {
             min_protocol_minor: 1,
             detail: "this plane needs minor 1".to_owned(),
+        }),
+        directive::Kind::ProposeMemoryRemoval(directive::ProposeMemoryRemoval {
+            store: Some(MemoryStoreTarget {}),
+            path: "stage/implement/leak.md".to_owned(),
+            text_sha256: "ef".repeat(32),
+            record_id: "0194c1a2-0000-7000-8000-00000000000a".to_owned(),
         }),
     ];
     kinds
@@ -624,7 +633,44 @@ fn request_bodies() -> Vec<connect_request::Body> {
         }),
         connect_request::Body::PermissionRequest(permission_request()),
         connect_request::Body::QuestionSetRequest(question_set_request()),
+        connect_request::Body::MemoryAssessed(memory_assessed()),
     ]
+}
+
+/// A memory change: an add.
+fn memory_change() -> MemoryChange {
+    MemoryChange {
+        kind: MemoryChangeKind::Add.into(),
+        path: "stage/implement/gates.md".to_owned(),
+        text_sha256: "ab".repeat(32),
+    }
+}
+
+/// A whole memory assessment report, of a job's memory.
+fn memory_assessed() -> MemoryAssessed {
+    MemoryAssessed {
+        request_id: "assessed-1".to_owned(),
+        store: Some(MemoryStoreTarget {}),
+        change: Some(memory_change()),
+        provenance: Some(MemoryProvenance {
+            source: Some(memory_provenance::Source::Job(memory_provenance::Job {
+                job_id: "job-7".to_owned(),
+                step: "write_code".to_owned(),
+                pin: "c".repeat(40),
+            })),
+        }),
+        mode: MemoryApprovalMode::Shadow.into(),
+        threshold: 60,
+        hard_triggers: vec!["secret".to_owned()],
+        outcome: MemoryAssessmentOutcome::Drop.into(),
+        definitions_commit: "d".repeat(40),
+        attempt_id: "0194c1a2-0000-7000-8000-00000000000b".to_owned(),
+        usage: Some(Usage {
+            source: "reported".to_owned(),
+            ..Usage::default()
+        }),
+        document_sha256: "cd".repeat(32),
+    }
 }
 
 /// Every plane envelope case, in field-number order.
@@ -703,6 +749,12 @@ fn response_bodies() -> Vec<connect_response::Body> {
                 },
             )),
         }),
+        connect_response::Body::MemoryAssessmentRecorded(MemoryAssessmentRecorded {
+            request_id: "assessed-1".to_owned(),
+            recorded: true,
+            detail: String::new(),
+            record_id: "0194c1a2-0000-7000-8000-00000000000c".to_owned(),
+        }),
     ]
 }
 
@@ -722,6 +774,7 @@ fn request_number(body: &connect_request::Body) -> u8 {
         connect_request::Body::HeadPushed(_) => 12,
         connect_request::Body::PermissionRequest(_) => 13,
         connect_request::Body::QuestionSetRequest(_) => 14,
+        connect_request::Body::MemoryAssessed(_) => 15,
     }
 }
 
@@ -742,6 +795,7 @@ fn response_number(body: &connect_response::Body) -> u8 {
         connect_response::Body::PermissionAcknowledgement(_) => 12,
         connect_response::Body::PermissionAnswered(_) => 13,
         connect_response::Body::QuestionSetAcknowledgement(_) => 14,
+        connect_response::Body::MemoryAssessmentRecorded(_) => 15,
     }
 }
 
@@ -755,7 +809,7 @@ fn first_tag(encoded: &[u8]) -> u8 {
 fn connect_request_cases_have_the_design_numbers() {
     let bodies = request_bodies();
     let numbers: Vec<u8> = bodies.iter().map(request_number).collect();
-    assert_eq!(numbers, [1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14]);
+    assert_eq!(numbers, [1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15]);
     for body in bodies {
         let n = request_number(&body);
         let request = ConnectRequest { body: Some(body) };
@@ -770,7 +824,7 @@ fn connect_request_cases_have_the_design_numbers() {
 fn connect_response_cases_have_the_design_numbers() {
     let bodies = response_bodies();
     let numbers: Vec<u8> = bodies.iter().map(response_number).collect();
-    assert_eq!(numbers, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
+    assert_eq!(numbers, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
     for body in bodies {
         let n = response_number(&body);
         let response = ConnectResponse { body: Some(body) };
@@ -953,7 +1007,7 @@ fn hello_ack_is_a_rejection_or_an_acceptance() {
         (10, 60, 30)
     );
     assert_eq!(held_attempts.len(), 1);
-    assert_eq!(pending_directives.len(), 5);
+    assert_eq!(pending_directives.len(), 6);
     let [
         ProjectRepository {
             repo_key,
@@ -1434,6 +1488,7 @@ fn directive_name(kind: &directive::Kind) -> &'static str {
         directive::Kind::Deliver(_) => "deliver",
         directive::Kind::Drain(_) => "drain",
         directive::Kind::Upgrade(_) => "upgrade",
+        directive::Kind::ProposeMemoryRemoval(_) => "propose_memory_removal",
     }
 }
 
@@ -1446,10 +1501,18 @@ fn directive_has_every_kind() {
         .collect();
     assert_eq!(
         names,
-        ["cancel", "interrupt", "deliver", "drain", "upgrade"]
+        [
+            "cancel",
+            "interrupt",
+            "deliver",
+            "drain",
+            "upgrade",
+            "propose_memory_removal"
+        ]
     );
+    assert_eq!(oneof_cases("mintswarm.runner.v1.Directive", "kind"), names);
     let ids: Vec<&str> = all.iter().map(|d| d.directive_id.as_str()).collect();
-    assert_eq!(ids, ["d-1", "d-2", "d-3", "d-4", "d-5"]);
+    assert_eq!(ids, ["d-1", "d-2", "d-3", "d-4", "d-5", "d-6"]);
     for directive in all {
         let decoded = Directive::decode(directive.encode_to_vec().as_slice()).expect("decodes");
         assert_eq!(decoded, directive);
@@ -1707,15 +1770,22 @@ fn smaller_enums() {
         BlobPurpose::Outbox,
         BlobPurpose::Checkpoint,
         BlobPurpose::Policy,
+        BlobPurpose::MemoryAssessment,
     ] {
         // Wildcard-free: a value added to the enum fails compilation here.
         match purpose {
             BlobPurpose::Unspecified
             | BlobPurpose::Outbox
             | BlobPurpose::Checkpoint
-            | BlobPurpose::Policy => {}
+            | BlobPurpose::Policy
+            | BlobPurpose::MemoryAssessment => {}
         }
     }
+    assert_eq!(
+        BlobPurpose::from_str_name("BLOB_PURPOSE_MEMORY_ASSESSMENT"),
+        Some(BlobPurpose::MemoryAssessment)
+    );
+    assert_eq!(BlobPurpose::MemoryAssessment as i32, 4);
     assert_eq!(
         SuspendReason::from_str_name("SUSPEND_REASON_NEEDS_INPUT"),
         Some(SuspendReason::NeedsInput)
@@ -1966,6 +2036,7 @@ fn credential_messages_carry_the_design_fields() {
         commit,
         expected_remote_head,
         changes_bundle_sha256,
+        memory_change,
     })) = requests.next().expect("a push request").binding
     else {
         panic!("the second request pushes");
@@ -1974,6 +2045,7 @@ fn credential_messages_carry_the_design_fields() {
     assert_eq!(commit.len(), 40);
     assert!(expected_remote_head.is_none());
     assert_eq!(changes_bundle_sha256.len(), 64);
+    assert!(memory_change.is_none());
     let Some(credential_request::Binding::OpenPullRequest(OpenPullRequestBinding {
         head_branch,
         base_branch,
@@ -2421,4 +2493,170 @@ fn question_set_messages_carry_the_contract_fields() {
     let decoded =
         QuestionSetAcknowledgement::decode(refused.encode_to_vec().as_slice()).expect("decodes");
     assert_eq!(decoded, refused);
+}
+
+/// The name, number and type of each field of the message `full_name`, in
+/// field order: a scalar's kind, an enum's or a message's full name, with
+/// `repeated ` before a list.
+fn field_shapes(full_name: &str) -> Vec<(String, u32, String)> {
+    message(full_name.trim_start_matches("mintswarm.runner.v1."))
+        .fields()
+        .map(|field| {
+            let kind = match field.kind() {
+                prost_reflect::Kind::Message(kind) => kind.full_name().to_owned(),
+                prost_reflect::Kind::Enum(kind) => kind.full_name().to_owned(),
+                other => format!("{other:?}").to_ascii_lowercase(),
+            };
+            let kind = if field.is_list() {
+                format!("repeated {kind}")
+            } else {
+                kind
+            };
+            (field.name().to_owned(), field.number(), kind)
+        })
+        .collect()
+}
+
+/// `shapes` as owned strings, for comparing with [`field_shapes`].
+fn shapes(shapes: &[(&str, u32, &str)]) -> Vec<(String, u32, String)> {
+    shapes
+        .iter()
+        .map(|(name, number, kind)| ((*name).to_owned(), *number, (*kind).to_owned()))
+        .collect()
+}
+
+#[test]
+fn memory_messages_carry_the_contract_fields() {
+    assert_eq!(
+        field_shapes("mintswarm.runner.v1.MemoryAssessed"),
+        shapes(&[
+            ("request_id", 1, "string"),
+            ("store", 2, "mintswarm.runner.v1.MemoryStoreTarget"),
+            ("change", 3, "mintswarm.runner.v1.MemoryChange"),
+            ("provenance", 4, "mintswarm.runner.v1.MemoryProvenance"),
+            ("mode", 5, "mintswarm.runner.v1.MemoryApprovalMode"),
+            ("threshold", 6, "int32"),
+            ("hard_triggers", 7, "repeated string"),
+            ("outcome", 8, "mintswarm.runner.v1.MemoryAssessmentOutcome"),
+            ("definitions_commit", 9, "string"),
+            ("attempt_id", 10, "string"),
+            ("usage", 11, "mintswarm.runner.v1.Usage"),
+            ("document_sha256", 12, "string"),
+        ])
+    );
+    assert_eq!(
+        field_shapes("mintswarm.runner.v1.MemoryAssessmentRecorded"),
+        shapes(&[
+            ("request_id", 1, "string"),
+            ("recorded", 2, "bool"),
+            ("detail", 3, "string"),
+            ("record_id", 4, "string"),
+        ])
+    );
+    assert_eq!(
+        field_shapes("mintswarm.runner.v1.Directive.ProposeMemoryRemoval"),
+        shapes(&[
+            ("store", 1, "mintswarm.runner.v1.MemoryStoreTarget"),
+            ("path", 2, "string"),
+            ("text_sha256", 3, "string"),
+            ("record_id", 4, "string"),
+        ])
+    );
+    assert_eq!(
+        field_shapes("mintswarm.runner.v1.MemoryChange"),
+        shapes(&[
+            ("kind", 1, "mintswarm.runner.v1.MemoryChangeKind"),
+            ("path", 2, "string"),
+            ("text_sha256", 3, "string"),
+        ])
+    );
+    assert_eq!(
+        oneof_cases("mintswarm.runner.v1.MemoryProvenance", "source"),
+        ["session", "job", "person"]
+    );
+    assert_eq!(
+        field_shapes("mintswarm.runner.v1.MemoryProvenance"),
+        shapes(&[
+            ("session", 1, "mintswarm.runner.v1.MemoryProvenance.Session"),
+            ("job", 2, "mintswarm.runner.v1.MemoryProvenance.Job"),
+            ("person", 3, "mintswarm.runner.v1.MemoryProvenance.Person"),
+        ])
+    );
+    assert!(fields_of("mintswarm.runner.v1.MemoryProvenance.Session").is_empty());
+    assert_eq!(
+        field_shapes("mintswarm.runner.v1.MemoryProvenance.Job"),
+        shapes(&[
+            ("job_id", 1, "string"),
+            ("step", 2, "string"),
+            ("pin", 3, "string"),
+        ])
+    );
+    assert_eq!(
+        field_shapes("mintswarm.runner.v1.MemoryProvenance.Person"),
+        shapes(&[("login", 1, "string")])
+    );
+    let push = field_shapes("mintswarm.runner.v1.PushBinding");
+    assert_eq!(
+        push.last(),
+        Some(&(
+            "memory_change".to_owned(),
+            5,
+            "mintswarm.runner.v1.MemoryChange".to_owned()
+        ))
+    );
+    let assessed = memory_assessed();
+    let decoded = MemoryAssessed::decode(assessed.encode_to_vec().as_slice()).expect("decodes");
+    assert_eq!(decoded, assessed);
+}
+
+#[test]
+fn memory_enums_have_exactly_their_values() {
+    assert_eq!(
+        enum_values("mintswarm.runner.v1.MemoryChangeKind"),
+        [
+            "MEMORY_CHANGE_KIND_UNSPECIFIED",
+            "MEMORY_CHANGE_KIND_ADD",
+            "MEMORY_CHANGE_KIND_EDIT",
+            "MEMORY_CHANGE_KIND_REMOVE"
+        ]
+    );
+    assert_eq!(
+        enum_values("mintswarm.runner.v1.MemoryApprovalMode"),
+        [
+            "MEMORY_APPROVAL_MODE_UNSPECIFIED",
+            "MEMORY_APPROVAL_MODE_SHADOW",
+            "MEMORY_APPROVAL_MODE_JUDGED"
+        ]
+    );
+    assert_eq!(
+        enum_values("mintswarm.runner.v1.MemoryAssessmentOutcome"),
+        [
+            "MEMORY_ASSESSMENT_OUTCOME_UNSPECIFIED",
+            "MEMORY_ASSESSMENT_OUTCOME_PASS",
+            "MEMORY_ASSESSMENT_OUTCOME_DROP"
+        ]
+    );
+    assert_eq!(
+        enum_values("mintswarm.runner.v1.BlobPurpose")
+            .last()
+            .map(String::as_str),
+        Some("BLOB_PURPOSE_MEMORY_ASSESSMENT")
+    );
+}
+
+#[test]
+fn a_memory_store_push_binding_carries_its_memory_change() {
+    let binding = PushBinding {
+        branch: "mintswarm-memory-change/gates".to_owned(),
+        commit: "e".repeat(40),
+        expected_remote_head: None,
+        changes_bundle_sha256: "12".repeat(32),
+        memory_change: Some(memory_change()),
+    };
+    let decoded = PushBinding::decode(binding.encode_to_vec().as_slice()).expect("decodes");
+    assert_eq!(decoded, binding);
+    let change = decoded.memory_change.expect("the change");
+    assert_eq!(change.kind(), MemoryChangeKind::Add);
+    assert_eq!(change.path, "stage/implement/gates.md");
+    assert_eq!(change.text_sha256.len(), 64);
 }

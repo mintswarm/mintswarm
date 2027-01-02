@@ -49,6 +49,9 @@ message ConnectRequest {
     // Puts a stage's question set to a person: its blocking questions and
     // its assumptions (#926 design §6.1).
     QuestionSetRequest question_set_request = 14;
+    // Reports the memory assessment of one memory change; its document
+    // follows by `PutBlob` (#694 design §8). Planned: #2730 sends it.
+    MemoryAssessed memory_assessed = 15;
   }
 }
 
@@ -93,6 +96,9 @@ message ConnectResponse {
     // Answers a question-set request: the set the plane opened, or why it
     // refused it (#926 design §6.1).
     QuestionSetAcknowledgement question_set_acknowledgement = 14;
+    // Answers a `MemoryAssessed` (#694 design §8). Planned: #2729 records
+    // the report.
+    MemoryAssessmentRecorded memory_assessment_recorded = 15;
   }
 }
 
@@ -882,6 +888,23 @@ message Directive {
     string detail = 2;
   }
 
+  // Asks the runner to propose removing one memory from the memory store
+  // that the plane found leaking a secret: the runner assesses the removal
+  // with `AssessMemory` and pushes it as a memory change (#694 design §13).
+  // Planned: #2733 issues it.
+  message ProposeMemoryRemoval {
+    // The memory store the memory is in.
+    MemoryStoreTarget store = 1;
+    // The memory's path in the store.
+    string path = 2;
+    // The memory change subject: the lowercase hex sha256 of the memory's
+    // text at the store's head.
+    string text_sha256 = 3;
+    // The id of the plane's record the removal is for; the plane keys its
+    // retries on it.
+    string record_id = 4;
+  }
+
   // The plane's id for the directive, stable across resends.
   string directive_id = 1;
 
@@ -897,6 +920,8 @@ message Directive {
     Drain drain = 5;
     // Requires the runner to upgrade.
     UpgradeRequired upgrade = 6;
+    // Asks the runner to propose removing a memory from the memory store.
+    ProposeMemoryRemoval propose_memory_removal = 7;
   }
 }
 
@@ -1014,7 +1039,8 @@ message FetchBinding {}
 // `.github/workflows/` at `commit` differs from the bundle's prerequisites or
 // from `expected_remote_head`. Without a fence, for the memory store, and in
 // development mode, no bundle is read and the push gets `contents: write`
-// only.
+// only. A push to the memory store names its memory change in
+// `memory_change`.
 message PushBinding {
   // The job branch to push.
   string branch = 1;
@@ -1027,6 +1053,37 @@ message PushBinding {
   // already acknowledged by the plane. The record must be the project's, put
   // by the fenced attempt, with its ref at `branch` and its commit `commit`.
   string changes_bundle_sha256 = 4;
+  // The memory change the push carries, for a push to the memory store, and
+  // never set for another target. The receive checks do not require it;
+  // planned: #2730 fills it, and #2731's push guard grants a memory store
+  // push only for a change whose latest memory assessment record allows it.
+  MemoryChange memory_change = 5;
+}
+
+// What a memory change does to its path in the memory store.
+enum MemoryChangeKind {
+  // Not set; never sent.
+  MEMORY_CHANGE_KIND_UNSPECIFIED = 0;
+  // Adds a new memory file.
+  MEMORY_CHANGE_KIND_ADD = 1;
+  // Gives an existing path a new text.
+  MEMORY_CHANGE_KIND_EDIT = 2;
+  // Deletes an existing path.
+  MEMORY_CHANGE_KIND_REMOVE = 3;
+}
+
+// One memory change: one change proposed to the memory store, touching one
+// path. Its kind, path and subject key the plane's memory assessment records
+// and the memory push guard.
+message MemoryChange {
+  // What the change does.
+  MemoryChangeKind kind = 1;
+  // The path it touches, relative to the store's root.
+  string path = 2;
+  // The memory change subject: the lowercase hex sha256 of the new text for
+  // an add or an edit, and of the removed file's text at the base for a
+  // remove.
+  string text_sha256 = 3;
 }
 
 // The open-pull-request intention: a pull request from a head branch into a
@@ -1125,6 +1182,107 @@ message HeadRecorded {
   bool recorded = 2;
   // A human-readable explanation when the plane did not record it.
   string detail = 3;
+}
+
+// Who proposed a memory: its provenance, as the memory's file records it.
+message MemoryProvenance {
+  // A memory saved from a person's own session, unbound to a job.
+  message Session {}
+
+  // A memory saved by a job's stage.
+  message Job {
+    // The job's id.
+    string job_id = 1;
+    // The job's step.
+    string step = 2;
+    // The full commit id the job is pinned to.
+    string pin = 3;
+  }
+
+  // A memory a person proposed through a pull request of their own.
+  message Person {
+    // The person's login on the hosting service.
+    string login = 1;
+  }
+
+  // Which provenance.
+  oneof source {
+    // From a session.
+    Session session = 1;
+    // From a job.
+    Job job = 2;
+    // From a person.
+    Person person = 3;
+  }
+}
+
+// The approval mode a memory assessment was decided under, as
+// `approval.memory.mode` gave it.
+enum MemoryApprovalMode {
+  // Not set; never sent.
+  MEMORY_APPROVAL_MODE_UNSPECIFIED = 0;
+  // Shadow: the outcome is recorded and a person still decides.
+  MEMORY_APPROVAL_MODE_SHADOW = 1;
+  // Judged: the outcome decides whether the change lands.
+  MEMORY_APPROVAL_MODE_JUDGED = 2;
+}
+
+// What the runner decided for a memory change from its assessment.
+enum MemoryAssessmentOutcome {
+  // Not set; never sent.
+  MEMORY_ASSESSMENT_OUTCOME_UNSPECIFIED = 0;
+  // The change passes: it may land.
+  MEMORY_ASSESSMENT_OUTCOME_PASS = 1;
+  // The change is dropped: it does not land.
+  MEMORY_ASSESSMENT_OUTCOME_DROP = 2;
+}
+
+// The memory assessment of one memory change, reported by the runner that
+// ran it (#694 design §8). The assessment document follows by `PutBlob` with
+// the purpose `BLOB_PURPOSE_MEMORY_ASSESSMENT` and no fence. The plane
+// answers it with a `MemoryAssessmentRecorded`.
+message MemoryAssessed {
+  // The runner's id for this report, unique within the stream; the answer
+  // echoes it.
+  string request_id = 1;
+  // The memory store the change is for.
+  MemoryStoreTarget store = 2;
+  // The change assessed: its kind, path and subject.
+  MemoryChange change = 3;
+  // Who proposed the change.
+  MemoryProvenance provenance = 4;
+  // The approval mode read when the outcome was decided.
+  MemoryApprovalMode mode = 5;
+  // The threshold read when the outcome was decided, from -100 to 100, the
+  // range of the assessment's score.
+  int32 threshold = 6;
+  // The hard triggers the assessment names, each on one line.
+  repeated string hard_triggers = 7;
+  // The change's outcome: pass or drop, inverted for a remove.
+  MemoryAssessmentOutcome outcome = 8;
+  // The full commit id of the definitions the assessment ran with.
+  string definitions_commit = 9;
+  // The id of the local-only attempt that ran the assessment, a UUIDv7.
+  string attempt_id = 10;
+  // The attempt's usage, which no link event carries for a local-only
+  // attempt.
+  Usage usage = 11;
+  // The lowercase hex sha256 of the assessment document, the blob that
+  // follows.
+  string document_sha256 = 12;
+}
+
+// Answers a `MemoryAssessed`.
+message MemoryAssessmentRecorded {
+  // The report's `request_id`.
+  string request_id = 1;
+  // Whether the plane recorded the report.
+  bool recorded = 2;
+  // A human-readable explanation when the plane did not record it.
+  string detail = 3;
+  // The id of the plane's memory assessment record, set exactly when
+  // `recorded` is true.
+  string record_id = 4;
 }
 
 // A stage's question set, sent by the runner for a person to answer its

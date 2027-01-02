@@ -373,6 +373,7 @@ impl Inner {
             changes_bundle_sha256: sha256_hex(commit.as_bytes()),
             commit,
             expected_remote_head,
+            memory_change: None,
         };
         let request = CredentialRequest {
             request_id: request_id.clone(),

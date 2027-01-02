@@ -19,14 +19,16 @@ use crate::runner::v1::{
     Credential, CredentialDenialReason, CredentialRequest, CredentialResponse, Directive,
     DirectiveDisposition, GateResult, GetBlobRequest, GetBlobResponse, GoAwayReason, GoodbyeReason,
     Harness, HeldAttempt, Hello, HelloAccepted, HelloAck, HelloRejected, HelloRejectionStatus,
-    InputRef, KeepRoundKind, LocationRole, MemoryStoreLocation, PlaneAttemptState, ProbeResult,
-    ProjectLocation, ProjectRepository, PutBlobRequest, PutBlobResponse,
-    QuestionSetAcknowledgement, QuestionSetRefusal, QuestionSetRequest, RegisterRequest,
-    RegisterResponse, RunnerEvent, RunnerMode, RunnerState, StageJob, StatBlobsRequest,
-    StatBlobsResponse, StepJob, StepKind, SuspendReason, assignment, claim_result, connect_request,
-    connect_response, credential_request, credential_response, credential_target, directive,
-    get_blob_response, hello_ack, lease_state, permission_change_file, probe_result, progress,
-    put_blob_request, question_set_acknowledgement, runner_event, step_job,
+    InputRef, KeepRoundKind, LocationRole, MemoryApprovalMode, MemoryAssessed,
+    MemoryAssessmentOutcome, MemoryChange, MemoryChangeKind, MemoryProvenance, MemoryStoreLocation,
+    PlaneAttemptState, ProbeResult, ProjectLocation, ProjectRepository, PutBlobRequest,
+    PutBlobResponse, QuestionSetAcknowledgement, QuestionSetRefusal, QuestionSetRequest,
+    RegisterRequest, RegisterResponse, RunnerEvent, RunnerMode, RunnerState, StageJob,
+    StatBlobsRequest, StatBlobsResponse, StepJob, StepKind, SuspendReason, assignment,
+    claim_result, connect_request, connect_response, credential_request, credential_response,
+    credential_target, directive, get_blob_response, hello_ack, lease_state, memory_provenance,
+    permission_change_file, probe_result, progress, put_blob_request, question_set_acknowledgement,
+    runner_event, step_job,
 };
 
 /// Implements [`Receive`] for `$message` through `$check`, which checks a
@@ -181,6 +183,61 @@ fn connect_request(at: &At<'_>, m: &ConnectRequest) -> Checked {
         Body::QuestionSetRequest(request) => {
             question_set_request(&at.child("body.question_set_request"), request)
         }
+        Body::MemoryAssessed(assessed) => {
+            memory_assessed(&at.child("body.memory_assessed"), assessed)
+        }
+    }
+}
+
+/// The range of a memory assessment's score, which a `MemoryAssessed`
+/// threshold shares.
+const MEMORY_SCORE_RANGE: std::ops::RangeInclusive<i32> = -100..=100;
+
+/// A memory assessment report: its request and attempt ids, the store, a
+/// whole memory change and provenance, the mode, a threshold within the
+/// score's range, the outcome, the hard triggers as text, the definitions
+/// commit and the document's sha256. Its usage is free.
+fn memory_assessed(at: &At<'_>, m: &MemoryAssessed) -> Checked {
+    at.id("request_id", &m.request_id)?;
+    at.present("store", &m.store)?;
+    memory_change(&at.child("change"), at.present("change", &m.change)?)?;
+    memory_provenance(
+        &at.child("provenance"),
+        at.present("provenance", &m.provenance)?,
+    )?;
+    at.required::<MemoryApprovalMode>("mode", m.mode)?;
+    if !MEMORY_SCORE_RANGE.contains(&m.threshold) {
+        return Err(at.fail("threshold", Rule::OutOfRange));
+    }
+    for (index, trigger) in m.hard_triggers.iter().enumerate() {
+        at.item("hard_triggers", index).text("", trigger)?;
+    }
+    at.required::<MemoryAssessmentOutcome>("outcome", m.outcome)?;
+    at.commit("definitions_commit", &m.definitions_commit)?;
+    at.id("attempt_id", &m.attempt_id)?;
+    at.sha256("document_sha256", &m.document_sha256)
+}
+
+/// A memory change: a known kind, a path and the subject's sha256.
+fn memory_change(at: &At<'_>, m: &MemoryChange) -> Checked {
+    at.required::<MemoryChangeKind>("kind", m.kind)?;
+    at.text("path", &m.path)?;
+    at.sha256("text_sha256", &m.text_sha256)
+}
+
+/// A memory provenance: one source, a job's with its id, step and pinned
+/// commit, and a person's with a login.
+fn memory_provenance(at: &At<'_>, m: &MemoryProvenance) -> Checked {
+    use memory_provenance::Source;
+    match at.present("source", &m.source)? {
+        Source::Session(_) => Ok(()),
+        Source::Job(job) => {
+            let at = at.child("source.job");
+            at.id("job_id", &job.job_id)?;
+            at.text("step", &job.step)?;
+            at.commit("pin", &job.pin)
+        }
+        Source::Person(person) => at.child("source.person").text("login", &person.login),
     }
 }
 
@@ -493,7 +550,8 @@ fn credential_request(at: &At<'_>, m: &CredentialRequest) -> Checked {
     at.id("request_id", &m.request_id)?;
     let target = at.present("target", &m.target)?;
     let target_at = at.child("target");
-    match target_at.present("place", &target.place)? {
+    let place = target_at.present("place", &target.place)?;
+    match place {
         credential_target::Place::RepoKey(key) => {
             target_at.child("place").repo_key("repo_key", key)?;
         }
@@ -519,7 +577,16 @@ fn credential_request(at: &At<'_>, m: &CredentialRequest) -> Checked {
             if let Some(head) = &push.expected_remote_head {
                 at.commit("expected_remote_head", head)?;
             }
-            at.sha256("changes_bundle_sha256", &push.changes_bundle_sha256)
+            at.sha256("changes_bundle_sha256", &push.changes_bundle_sha256)?;
+            // Only a memory store push carries a memory change, and none is
+            // required of it: the push guard refuses the credential.
+            match (&push.memory_change, place) {
+                (None, _) => Ok(()),
+                (Some(change), credential_target::Place::MemoryStore(_)) => {
+                    memory_change(&at.child("memory_change"), change)
+                }
+                (Some(_), _) => Err(at.fail("memory_change", Rule::Exclusive)),
+            }
         }
         Binding::OpenPullRequest(open) => {
             let at = at.child("binding.open_pull_request");
@@ -659,6 +726,17 @@ fn connect_response(at: &At<'_>, m: &ConnectResponse) -> Checked {
         Body::HeadRecorded(recorded) => at
             .child("body.head_recorded")
             .id("request_id", &recorded.request_id),
+        Body::MemoryAssessmentRecorded(recorded) => {
+            let at = at.child("body.memory_assessment_recorded");
+            at.id("request_id", &recorded.request_id)?;
+            if recorded.recorded {
+                at.id("record_id", &recorded.record_id)
+            } else if recorded.record_id.is_empty() {
+                Ok(())
+            } else {
+                Err(at.fail("record_id", Rule::Exclusive))
+            }
+        }
         Body::PermissionAcknowledgement(acknowledgement) => permission_acknowledgement(
             &at.child("body.permission_acknowledgement"),
             acknowledgement,
@@ -1042,6 +1120,13 @@ fn directive(at: &At<'_>, m: &Directive) -> Checked {
             at.id("attempt_id", &deliver.attempt_id)?;
             at.non_zero("lease_epoch", deliver.lease_epoch)?;
             at.text("message", &deliver.message)
+        }
+        Kind::ProposeMemoryRemoval(removal) => {
+            let at = at.child("kind.propose_memory_removal");
+            at.present("store", &removal.store)?;
+            at.text("path", &removal.path)?;
+            at.sha256("text_sha256", &removal.text_sha256)?;
+            at.id("record_id", &removal.record_id)
         }
         // A drain's deadline is optional: "if at all".
         Kind::Drain(_) | Kind::Upgrade(_) => Ok(()),
