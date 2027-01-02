@@ -1344,8 +1344,10 @@ terms:
   - term: "approval knob"
     definition: >-
       A named entry under approval in the factory settings that holds exactly an approval mode
-      and a confidence threshold, which built-in call sites read through
-      $setting.approval.<knob> and the keeper's judged landing reads as approval.landing.
+      and a confidence threshold. Built-in call sites read a knob through
+      $setting.approval.<knob>, the keeper's judged landing reads approval.landing, and the
+      runner reads approval.memory itself, whose mode is only shadow or judged and which reads
+      as judged at 25 when absent.
     kind: "project"
     see: ["approval mode", "factory settings"]
     refs: ["docs/architecture/pipelines.md#load-time-parameters"]
