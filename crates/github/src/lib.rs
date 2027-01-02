@@ -7,10 +7,15 @@
 //! [`SecretBytes`], with the App id as the JWT's issuer. [`BotIdentity`] resolves the bee's bot
 //! login and noreply e-mail from its role config, without its key or a token. [`EnvoyConfig`] is
 //! the envoy's key-less role config, which the device flow's client id comes from.
-//! [`convert_manifest`] converts a manifest flow's code into the created App's identifiers and
-//! secrets, once and with no credential. [`read_hook_config`] and [`update_hook_config`] read and
-//! change an App's own webhook configuration with its JWT, once each, with no retry.
-//! [`FieldClient`]
+//! [`convert_manifest`] converts a manifest flow's code into the created App's identifiers,
+//! secrets, permissions and events, once and with no credential; [`public_app`] tells whether a
+//! public App holds a slug, [`authenticated_app`] reads an App's own record under a JWT its
+//! client id issues, and [`set_webhook_secret`] sets only its webhook secret, each once.
+//! [`read_hook_config`] and [`update_hook_config`] read and change an App's own webhook
+//! configuration with its JWT, once each, with no retry. [`app_creation`] is the one model of
+//! the manifest flow's creation steps: each step's report, done, waiting or failed, with its
+//! reason, what exists on GitHub and here, and the next safe action, in the same words for every
+//! tool that creates or recovers an App. [`FieldClient`]
 //! and [`GitHubFieldCatalogue`] read and write a role's issue field or labels with a token their
 //! caller passes in, and [`FieldPass::read_named`] reads any field's raw value by its name.
 //! [`IssueFieldWrites`] creates an organisation's issue fields and adds options to them with the
@@ -179,7 +184,8 @@
 //! a call whose retries run out ends in [`Exhausted`]. The exceptions are
 //! [`UserTokenClient`]'s grant revocation, sent once with the App's client credentials, since
 //! a single-use credential must not be sent again, and the host commands' one-shot calls,
-//! [`convert_manifest`] and the hook-config calls.
+//! [`convert_manifest`], [`public_app`], [`authenticated_app`], [`set_webhook_secret`],
+//! [`read_hook_config`] and [`update_hook_config`].
 //!
 //! A [`Meter`] counts the requests of the work run in its scope and keeps the quota GitHub says is
 //! left, per resource, as [`Metered`].
@@ -194,6 +200,7 @@
 //! memory chain's REST calls, the device flow and git.
 
 mod admin;
+pub mod app_creation;
 mod app_hook;
 mod app_manifest;
 mod assignees;
@@ -260,7 +267,9 @@ pub use app_hook::{
     update_hook_config,
 };
 pub use app_manifest::{
-    AppOwner, CONVERSION_ENDPOINT, ConversionError, ConvertedApp, ManifestCode, convert_manifest,
+    APP_ENDPOINT, AppCallError, AppOwner, AppPermissions, AuthenticatedApp, CONVERSION_ENDPOINT,
+    ConversionError, ConvertedApp, Grants, ManifestCode, PUBLIC_APP_ENDPOINT, PublicApp,
+    authenticated_app, convert_manifest, public_app, set_webhook_secret,
 };
 pub use assignees::{AssignedEvent, releasable};
 pub use branch_protection::{

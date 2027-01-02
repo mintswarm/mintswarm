@@ -20,35 +20,67 @@
 #       output then ends with a use: line naming MSW_REPO and the role's config
 #       variable for the shell scripts, and --repo OWNER/NAME for
 #       mintswarm-server and the runner tools.
-#       Before anything is shown it checks the manifest (a plain name, public
-#       false, redirect_url http://127.0.0.1:PORT/ with PORT from 1024 to
-#       65535), that the role's config does not exist yet and is not another
-#       role's, that MSW_MANIFEST_TIMEOUT (seconds, default 600) is valid and,
-#       for the bee and the keeper, that a key store is available. It then writes
+#       Every step prints its report (done, waiting or failed; a failure
+#       names the reason, what exists on GitHub and here, and the next safe
+#       action), from the step-report model mintswarm-server setup apps
+#       renders too: mintswarm-server setup app-report STEP STATE prints it.
+#       That binary is $MSW_SERVER_BIN, else $MSW_BIN_DIR/mintswarm-server
+#       (refused when it is not an executable file), else mintswarm-server
+#       built at origin/<work branch> by runner-at-base.sh --server, run from
+#       the repository root. Done and waiting reports go to stdout, failed ones
+#       to stderr. The first report, manifest, comes before the page for every
+#       role: a reporter that cannot run there stops create with exit 2 and one
+#       line naming it.
+#       The role, the config path and MSW_MANIFEST_TIMEOUT are refused with
+#       their own lines: the role's config must not exist yet and must not be
+#       another role's, and MSW_MANIFEST_TIMEOUT (seconds, default 600) must be
+#       valid. Before anything is shown it then checks the manifest with
+#       mintswarm-server setup app-fields manifest, the Rust check (a name of at
+#       most 34 letters, digits and -, absolute URLs, public false, redirect_url
+#       http://127.0.0.1:PORT/ with PORT from 1024 to 65535; manifest invalid,
+#       exit 2, names each field as that check gives it), for the bee
+#       and the keeper that a key store is available, and, with GET
+#       /apps/NAME and no credential, that no public App holds the name (name
+#       taken, exit 2; a private App cannot be seen). It then writes
 #       ~/.config/mintswarm/create-NAME.html (removed on exit), which posts the
 #       manifest to GitHub with a random state, and starts manifest-listener.py
-#       on 127.0.0.1:PORT. Once the listener says it is listening, open the page
-#       it names in a browser signed in as an owner of the organisation. The
+#       on 127.0.0.1:PORT; the port is checked first (manifest-listener.py
+#       --check-port), before the page is shown, and a port it cannot bind
+#       (exit 3) is page not-served, exit 2, with nothing created. The
+#       envoy's permissions report says only its key-less config is stored. Once the listener says it is
+#       listening, open the page it names in a browser signed in as an owner of
+#       the organisation. The
 #       listener takes the first redirect whose state matches and hands the code over on a pipe; curl
-#       exchanges it for the App's credentials, reading the URL from its stdin
-#       (-K -). The App must come back with the manifest's name as slug and
-#       the organisation as owner, or nothing is stored. For the bee and the
+#       exchanges it, once, for the App's credentials, reading the URL from its
+#       stdin (-K -): a code is never sent again, and a 404 (conversion spent),
+#       another status (refused) or no answer (unreachable) stores nothing. The
+#       App must come back with the manifest's name as slug and the
+#       organisation as owner, or nothing is stored. An App GitHub created but
+#       whose credentials were not stored is deleted at its settings page and
+#       created again, as each failed report's next step says. For the bee and the
 #       keeper, the private key goes
 #       first to the App's own key-store item (key-store.sh put:
 #       $MSW_KEY_STORE, or the first available), without per-use
 #       confirmation. Then the App's bot user id is looked up as bot-id does,
 #       and then the public identifiers are written to the role's config, with
 #       key_confirm none and the id as bot_user_id. When the lookup fails, the
-#       config is written without bot_user_id, create warns and prints the
-#       bot-id command to run next, and still exits 0, since the key and the
-#       config are stored and usable. The client secret and webhook secret are
+#       config is written without bot_user_id, create reports bot-user
+#       not-found with the bot-id command to run next, and still exits 0, since
+#       the key and the config are stored and usable. Permissions or events
+#       GitHub created other than the manifest's are reported as permissions
+#       differ, naming each as setup app-fields differences compares them from
+#       the answer's permissions and events alone, or as permissions
+#       uncompared when the answer lists them in another shape; create still
+#       exits 0. A stop after the page
+#       prints the current step's stopped report. The client secret and webhook secret are
 #       discarded. For the envoy, no key store is checked or touched and no bot
 #       user is looked up: the private key, client secret and webhook secret
 #       are discarded unread (the key stays registered on the App, held by
 #       nobody), the config gets app_id, slug and client_id only,
 #       as envoy writes it, and create prints the steps that follow (enabling
 #       Device Flow, installing the App). When that config cannot be written,
-#       create names the envoy command that writes it for the App it made.
+#       its settings write-failed report names the envoy command that writes it
+#       for the App it made.
 #   store-credentials.sh bot-id
 #       Record the bot user id of the App whose config $MSW_APP_CONFIG names
 #       (default ~/.config/mintswarm/bee-app.json) as bot_user_id in that
@@ -159,79 +191,133 @@ canon() {  # canon PATH: PATH with its existing directories resolved, for compar
 
 KEY_FINGERPRINT=""
 KEY_PUT=""  # after a successful put: the command that deletes the item again
-import_key() {  # import_key SERVICE CLIENT_ID PEM STORE LABEL; sets KEY_FINGERPRINT
+IMPORT_ERROR=""
+import_key() {  # import_key SERVICE CLIENT_ID PEM STORE LABEL; sets KEY_FINGERPRINT, or returns 1 with IMPORT_ERROR
   local service="$1" client_id="$2" pem="$3" store="$4" label="$5" stored
+  IMPORT_ERROR=""
   check_word "keychain service" "$service"
   check_word "client id" "$client_id"
   printf '%s\n' "$pem" | openssl pkey -passin pass: -noout 2>/dev/null \
-    || msw_die "not an unencrypted private key"
+    || { IMPORT_ERROR="not an unencrypted private key"; return 1; }
   KEY_FINGERPRINT="$(printf '%s\n' "$pem" | fingerprint)"
   printf '%s\n' "$pem" | MSW_KEY_STORE="$store" "$MSW_HERE/key-store.sh" put "$service" "$client_id" "$label" \
-    || msw_die "storing the key in the $store key store failed"
+    || { IMPORT_ERROR="storing the key in the $store key store failed"; return 1; }
   KEY_PUT="MSW_KEY_STORE=$store $MSW_HERE/key-store.sh delete $service $client_id"
   stored="$(MSW_KEY_STORE="$store" "$MSW_HERE/key-store.sh" get "$service" "$client_id" | fingerprint)" \
-    || msw_die "reading the key back from the $store key store failed"
+    || { IMPORT_ERROR="reading the key back from the $store key store failed"; return 1; }
   [ "$stored" = "$KEY_FINGERPRINT" ] \
-    || msw_die "the key in the $store key store does not match the one stored"
+    || { IMPORT_ERROR="the key in the $store key store does not match the one stored"; return 1; }
+}
+
+# --- the step reports ---------------------------------------------------------
+
+# Every report create prints comes from mintswarm-server setup app-report, the
+# step-report model setup apps renders too, found as msw_reporter says.
+REPORT_NAME=""      # the App's name, every report's --name
+REPORTER_BIN=""     # the mintswarm-server that prints the reports, or empty for runner-at-base.sh
+REPORTER_WORK=""    # with runner-at-base.sh: the work branch it builds at
+REPORTER_TRIED=""   # what msw_report runs, for its failure line
+REPORTED=0          # set once a report has been printed
+msw_reporter() {  # msw_reporter: finds the reporter: $MSW_SERVER_BIN, $MSW_BIN_DIR/mintswarm-server, or runner-at-base.sh --server
+  if [ -n "${MSW_SERVER_BIN:-}" ]; then
+    REPORTER_BIN="$MSW_SERVER_BIN"
+    REPORTER_TRIED="$MSW_SERVER_BIN"
+  elif [ -n "${MSW_BIN_DIR:-}" ]; then
+    REPORTER_BIN="$MSW_BIN_DIR/mintswarm-server"
+    REPORTER_TRIED="$REPORTER_BIN"
+    if ! { [ -f "$REPORTER_BIN" ] && [ -x "$REPORTER_BIN" ]; }; then
+      printf '%s\n' "store-credentials.sh: cannot print the step reports: $REPORTER_BIN is not an executable file" >&2
+      exit 2
+    fi
+  else
+    REPORTER_WORK="$(msw_work_branch)" || exit 2
+    REPORTER_TRIED="runner-at-base.sh --server --head origin/$REPORTER_WORK"
+  fi
+}
+
+report_run() {  # report_run ARGS...: mintswarm-server ARGS, through the reporter msw_reporter found
+  if [ -n "$REPORTER_BIN" ]; then
+    "$REPORTER_BIN" "$@"
+  else
+    (cd "$MSW_HERE/../../.." && bash .mintswarm/dogfood/runner-at-base.sh --server --head "origin/$REPORTER_WORK" "$@")
+  fi
+}
+
+reporter_failed() {  # reporter_failed STEP SUBCOMMAND RC: the reporter's failure; before any report, exit 2
+  if [ "$REPORTED" = 0 ]; then
+    printf '%s\n' "store-credentials.sh: cannot print the step reports: $REPORTER_TRIED setup $2 exited $3; nothing was created" >&2
+    exit 2
+  fi
+  printf '%s\n' "store-credentials.sh: the $1 report could not be printed: setup $2 exited $3" >&2
+}
+
+msw_report() {  # msw_report STEP STATE [FACTS...]: STEP's report, done and waiting on stdout, failed on stderr
+  local step="$1" state="$2" out rc=0
+  shift 2
+  out="$(report_run setup app-report "$step" "$state" --name "$REPORT_NAME" --owner "$MSW_REPO_OWNER" "$@" </dev/null)" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    reporter_failed "$step" app-report "$rc"
+    return 0
+  fi
+  REPORTED=1
+  case "$state" in
+    done|waiting) printf '%s\n' "$out" ;;
+    *) printf '%s\n' "$out" >&2 ;;
+  esac
 }
 
 # --- create ------------------------------------------------------------------
 
 PAGE=""
-PENDING=""  # set while an App exists on GitHub and create has not finished
-CREATE_ROLE=""
-ENVOY_RECOVERY=""  # for the envoy, once its App is known: the envoy command that writes its config
+PENDING=""  # set while an App may exist on GitHub and create has not finished
+STEP=""     # the step create is at, whose stopped report on_exit prints while PENDING is set
+STEP_FACTS=()
 FROM_MANIFESTS=""  # set by create ROLE --manifests DIR
+at_step() {  # at_step STEP [FACTS...]: create is at STEP, with the facts its stopped report needs
+  STEP="$1"
+  shift
+  STEP_FACTS=("$@")
+}
+fail_step() {  # fail_step CODE STEP OUTCOME [FACTS...]: STEP's failed report, then exit CODE
+  local code="$1"
+  shift
+  PENDING=""
+  msw_report "$@"
+  exit "$code"
+}
 on_exit() {
   if [ -n "$PAGE" ]; then rm -f "$PAGE"; fi
   [ -n "$PENDING" ] || return 0
-  if [ "$CREATE_ROLE" = envoy ]; then
-    if [ -n "$ENVOY_RECOVERY" ]; then
-      printf '%s\n' "store-credentials.sh: $PENDING exists on GitHub, but its config was not written." >&2
-      printf '%s\n' "store-credentials.sh: keep the App: fix the config path, then write its config with: $ENVOY_RECOVERY" >&2
-    else
-      printf '%s\n' "store-credentials.sh: $PENDING may exist on GitHub, but its config was not written." >&2
-      printf '%s\n' "store-credentials.sh: delete it (organisation settings, GitHub Apps) and run create again." >&2
-    fi
-  elif [ -n "$KEY_PUT" ]; then
-    printf '%s\n' "store-credentials.sh: $PENDING exists on GitHub and its key is in the key store, but create did not finish." >&2
-    printf '%s\n' "store-credentials.sh: delete the App (organisation settings, GitHub Apps) and the key ($KEY_PUT), then run create again." >&2
-  else
-    printf '%s\n' "store-credentials.sh: $PENDING exists on GitHub, but its key was not stored." >&2
-    printf '%s\n' "store-credentials.sh: delete it (organisation settings, GitHub Apps) and run create again." >&2
-  fi
+  PENDING=""
+  case "$STEP" in
+    redirect) msw_report redirect no-redirect ${STEP_FACTS[@]+"${STEP_FACTS[@]}"} ;;
+    key-store)
+      if [ -n "$KEY_PUT" ]; then
+        msw_report key-store stopped ${STEP_FACTS[@]+"${STEP_FACTS[@]}"} --cleanup "$KEY_PUT"
+      else
+        msw_report key-store stopped ${STEP_FACTS[@]+"${STEP_FACTS[@]}"}
+      fi ;;
+    *) msw_report "$STEP" stopped ${STEP_FACTS[@]+"${STEP_FACTS[@]}"} ;;
+  esac
 }
 
 create() {
   local role="$1" manifest="$2"
-  local name redirect port cfg other timeout state compact service label
-  local code conv id slug owner client_id pem perms_ok events_ok store owner_ok
+  local name redirect port cfg other timeout state compact service label status field
+  local code conv id slug owner client_id pem differ differ_rc store owner_ok recover rc fields
+  local -a facts
 
   # Everything that can fail before GitHub is involved fails here.
   case "$role" in
     bee|keeper|envoy) msw_app_profile "$role" ;;
     *) msw_die "no profile for the role '$role' (known: bee, keeper, envoy)" ;;
   esac
-  CREATE_ROLE="$role"
   [ -f "$manifest" ] || msw_die "no such manifest: $manifest"
   jq -e 'type == "object"' "$manifest" >/dev/null 2>&1 || msw_die "$manifest is not a JSON object"
+  # Absolute, since the reporter may run from the repository root (runner-at-base.sh --server).
+  manifest="$(cd "$(dirname "$manifest")" && pwd -P)/$(basename "$manifest")"
+
   name="$(jq -r '.name // empty | strings' "$manifest")"
-  case "$name" in
-    ''|*[!A-Za-z0-9-]*) msw_die "unexpected App name in $manifest: '$name' (a slug: letters, digits and -)" ;;
-  esac
-  service="$name-private-key"
-  label="$(key_label "$name")"
-  redirect="$(jq -r '.redirect_url // empty | strings' "$manifest")"
-  case "$redirect" in
-    http://127.0.0.1:*/) port="${redirect#http://127.0.0.1:}"; port="${port%/}" ;;
-    *) msw_die "redirect_url in $manifest must be http://127.0.0.1:PORT/" ;;
-  esac
-  case "$port" in
-    ''|0*|*[!0-9]*) msw_die "redirect_url in $manifest must be http://127.0.0.1:PORT/" ;;
-  esac
-  { [ "${#port}" -le 5 ] && [ "$port" -ge 1024 ] && [ "$port" -le 65535 ]; } \
-    || msw_die "the redirect port in $manifest must be from 1024 to 65535"
-  jq -e '.public == false' "$manifest" >/dev/null || msw_die "$manifest must say \"public\": false"
 
   cfg="$MSW_PROFILE_CONFIG"
   case "$role" in
@@ -255,21 +341,63 @@ create() {
     ''|0*|*[!0-9]*) msw_die "MSW_MANIFEST_TIMEOUT must be a whole number of seconds above 0" ;;
   esac
 
+  # The manifest step, before the page and before any code exists: its fields come from the
+  # Rust check (setup app-fields manifest), and a reporter that cannot run stops create here.
+  REPORT_NAME="${name:-$(basename "$manifest" .json)}"
+  msw_reporter
+  rc=0
+  fields="$(report_run setup app-fields manifest "$manifest" </dev/null)" || rc=$?
+  [ "$rc" = 0 ] || reporter_failed manifest app-fields "$rc"
+  if [ -n "$fields" ]; then
+    facts=()
+    while [ -n "$fields" ]; do
+      field="${fields%%$'\n'*}"
+      fields="${fields#"$field"}"
+      fields="${fields#$'\n'}"
+      facts+=(--field "$field")
+    done
+    fail_step 2 manifest invalid "${facts[@]}"
+  fi
+  msw_report manifest "done"
+  # The check passed, so redirect_url is http://127.0.0.1:PORT/.
+  redirect="$(jq -r .redirect_url "$manifest")"
+  port="${redirect#http://127.0.0.1:}"
+  port="${port%/}"
+  service="$name-private-key"
+  label="$(key_label "$name")"
+
   # A code works once: fail before asking for one when there is nowhere to keep the key.
   # The envoy has no key, so it needs no key store.
   if [ "$role" != envoy ]; then
-    "$MSW_HERE/key-store.sh" backend >/dev/null || exit 1
+    "$MSW_HERE/key-store.sh" backend >/dev/null \
+      || fail_step 1 key-store unavailable --detail "key-store.sh backend found no key store"
+    msw_report key-store "done"
   fi
+  msw_report settings "done"
+
+  # A public App that holds the name makes GitHub's form refuse it; a private one cannot be seen.
+  status="$(curl -q -sS -o /dev/null -w '%{http_code}' -H "Accept: application/vnd.github+json" \
+    "https://api.github.com/apps/$name" 2>/dev/null)" || status=""
+  case "$status" in
+    200) fail_step 2 name taken ;;
+    [1-9][0-9][0-9]) msw_report name waiting --status "$status" ;;
+    *) msw_report name waiting ;;
+  esac
+
+  # The listener's port, checked before the page is shown, as setup apps binds first.
+  rc=0
+  python3 -I "$MSW_HERE/manifest-listener.py" --check-port "$port" || rc=$?
+  [ "$rc" = 0 ] || fail_step 2 page not-served --detail "cannot listen on 127.0.0.1:$port"
 
   # The page that posts the manifest, with a state held only here and in it.
   state="$(openssl rand -hex 16)"
   case "$state" in
     ????????????????????????????????) ;;
-    *) msw_die "openssl rand gave no state" ;;
+    *) fail_step 2 page not-served --detail "openssl rand gave no state" ;;
   esac
-  case "$state" in *[!0-9a-f]*) msw_die "openssl rand gave no state" ;; esac
+  case "$state" in *[!0-9a-f]*) fail_step 2 page not-served --detail "openssl rand gave no state" ;; esac
   compact="$(jq -c . "$manifest")"
-  mkdir -p "$MSW_CONFIG_DIR"
+  mkdir -p "$MSW_CONFIG_DIR" || fail_step 2 page not-served --detail "cannot create $MSW_CONFIG_DIR"
   PAGE="$MSW_CONFIG_DIR/create-$name.html"
   jq -rn --arg action "https://github.com/organizations/$MSW_REPO_OWNER/settings/apps/new?state=$state" \
          --arg manifest "$compact" --arg name "$name" '
@@ -281,42 +409,65 @@ create() {
     "<p>Sending the manifest to GitHub. If nothing happens, press the button.</p>",
     "<button type=\"submit\">Create \($name | @html) on GitHub</button>",
     "</form>",
-    "<script>document.getElementById(\"f\").submit();</script>"' > "$PAGE"
+    "<script>document.getElementById(\"f\").submit();</script>"' > "$PAGE" \
+    || fail_step 2 page not-served --detail "cannot write the page"
   chmod 600 "$PAGE"
+  msw_report page "done"
+  msw_report form waiting
+  printf '%s\n' "it waits up to $timeout seconds for GitHub's redirect to $redirect"
 
-  printf '%s\n' "creating $name: once the listener says it is listening, open the page it names in a browser"
-  printf '%s\n' "signed in as an owner of the $MSW_REPO_OWNER organisation; it waits up to $timeout seconds for GitHub's redirect to $redirect"
-  code="$(printf '%s\n' "$state" | python3 -I "$MSW_HERE/manifest-listener.py" "$port" "$timeout" "$PAGE")" \
-    || msw_die "no code was received, so no App was converted (if GitHub created $name anyway, delete it and run create again)"
+  # From here GitHub may hold the App: an exit reports the step create is at.
+  PENDING=1
+  at_step redirect
+  rc=0
+  code="$(printf '%s\n' "$state" | python3 -I "$MSW_HERE/manifest-listener.py" "$port" "$timeout" "$PAGE")" || rc=$?
+  case "$rc" in
+    0) ;;
+    3) fail_step 2 page not-served --detail "cannot listen on 127.0.0.1:$port" ;;
+    *) fail_step 1 redirect no-redirect --detail "the listener stopped without a code" ;;
+  esac
   state=""
   rm -f "$PAGE"
   PAGE=""
+  msw_report redirect "done"
   # Checked again here, without showing it.
+  at_step code
   case "$code" in
-    ''|*[!A-Za-z0-9._-]*) code=""; msw_die "the listener returned a malformed code" ;;
+    ''|*[!A-Za-z0-9._-]*) code=""; fail_step 1 code malformed ;;
   esac
-  [ "${#code}" -le 256 ] || { code=""; msw_die "the listener returned a malformed code"; }
+  [ "${#code}" -le 256 ] || { code=""; fail_step 1 code malformed; }
+  msw_report code "done"
 
-  PENDING="the App $name (its id is unknown until the conversion answers)"
+  at_step conversion
   conv="$(printf 'url = "https://api.github.com/app-manifests/%s/conversions"\n' "$code" \
-          | curl -q -fsS -X POST -H "Accept: application/vnd.github+json" -K -)" \
-    || { code=""; msw_die "the manifest conversion failed (codes expire after an hour and work once)"; }
+          | curl -q -sS -X POST -H "Accept: application/vnd.github+json" -w '\n%{http_code}' -K -)" \
+    || { code=""; fail_step 1 conversion unreachable; }
   code=""
-  id="$(printf '%s' "$conv" | jq -r '.id // empty')"
-  slug="$(printf '%s' "$conv" | jq -r '.slug // empty')"
-  owner="$(printf '%s' "$conv" | jq -r '.owner.login // empty')"
-  client_id="$(printf '%s' "$conv" | jq -r '.client_id // empty')"
+  status="${conv##*$'\n'}"
+  conv="${conv%$'\n'*}"
+  case "$status" in
+    2[0-9][0-9]) ;;
+    404) conv=""; fail_step 1 conversion spent ;;
+    [1-9][0-9][0-9]) conv=""; fail_step 1 conversion refused --status "$status" ;;
+    *) conv=""; fail_step 1 conversion unreachable ;;
+  esac
+  id="$(printf '%s' "$conv" | jq -r '.id // empty' 2>/dev/null)" || id=""
+  slug="$(printf '%s' "$conv" | jq -r '.slug // empty' 2>/dev/null)" || slug=""
+  owner="$(printf '%s' "$conv" | jq -r '.owner.login // empty' 2>/dev/null)" || owner=""
+  client_id="$(printf '%s' "$conv" | jq -r '.client_id // empty' 2>/dev/null)" || client_id=""
   # The envoy has no key: its private key is never read out of the conversion.
   pem=""
   if [ "$role" != envoy ]; then
-    pem="$(printf '%s' "$conv" | jq -r '.pem // empty')"
+    pem="$(printf '%s' "$conv" | jq -r '.pem // empty' 2>/dev/null)" || pem=""
   fi
-  perms_ok="$(printf '%s' "$conv" | jq --slurpfile m "$manifest" '(.permissions // null) == $m[0].default_permissions')"
-  events_ok="$(printf '%s' "$conv" | jq --slurpfile m "$manifest" '(.events // null) == $m[0].default_events')"
+  # The permissions and events GitHub created that differ from the manifest's, from the Rust
+  # comparison (setup app-fields differences), which is given only those two parts of the answer.
+  differ_rc=0
+  differ="$(printf '%s' "$conv" | jq -c '{permissions, events}' 2>/dev/null \
+    | report_run setup app-fields differences "$manifest")" || differ_rc=$?
   conv=""
-  case "$id" in ''|*[!0-9]*) msw_die "the conversion response held no App id" ;; esac
-  check_word "slug" "$slug"
-  PENDING="the App $slug (id $id)"
+  case "$id" in ''|*[!0-9]*) pem=""; fail_step 1 conversion malformed-answer ;; esac
+  case "$slug" in ''|*[!A-Za-z0-9._-]*) pem=""; fail_step 1 conversion malformed-answer --id "$id" ;; esac
   if [ -n "$FROM_MANIFESTS" ]; then
     # GitHub logins are case-insensitive, and the url is written by hand.
     [ "$(printf '%s' "$owner" | tr '[:upper:]' '[:lower:]')" = "$(printf '%s' "$MSW_REPO_OWNER" | tr '[:upper:]' '[:lower:]')" ] \
@@ -326,21 +477,23 @@ create() {
   fi
   if [ "$slug" != "$name" ] || [ "$owner_ok" != 1 ]; then
     pem=""
-    msw_die "GitHub created the App $slug (id $id) owned by '$owner', not $name owned by $MSW_REPO_OWNER: nothing was stored"
+    fail_step 1 conversion other-app --id "$id" --field "slug:$slug" --field "owner:$owner"
   fi
   if [ "$role" != envoy ]; then
-    [ -n "$pem" ] || msw_die "the conversion response held no private key"
+    [ -n "$pem" ] || fail_step 1 conversion malformed-answer --id "$id"
   fi
-  check_word "client id" "$client_id"
-  [ "$perms_ok" = true ] \
-    || printf '%s\n' "warning: $slug's permissions differ from the manifest's; check them in the App's settings" >&2
-  [ "$events_ok" = true ] \
-    || printf '%s\n' "warning: $slug's events differ from the manifest's; check them in the App's settings" >&2
+  case "$client_id" in ''|*[!A-Za-z0-9._-]*) pem=""; fail_step 1 conversion malformed-answer --id "$id" ;; esac
+  msw_report conversion "done" --id "$id"
 
   if [ "$role" = envoy ]; then
-    ENVOY_RECOVERY="MSW_ENVOY_CONFIG=$cfg $MSW_HERE/store-credentials.sh envoy $slug --app-id $id --client-id $client_id"
-    write_envoy_config "$cfg" "$id" "$slug" "$client_id"
+    recover="MSW_ENVOY_CONFIG=$cfg $MSW_HERE/store-credentials.sh envoy $slug --app-id $id --client-id $client_id"
+    at_step settings --id "$id" --recover "$recover"
+    if ! ( write_envoy_config "$cfg" "$id" "$slug" "$client_id" ) 2>/dev/null; then
+      fail_step 1 settings write-failed --id "$id" --recover "$recover" --detail "cannot write $cfg"
+    fi
     PENDING=""
+    msw_report settings "done" --id "$id"
+    report_permissions "$id" "$differ" "$differ_rc" --keyless
     printf '%s\n' "created: app $slug (id $id, client $client_id)"
     printf '%s\n' "identifiers: $cfg"
     printf '%s\n' "the private key, client secret and webhook secret GitHub returned were discarded, never stored: the key stays registered on the App, but nobody holds it, and GitHub keeps at least one key per App"
@@ -350,24 +503,43 @@ create() {
     return 0
   fi
 
-  store="$("$MSW_HERE/key-store.sh" backend "$service" "$client_id")" || exit 1
-  import_key "$service" "$client_id" "$pem" "$store" "$label"
+  at_step key-store --id "$id"
+  store="$("$MSW_HERE/key-store.sh" backend "$service" "$client_id")" \
+    || { pem=""; fail_step 1 key-store write-failed --id "$id" --detail "key-store.sh backend found no key store"; }
+  if ! import_key "$service" "$client_id" "$pem" "$store" "$label"; then
+    pem=""
+    if [ -n "$KEY_PUT" ]; then
+      fail_step 1 key-store write-failed --id "$id" --detail "$IMPORT_ERROR" --cleanup "$KEY_PUT"
+    fi
+    fail_step 1 key-store write-failed --id "$id" --detail "$IMPORT_ERROR"
+  fi
   pem=""
+  msw_report key-store "done" --id "$id"
 
   # The key and the config are stored whatever the lookup gives: a missing id is recorded later with bot-id.
   lookup_bot_id "$slug" || true
 
-  mkdir -p "$(dirname "$cfg")"
+  at_step settings --id "$id" --cleanup "$KEY_PUT"
   # noclobber: the config was checked to be absent before the flow started.
-  ( set -C
+  if ! { mkdir -p "$(dirname "$cfg")" && ( set -C
     jq -n --arg id "$id" --arg slug "$slug" --arg client_id "$client_id" \
           --arg keychain_service "$service" --arg key_store "$store" \
           --arg fingerprint "SHA256:$KEY_FINGERPRINT" --arg key_confirm none --arg bot_user_id "$BOT_USER_ID" \
           '{app_id: ($id|tonumber), slug: $slug, client_id: $client_id, keychain_service: $keychain_service, key_store: $key_store, key_fingerprint: $fingerprint}
            + (if $bot_user_id == "" then {} else {bot_user_id: ($bot_user_id|tonumber)} end) + {key_confirm: $key_confirm}' \
       > "$cfg"
-  ) || msw_die "cannot write $cfg"
+  ) 2>/dev/null; }; then
+    fail_step 1 settings write-failed --id "$id" --cleanup "$KEY_PUT" --detail "cannot write $cfg"
+  fi
   PENDING=""
+  msw_report settings "done" --id "$id"
+  report_permissions "$id" "$differ" "$differ_rc"
+  if [ -n "$BOT_USER_ID" ]; then
+    msw_report bot-user "done" --id "$id"
+  else
+    msw_report bot-user not-found --id "$id" --detail "$LOOKUP_ERROR" \
+      --rerun "MSW_APP_CONFIG=$cfg $MSW_HERE/store-credentials.sh bot-id"
+  fi
 
   if [ -n "$BOT_USER_ID" ]; then
     printf '%s\n' "created: app $slug (id $id, client $client_id, bot user $BOT_USER_ID)"
@@ -377,10 +549,6 @@ create() {
   printf '%s\n' "key in the $store key store, confirmation: none"
   printf '%s\n' "key fingerprint SHA256:$KEY_FINGERPRINT (compare with the App's settings page)"
   printf '%s\n' "identifiers: $cfg"
-  if [ -z "$BOT_USER_ID" ]; then
-    printf '%s\n' "warning: $LOOKUP_ERROR, so $cfg has no bot_user_id and the bot's e-mail cannot be derived yet" >&2
-    printf '%s\n' "next: MSW_APP_CONFIG=$cfg $MSW_HERE/store-credentials.sh bot-id"
-  fi
   case "$role" in
     keeper)
       printf '%s\n' "next: the maintainer's admin steps in $MSW_HERE/README.md, Keeper (install it; the bypass on the work branch)" ;;
@@ -388,6 +556,30 @@ create() {
       printf '%s\n' "next: install the App ($MSW_HERE/README.md, Setup)" ;;
   esac
   print_use "$role" "$cfg"
+}
+
+report_permissions() {  # report_permissions ID DIFFER RC [--keyless]: the permissions report, from setup app-fields
+                         # differences' newline-separated fields DIFFER and its exit code RC (3: they cannot be
+                         # compared); --keyless for an App kept without its key and secrets (the envoy's)
+  local id="$1" rest="$2" field rc="$3"
+  local -a facts=()
+  shift 3
+  case "$rc" in
+    0) ;;
+    3) msw_report permissions uncompared --id "$id" "$@"; return 0 ;;
+    *) reporter_failed permissions app-fields "$rc"; return 0 ;;
+  esac
+  while [ -n "$rest" ]; do
+    field="${rest%%$'\n'*}"
+    rest="${rest#"$field"}"
+    rest="${rest#$'\n'}"
+    [ -z "$field" ] || facts+=(--field "$field")
+  done
+  if [ "${#facts[@]}" -eq 0 ]; then
+    msw_report permissions "done" --id "$id" "$@"
+  else
+    msw_report permissions differ --id "$id" "${facts[@]}" "$@"
+  fi
 }
 
 print_use() {  # print_use ROLE CFG: in the manifests form, how the other tools reach this project's config
@@ -462,7 +654,7 @@ rotate() {
   fi
   pem="$(cat "$path")"
 
-  import_key "$service" "$client_id" "$pem" "$store" "$label"
+  import_key "$service" "$client_id" "$pem" "$store" "$label" || msw_die "$IMPORT_ERROR"
   pem=""
 
   updated="$(jq --arg fp "SHA256:$KEY_FINGERPRINT" --arg ks "$store" --arg kc none \

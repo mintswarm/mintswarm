@@ -205,16 +205,35 @@ struct HostSetupArgs {
 /// The `setup` subcommands.
 #[derive(Debug, Subcommand)]
 enum HostSetupAction {
-    /// Create the installation's sign-in App through GitHub's manifest flow: check that the
-    /// SecretStore opens, apply the migrations and probe the store's writes, serve a page that
+    /// Create the installation's sign-in App through GitHub's manifest flow, with a report for
+    /// each creation step: check the manifest against the sign-in spec, check that the
+    /// SecretStore opens, apply the migrations and probe the store's writes, check that the
+    /// settings can take apps.sign-in and whether a public App holds the name, serve a page that
     /// posts the manifest (also written to setup-apps-page.html beside the settings file), take
     /// the code from GitHub's redirect or pasted at the prompt, convert it once, store the App's
     /// private key, client secret and webhook secret in the SecretStore, add apps.sign-in with
-    /// only their references to the settings file, and walk through turning on Device Flow until
-    /// a device-code request succeeds. With apps.sign-in already set it only runs that check.
-    /// Exit 0 when done, 2 for a refusal before anything is created, 1 after. `setup apps
-    /// webhook` sets or checks each App's own webhook instead
+    /// only their references to the settings file, compare the App's permissions and events with
+    /// the spec, and walk through turning on Device Flow until a device-code request succeeds.
+    /// With apps.sign-in already set it only runs that check. With --recover --client-id ID
+    /// [--key PEM_PATH] it finishes an App that exists without stored credentials or settings:
+    /// checks the key with GET /app, reuses the stored entries or asks for a new client secret,
+    /// and writes the rest as creation does. Exit 0 when done, 2 for a refusal before anything is
+    /// created or changed, 1 after. `setup apps webhook` sets or checks each App's own webhook
+    /// instead
     Apps(SetupAppsArgs),
+    /// Print one App creation step's report, the same lines setup apps prints, for a tool that
+    /// is not Rust: STEP and STATE are ids (STATE is done, waiting or one of the step's outcomes),
+    /// and the options are the report's facts, none of them secret. Reads no stdin. Exit 0 with
+    /// the report on stdout, 2 for an unknown step or state, a state the step does not have, or
+    /// a missing fact the outcome needs
+    AppReport(SetupAppReportArgs),
+    /// Print, one per line, the fields a manifest invalid or permissions differ report lists,
+    /// from the checks setup apps runs, for a tool that is not Rust: manifest MANIFEST gives the
+    /// fields a loopback manifest is refused for, and differences MANIFEST the permissions and
+    /// events that differ from the manifest's, reading the App record's permissions and events
+    /// as JSON on stdin. Exit 0 with the fields, none when it passes, 3 when the record lists them
+    /// in another shape, 2 for a manifest or record that is not JSON of the expected shape
+    AppFields(SetupAppFieldsArgs),
     /// Choose the installation's ownership policy: show the rules of the config repository's
     /// default branch, and of a separate settings branch, read from their rulesets as the keeper
     /// (classic branch protection is not read), or ask for them where they cannot be read; ask
@@ -252,6 +271,83 @@ struct SetupAppsArgs {
     /// Where the page that posts the manifest listens
     #[arg(long, value_name = "ADDR", default_value = setup_apps::DEFAULT_PAGE_LISTEN)]
     page_listen: SocketAddr,
+    /// Finish the App that exists on GitHub without stored credentials or settings, instead of
+    /// creating one
+    #[arg(long, requires = "client_id")]
+    recover: bool,
+    /// With --recover: the App's client id, from its settings page
+    #[arg(long, value_name = "ID", requires = "recover", value_parser = NonEmptyStringValueParser::new())]
+    client_id: Option<String>,
+    /// With --recover: a private key downloaded from the App's settings page; without it, the
+    /// stored one is used
+    #[arg(long, value_name = "PEM_PATH", requires = "recover")]
+    key: Option<PathBuf>,
+}
+
+/// The `setup app-report` arguments: the step, the state and the report's facts.
+#[derive(Debug, Args)]
+struct SetupAppReportArgs {
+    /// The step's id, such as manifest, conversion or bot-user
+    step: String,
+    /// done, waiting, or one of the step's outcome ids, such as spent
+    state: String,
+    /// The App's name
+    #[arg(long, value_name = "NAME")]
+    name: String,
+    /// The organisation that owns the App
+    #[arg(long, value_name = "ORG")]
+    owner: Option<String>,
+    /// GitHub's web address
+    #[arg(long, value_name = "URL", default_value = mintswarm_github::app_creation::DEFAULT_WEB)]
+    web: String,
+    /// The App's id
+    #[arg(long, value_name = "ID")]
+    id: Option<u64>,
+    /// GitHub's HTTP status
+    #[arg(long, value_name = "STATUS")]
+    status: Option<u16>,
+    /// An item the report lists, such as a refused or differing field; repeatable
+    #[arg(long = "field", value_name = "FIELD")]
+    fields: Vec<String>,
+    /// The page file
+    #[arg(long, value_name = "PATH")]
+    page_file: Option<String>,
+    /// The page's address
+    #[arg(long, value_name = "URL")]
+    page_url: Option<String>,
+    /// The command that runs the step again
+    #[arg(long, value_name = "COMMAND")]
+    rerun: Option<String>,
+    /// The command that recovers the App
+    #[arg(long, value_name = "COMMAND")]
+    recover: Option<String>,
+    /// The command that deletes what a failed run put in the key store
+    #[arg(long, value_name = "COMMAND")]
+    cleanup: Option<String>,
+    /// Our own words for the cause of a local failure
+    #[arg(long, value_name = "TEXT")]
+    detail: Option<String>,
+    /// The App is kept without a key or secrets: only its key-less config is stored
+    #[arg(long)]
+    keyless: bool,
+}
+
+/// The `setup app-fields` arguments.
+#[derive(Debug, Args)]
+struct SetupAppFieldsArgs {
+    /// manifest or differences
+    kind: AppFieldsKind,
+    /// The manifest file
+    manifest: PathBuf,
+}
+
+/// Which fields `setup app-fields` prints.
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum AppFieldsKind {
+    /// The fields the manifest is refused for
+    Manifest,
+    /// The permissions and events that differ from the manifest's
+    Differences,
 }
 
 /// The `setup apps` subcommands.
@@ -1730,6 +1826,12 @@ fn main() -> ExitCode {
             action: HostSetupAction::Apps(args),
         }) => run_setup_apps(args),
         Command::Setup(HostSetupArgs {
+            action: HostSetupAction::AppReport(args),
+        }) => run_setup_app_report(args),
+        Command::Setup(HostSetupArgs {
+            action: HostSetupAction::AppFields(args),
+        }) => run_setup_app_fields(args),
+        Command::Setup(HostSetupArgs {
             action: HostSetupAction::Ownership(args),
         }) => run_setup_ownership(args),
         Command::Migrate(args) => run_migrate(args),
@@ -2108,11 +2210,16 @@ fn run_setup_apps(args: SetupAppsArgs) -> ExitCode {
         eprintln!("mintswarm-server setup apps: cannot start the runtime");
         return ExitCode::from(setup_apps::REFUSED);
     };
+    let recovery = args.recover.then(|| setup_apps::Recovery {
+        client_id: args.client_id.unwrap_or_default(),
+        key: args.key,
+    });
     let request = setup_apps::Request {
         config: args.config,
         base_name,
         owner: args.owner,
         page_listen: args.page_listen,
+        recovery,
     };
     let host = setup_apps::HostEnv {
         lookup: |name: &str| std::env::var_os(name),
@@ -2139,6 +2246,63 @@ fn run_setup_apps(args: SetupAppsArgs) -> ExitCode {
     // The stdin thread may still wait on a line; it ends with the process.
     runtime.shutdown_timeout(RUNTIME_STOP);
     ExitCode::from(code)
+}
+
+/// Runs `setup app-report`: the report on stdout and exit 0, or exit 2.
+fn run_setup_app_report(args: SetupAppReportArgs) -> ExitCode {
+    let mut facts = mintswarm_github::app_creation::Facts::new(args.name);
+    facts.owner = args.owner;
+    facts.web = args.web;
+    facts.id = args.id;
+    facts.status = args.status;
+    facts.fields = args.fields;
+    facts.page_file = args.page_file;
+    facts.page_url = args.page_url;
+    facts.rerun = args.rerun;
+    facts.recover = args.recover;
+    facts.cleanup = args.cleanup;
+    facts.detail = args.detail;
+    facts.keyless = args.keyless;
+    let request = setup_apps::report::ReportRequest {
+        step: args.step,
+        state: args.state,
+        facts,
+    };
+    ExitCode::from(setup_apps::report::run(
+        &request,
+        &mut std::io::stdout(),
+        &mut std::io::stderr(),
+    ))
+}
+
+/// Runs `setup app-fields`: the manifest from its file and, for differences, the App record
+/// from stdin.
+fn run_setup_app_fields(args: SetupAppFieldsArgs) -> ExitCode {
+    let Ok(manifest) = std::fs::read_to_string(&args.manifest) else {
+        eprintln!(
+            "mintswarm-server setup app-fields: cannot read {}",
+            args.manifest.display()
+        );
+        return ExitCode::from(setup_apps::REFUSED);
+    };
+    let (kind, record) = match args.kind {
+        AppFieldsKind::Manifest => (setup_apps::report::FieldsKind::Manifest, String::new()),
+        AppFieldsKind::Differences => {
+            let mut record = String::new();
+            if std::io::Read::read_to_string(&mut std::io::stdin(), &mut record).is_err() {
+                eprintln!("mintswarm-server setup app-fields: cannot read the App record on stdin");
+                return ExitCode::from(setup_apps::REFUSED);
+            }
+            (setup_apps::report::FieldsKind::Differences, record)
+        }
+    };
+    ExitCode::from(setup_apps::report::fields(
+        kind,
+        &manifest,
+        &record,
+        &mut std::io::stdout(),
+        &mut std::io::stderr(),
+    ))
 }
 
 /// Runs `setup apps webhook` on the settings at `--config`, with stdout and stderr: exit 0 when

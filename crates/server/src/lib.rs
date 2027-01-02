@@ -33,7 +33,9 @@
 //! checks on a repository's work branch through a ruleset made as that user, which the `project
 //! setup landing` subcommand does. [`setup_apps`] creates the installation's sign-in App through
 //! GitHub's manifest flow, stores its secrets in the SecretStore and writes their references into
-//! the plane's settings, which the `setup apps` subcommand does, [`setup_apps_webhook`] sets or
+//! the plane's settings, which the `setup apps` subcommand does, with a report for each creation
+//! step and `--recover` for an App left without stored credentials or settings; `setup
+//! app-report` prints one such report for the dogfood script. [`setup_apps_webhook`] sets or
 //! checks each App's own webhook URL and secret, which the `setup apps webhook` subcommand does,
 //! and [`setup_ownership`] shows a
 //! branch's rules and the config owners, then writes `installation.ownership` and records the
