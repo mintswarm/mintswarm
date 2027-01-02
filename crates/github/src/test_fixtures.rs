@@ -153,4 +153,10 @@ pub mod app_manifests {
     /// A created App whose `webhook_secret` is `null`.
     pub const CONVERSION_NO_WEBHOOK_SECRET: &str =
         include_str!("../tests/fixtures/app-manifests/conversion-no-webhook-secret.json");
+    /// The keeper's App, `mintswarm-acme-keeper`, with its webhook secret.
+    pub const CONVERSION_KEEPER: &str =
+        include_str!("../tests/fixtures/app-manifests/conversion-keeper.json");
+    /// The bee's App, `mintswarm-acme-bee`, with its webhook secret.
+    pub const CONVERSION_BEE: &str =
+        include_str!("../tests/fixtures/app-manifests/conversion-bee.json");
 }
