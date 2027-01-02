@@ -2644,7 +2644,8 @@ mod tests {
 
     #[test]
     fn read_kind_refuses_what_the_memory_assessment_data_refuses() {
-        let cases: [(&str, fn(&mut Value)); 3] = [
+        type Case = (&'static str, fn(&mut Value));
+        let cases: [Case; 3] = [
             ("no score", |value| {
                 value.as_object_mut().expect("an object").remove("score");
             }),
