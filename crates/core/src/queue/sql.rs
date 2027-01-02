@@ -1416,13 +1416,13 @@ pub(super) const LOG_REASSIGNED: &str = concat!(
 /// `20261229210114_oidc_login` the `redirect_uri` column of `pre_sessions`, and
 /// `20261230041118_admin_window_opener` the `admin_window_opener` column of `sessions`, and
 /// `20261230174646_runner_telemetry` the `runner_telemetry` table, and
-/// `20261230183125_totals` the `totals` table, which the totals flush writes and reads, is in
-/// place: the
+/// `20261230183125_totals` the `totals` table, which the totals flush writes and reads, and
+/// `20270102142449_interaction_deadline_kind` the deadline job, is in place: the
 /// plane-wide jobs' `jobs_scope` constraint, the GitHub status table, the job log, the
 /// `jobs_service_kind` constraint admitting `JOB_KIND_EVALUATE` and `JOB_KIND_SWEEP_COMMIT` by
 /// their generated `job/v1` names, and `JOB_KIND_RECONCILE_PULL`, `JOB_KIND_PRIORITY_READ`,
-/// `JOB_KIND_EFFECT`, `INTERACTION_KIND_REVIEW_REQUEST`, `INTERACTION_KIND_NOTICE` and, with a
-/// number, `INTERACTION_KIND_ESCALATION` beside them,
+/// `JOB_KIND_EFFECT`, `JOB_KIND_INTERACTION_DEADLINE`, `INTERACTION_KIND_REVIEW_REQUEST`,
+/// `INTERACTION_KIND_NOTICE` and, with a number, `INTERACTION_KIND_ESCALATION` beside them,
 /// the `notice_key` column of `interactions`, the runners' `mode` column, the jobs' `refused_at` column, the registration tokens table,
 /// the pins' `job_config` table, the runners' `revoked_at` and `account_nickname` columns, the
 /// records table, the `field_maps` table, the `job_log_follower` table, the `ticket_drafts` table,
@@ -1457,6 +1457,9 @@ pub(super) const SCHEMA_READY: &str = "SELECT EXISTS (SELECT 1 FROM pg_constrain
      AND EXISTS (SELECT 1 FROM pg_constraint \
          WHERE conname = 'jobs_service_kind' AND conrelid = to_regclass('mintswarm.jobs') \
          AND pg_get_constraintdef(oid) LIKE '%JOB_KIND_EFFECT%') \
+     AND EXISTS (SELECT 1 FROM pg_constraint \
+         WHERE conname = 'jobs_service_kind' AND conrelid = to_regclass('mintswarm.jobs') \
+         AND pg_get_constraintdef(oid) LIKE '%JOB_KIND_INTERACTION_DEADLINE%') \
      AND EXISTS (SELECT 1 FROM pg_constraint \
          WHERE conname = 'jobs_service_kind' AND conrelid = to_regclass('mintswarm.jobs') \
          AND pg_get_constraintdef(oid) LIKE '%INTERACTION_KIND_REVIEW_REQUEST%') \
@@ -2680,6 +2683,7 @@ mod tests {
             "'%JOB_KIND_RECONCILE_PULL%'",
             "'%JOB_KIND_PRIORITY_READ%'",
             "'%JOB_KIND_EFFECT%'",
+            "'%JOB_KIND_INTERACTION_DEADLINE%'",
             "'%INTERACTION_KIND_REVIEW_REQUEST%'",
             "'%INTERACTION_KIND_NOTICE%'",
             "'%INTERACTION_KIND_ESCALATION%'",

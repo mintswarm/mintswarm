@@ -849,6 +849,7 @@ fn only_the_service_jobs_pull_escalations_review_requests_and_notices_may_lack_a
             Kind::Job(JobKind::PruneRunners),
             Kind::Job(JobKind::ReconcilePull),
             Kind::Job(JobKind::PriorityRead),
+            Kind::Job(JobKind::InteractionDeadline),
             Kind::Interaction(InteractionKind::Escalation),
             Kind::Interaction(InteractionKind::ReviewRequest),
             Kind::Interaction(InteractionKind::Notice),

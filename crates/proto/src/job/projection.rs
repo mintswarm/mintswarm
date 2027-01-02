@@ -126,6 +126,7 @@ pub const fn kind_projection(kind: Kind) -> KindProjection {
             | JobKind::PruneRunners
             | JobKind::ReconcilePull
             | JobKind::PriorityRead
+            | JobKind::InteractionDeadline
             | JobKind::AwaitClosed
             | JobKind::AgentCall
             | JobKind::CommandCall

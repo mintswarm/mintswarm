@@ -259,6 +259,8 @@ pub enum OperationalSource {
     ReconcilePull,
     /// A `priority_read` job.
     PriorityRead,
+    /// An `interaction_deadline` job.
+    InteractionDeadline,
     /// A run of a project's probes.
     ProjectProbe,
     /// A project's trust loop.
@@ -267,7 +269,7 @@ pub enum OperationalSource {
 
 impl OperationalSource {
     /// Every source, in this order.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::Evaluate,
         Self::Effect,
         Self::Sweep,
@@ -280,6 +282,7 @@ impl OperationalSource {
         Self::PruneRunners,
         Self::ReconcilePull,
         Self::PriorityRead,
+        Self::InteractionDeadline,
         Self::ProjectProbe,
         Self::TrustLoop,
     ];
@@ -299,6 +302,7 @@ impl OperationalSource {
             Self::PruneRunners => "prune_runners",
             Self::ReconcilePull => "reconcile_pull",
             Self::PriorityRead => "priority_read",
+            Self::InteractionDeadline => "interaction_deadline",
             Self::ProjectProbe => "project_probe",
             Self::TrustLoop => "trust_loop",
         }
@@ -323,6 +327,7 @@ impl OperationalSource {
             JobKind::PruneRunners => Self::PruneRunners,
             JobKind::ReconcilePull => Self::ReconcilePull,
             JobKind::PriorityRead => Self::PriorityRead,
+            JobKind::InteractionDeadline => Self::InteractionDeadline,
             _ => return None,
         })
     }

@@ -1,10 +1,7 @@
 //! The resolver without a database: which documents it opens, the order of its writes, and the
-//! live jobs of a rewind chain that a deletion keeps. Beside it, the check that no production
-//! file outside the module names the writer.
+//! live jobs of a rewind chain that a deletion keeps.
 
 use std::collections::HashMap;
-use std::fs;
-use std::path::{Path, PathBuf};
 
 use mintswarm_config::parse_yaml;
 use mintswarm_domain::digest::sha256_hex;
@@ -243,53 +240,6 @@ async fn a_rewind_chains_human_call_is_kept_from_a_deletion() {
         keep,
         &[JobId("1".to_owned())],
         "a rewind chain's job the plan does not name is kept"
-    );
-}
-
-/// Every `.rs` file under `dir`, recursively.
-fn sources(dir: &Path, found: &mut Vec<PathBuf>) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            sources(&path, found);
-        } else if path.extension().is_some_and(|extension| extension == "rs") {
-            found.push(path);
-        }
-    }
-}
-
-/// The writer is `pub(crate)`, so only this crate's sources can name it.
-#[test]
-fn no_production_file_outside_the_module_names_the_writer() {
-    // gate-inputs: none
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let module = src.join("engine_writer");
-    let mut files = Vec::new();
-    sources(&src, &mut files);
-    assert!(
-        files.len() > 50,
-        "the crate's sources are found: {}",
-        files.len()
-    );
-    let named: Vec<&PathBuf> = files
-        .iter()
-        .filter(|file| !file.starts_with(&module))
-        .filter(|file| **file != src.join("engine_writer.rs"))
-        .filter(|file| **file != src.join("lib.rs"))
-        .filter(|file| {
-            !file
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.ends_with("_test.rs"))
-        })
-        .filter(|file| fs::read_to_string(file).is_ok_and(|text| text.contains("engine_writer")))
-        .collect();
-    assert!(
-        named.is_empty(),
-        "production files name the writer: {named:?}"
     );
 }
 

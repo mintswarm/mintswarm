@@ -8,12 +8,13 @@
 //! by its readers, which refuse any other form.
 
 use std::collections::{BTreeMap, HashMap};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use mintswarm_domain::engine::Bound;
+use mintswarm_domain::engine::{Bound, armed, next_due};
 use mintswarm_domain::engine::{
     Cause, Closing, CounterKey, Counters, EnteredBy, Frame, FrameState, FrameStatus, Hold,
-    InteractionKind, LiveJob, LiveWork, Owner, RecordedResult, ReportedFact, Resource, ResultEnd,
-    Revision, RevisionKey, RevisionRef, TimeoutClock, Validity,
+    InteractionKind, LiveJob, LiveWork, Owner, PlaneTime, RecordedResult, ReportedFact, Resource,
+    ResultEnd, Revision, RevisionKey, RevisionRef, TimeoutClock, Validity,
 };
 use mintswarm_domain::ids::{FrameId, JobId, RepoKey, ResourceId, RevId, RunId};
 use mintswarm_domain::pipeline::builtins::Executor;
@@ -97,6 +98,14 @@ pub(crate) fn stored_resource(resource: &ResourceId) -> Result<runs::ResourceId,
 }
 
 // ── Places, frames and revisions ─────────────────────────────────────────────────────────────
+
+/// `at` in plane time: its whole seconds since the Unix epoch, 0 before it.
+pub(crate) fn plane_time(at: SystemTime) -> PlaneTime {
+    PlaneTime(
+        at.duration_since(UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs()),
+    )
+}
 
 /// A call place as the opaque JSON the run's tables keep.
 pub(crate) fn place_value(place: &CallPlace) -> Value {
@@ -582,6 +591,16 @@ impl CallPayload {
             verdict: optional("verdict")?.map(Sha256),
             head: optional("head")?.map(RevId),
         })
+    }
+
+    /// When the next timeout step of a human call with this payload falls, counted from
+    /// `unblocked`, when its job became unblocked, by the engine's own rule ([`armed`] and
+    /// [`next_due`]) over the whole seconds of `unblocked`. `None` for a call that is late, has
+    /// timed out or is an assessment, and for one with no unfired step.
+    pub(crate) fn next_timeout(&self, unblocked: SystemTime) -> Option<SystemTime> {
+        let clocks = armed(&self.timeouts, self.late, self.assessment, self.timed_out)?;
+        let at = next_due(clocks, plane_time(unblocked))?;
+        Some(UNIX_EPOCH + std::time::Duration::from_secs(at.0))
     }
 }
 

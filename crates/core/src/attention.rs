@@ -75,6 +75,7 @@ use tonic::{Code, Request, Response, Status};
 
 use crate::availability::load::Availability;
 use crate::blob::PgBlobs;
+use crate::engine_writer::human_call_deadline;
 use crate::executor::reconcile::github::GitHubReconcileReads;
 use crate::executor::reconcile::pull::PullReads;
 use crate::item_dag::micros;
@@ -182,6 +183,7 @@ struct PullRow {
 
 /// What `ListAttention` read in its snapshot.
 struct Listing {
+    now: SystemTime,
     interactions: Vec<ListedInteraction>,
     nodes: HashMap<u64, Node>,
     pulls: HashMap<(String, u64), PullRow>,
@@ -356,11 +358,15 @@ fn detail(kind: EntryKind, record: &InteractionRecord) -> Option<pb::attention_e
     }
 }
 
-/// The entry `record` of `kind` serves, its subject joined by `joined`.
+/// The entry `record` of `kind` serves, its subject joined by `joined`, with its deadline at
+/// `deadline` when it has one: for a human call with a declared timeout, its next timeout step,
+/// whose effect is a pipeline timeout. A question set has no deadline until `auto-accept`
+/// (#1972).
 fn entry_proto(
     record: &InteractionRecord,
     kind: EntryKind,
     joined: Joined<'_>,
+    deadline: Option<SystemTime>,
 ) -> pb::AttentionEntry {
     let served = served_subject(&record.subject, joined);
     let text = String::from_utf8(canonical_json(&served)).unwrap_or_default();
@@ -384,6 +390,12 @@ fn entry_proto(
         reference: String::new(),
         outcomes: Vec::new(),
         github_url: String::new(),
+        deadline_at: deadline.map(timestamp),
+        deadline_effect: if deadline.is_some() {
+            pb::DeadlineEffect::PipelineTimeout
+        } else {
+            pb::DeadlineEffect::Unspecified
+        } as i32,
     }
 }
 
@@ -666,6 +678,7 @@ impl AttentionService {
             let pulls = pulls_in(client, project, &pulls).await?;
             let waiting = waiting_in(client, project).await?;
             Ok(Some(Listing {
+                now: listed.now,
                 interactions: listed.rows,
                 nodes,
                 pulls,
@@ -851,11 +864,12 @@ impl AttentionService {
                         })),
                         entries: found
                             .iter()
-                            .map(|(_, entry)| {
+                            .map(|(row, entry)| {
                                 entry_proto(
                                     entry.record,
                                     entry.kind,
                                     joined(entry.kind, &listing.pulls, Some(&pull)),
+                                    human_call_deadline(&row.listed.job),
                                 )
                             })
                             .collect(),
@@ -877,7 +891,12 @@ impl AttentionService {
                         }
                     }
                     pb::AttentionRow {
-                        entries: vec![entry_proto(entry.record, entry.kind, Joined::Nothing)],
+                        entries: vec![entry_proto(
+                            entry.record,
+                            entry.kind,
+                            Joined::Nothing,
+                            human_call_deadline(&row.listed.job),
+                        )],
                         ..pb::AttentionRow::default()
                     }
                 }
@@ -961,6 +980,7 @@ impl AttentionService {
             rows: page.into_iter().map(|built| built.row.clone()).collect(),
             waiting_for_runner: Some(waiting_proto(&listing.waiting)),
             next_page_token,
+            plane_time: Some(timestamp(listing.now)),
         }))
     }
 
@@ -1024,11 +1044,12 @@ impl AttentionService {
         let mut served: Vec<pb::AttentionEntry> = entries(&listed.rows)
             .into_iter()
             .filter(|(row, entry)| row_key(row, entry) == Some(RowKey::Item(number)))
-            .map(|(_, entry)| {
+            .map(|(row, entry)| {
                 entry_proto(
                     entry.record,
                     entry.kind,
                     joined(entry.kind, &no_pulls, None),
+                    human_call_deadline(&row.listed.job),
                 )
             })
             .collect();
@@ -1072,7 +1093,7 @@ impl AttentionService {
                 {
                     continue;
                 }
-                let mut entry = entry_proto(&record, EntryKind::QuestionSet, Joined::Nothing);
+                let mut entry = entry_proto(&record, EntryKind::QuestionSet, Joined::Nothing, None);
                 if entry.run.is_empty() {
                     entry.run = run.to_string();
                 }
@@ -1100,6 +1121,7 @@ impl AttentionService {
             item: Some(item),
             runs,
             entries: served,
+            plane_time: Some(timestamp(listed.now)),
         })))
     }
 }

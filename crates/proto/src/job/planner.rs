@@ -316,7 +316,8 @@ pub const fn executor_of(kind: Kind) -> Executor {
             | JobKind::PruneJobLog
             | JobKind::PruneRunners
             | JobKind::ReconcilePull
-            | JobKind::PriorityRead => Executor::Plane,
+            | JobKind::PriorityRead
+            | JobKind::InteractionDeadline => Executor::Plane,
         },
     }
 }

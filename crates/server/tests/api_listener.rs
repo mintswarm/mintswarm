@@ -1699,7 +1699,7 @@ mod pg_tests {
                     .into_inner(),
             );
         }
-        let grpc_item = client
+        let mut grpc_item = client
             .get_item_attention(GetItemAttentionRequest {
                 project: PROJECT.to_owned(),
                 number: BLOCKED,
@@ -1720,7 +1720,7 @@ mod pg_tests {
                 .expect("a ListAttentionResponse"),
             );
         }
-        let http_item: GetItemAttentionResponse = http(
+        let mut http_item: GetItemAttentionResponse = http(
             addr,
             &format!("/v1/projects/{PROJECT}/items/{BLOCKED}/attention"),
             "GetItemAttentionResponse",
@@ -1742,6 +1742,14 @@ mod pg_tests {
             .expect("the host task ends")
             .expect("the host stops cleanly");
 
+        // Each read serves the plane time of its own snapshot, so it is checked set and then
+        // cleared before the two bindings are compared.
+        for list in http_lists.iter_mut().chain(grpc_lists.iter_mut()) {
+            assert!(list.plane_time.take().is_some(), "{list:?}");
+        }
+        for item in [&mut http_item, &mut grpc_item] {
+            assert!(item.plane_time.take().is_some(), "{item:?}");
+        }
         assert_eq!(http_lists, grpc_lists);
         assert_eq!(http_item, grpc_item);
         let [default, full] = grpc_lists.as_slice() else {

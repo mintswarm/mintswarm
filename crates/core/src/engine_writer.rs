@@ -74,8 +74,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use mintswarm_domain::engine::{
-    EntryError, EscalationAnswer, Finished as StepInput, JobEnd, JobResult, LiveWork, PlaneTime,
-    Planned, StepError, due, step,
+    EntryError, EscalationAnswer, Finished as StepInput, JobEnd, JobResult, LiveWork, Planned,
+    StepError, due, step,
 };
 use mintswarm_domain::ids::{Fence, InteractionId, IssueNumber, JobId, ProjectId, ResourceId};
 use mintswarm_domain::interaction::{AnswerRefusal, InteractionEnding};
@@ -83,15 +83,16 @@ use mintswarm_domain::pipeline::load::{CompiledProgram, Sha256};
 use mintswarm_domain::pipeline::{Name, Outcome, StatusKey};
 use mintswarm_domain::queue::RetryDecision;
 use mintswarm_proto::job::interaction::{Answer, Answered};
+use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{
-    AttemptFailure, Completed, ContinueFor, Fenced, JobScope, LoggedOutcome, RetrySettings,
+    AttemptFailure, Completed, ContinueFor, Fenced, Job, JobScope, LoggedOutcome, RetrySettings,
 };
 use mintswarm_proto::job::v1::InteractionKind;
 use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 use serde_json::Value;
 
 use self::apply::{Applied, Authority, EndOf, Target, apply};
-use self::convert::{CallPayload, ConvertError, is_call};
+use self::convert::{CallPayload, ConvertError, is_call, plane_time};
 use self::load::{Loaded, load_in};
 use self::resolve::{Context, Finished, Refusal, resolve};
 use crate::blob::BlobStore;
@@ -99,6 +100,18 @@ use crate::item_dag::TrackedItemsError;
 use crate::pins::{PgPins, PgPinsError};
 use crate::queue::{LockedTx, PgJobQueue, PgJobQueueError, TxError, TxFailure};
 use crate::runs::{PgRuns, PgRunsError};
+
+/// When the next timeout step of the human call `job` falls, as [`CallPayload::next_timeout`]
+/// counts it from the job's `open_since`; `None` for a job of another kind and for one whose
+/// payload is no call payload.
+pub(crate) fn human_call_deadline(job: &Job) -> Option<std::time::SystemTime> {
+    if job.kind != Kind::Interaction(InteractionKind::HumanCall) {
+        return None;
+    }
+    CallPayload::from_value(&job.payload)
+        .ok()?
+        .next_timeout(job.open_since)
+}
 
 /// What has finished, for the writer.
 #[derive(Debug, Clone)]
@@ -863,17 +876,11 @@ impl<B: BlobStore> EngineWriter<B> {
                     .get(&job)
                     .ok_or_else(|| WriterError::UnknownJob(job.clone()))?;
                 let now = PgJobQueue::clock_in(tx).await?;
-                let seconds = |at: std::time::SystemTime| {
-                    PlaneTime(
-                        at.duration_since(std::time::UNIX_EPOCH)
-                            .map_or(0, |since| since.as_secs()),
-                    )
-                };
                 let due = due(
                     &loaded.state,
                     &job,
-                    Some(seconds(stored.open_since)),
-                    seconds(now),
+                    Some(plane_time(stored.open_since)),
+                    plane_time(now),
                 )
                 .map_err(WriterError::Engine)?;
                 if due != Some(step) {

@@ -305,6 +305,18 @@
           "callPath": {
             "type": "string"
           },
+          "deadlineAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "deadlineEffect": {
+            "enum": [
+              "DEADLINE_EFFECT_UNSPECIFIED",
+              "DEADLINE_EFFECT_ACCEPT_RECOMMENDATIONS",
+              "DEADLINE_EFFECT_PIPELINE_TIMEOUT"
+            ],
+            "type": "string"
+          },
           "githubUrl": {
             "type": "string"
           },
@@ -754,6 +766,10 @@
           "item": {
             "$ref": "#/components/schemas/ItemRef"
           },
+          "planeTime": {
+            "format": "date-time",
+            "type": "string"
+          },
           "runs": {
             "items": {
               "$ref": "#/components/schemas/AttentionRun"
@@ -1151,7 +1167,8 @@
               "JOB_KIND_COMMAND_CALL",
               "JOB_KIND_BUILTIN_CALL",
               "JOB_KIND_CANCEL_PATH",
-              "JOB_KIND_EVENT_WAIT"
+              "JOB_KIND_EVENT_WAIT",
+              "JOB_KIND_INTERACTION_DEADLINE"
             ],
             "type": "string"
           }
@@ -1206,6 +1223,10 @@
       "ListAttentionResponse": {
         "properties": {
           "nextPageToken": {
+            "type": "string"
+          },
+          "planeTime": {
+            "format": "date-time",
             "type": "string"
           },
           "rows": {
@@ -2148,7 +2169,8 @@
               "JOB_KIND_COMMAND_CALL",
               "JOB_KIND_BUILTIN_CALL",
               "JOB_KIND_CANCEL_PATH",
-              "JOB_KIND_EVENT_WAIT"
+              "JOB_KIND_EVENT_WAIT",
+              "JOB_KIND_INTERACTION_DEADLINE"
             ],
             "type": "string"
           },
@@ -4169,7 +4191,8 @@
                   "JOB_KIND_COMMAND_CALL",
                   "JOB_KIND_BUILTIN_CALL",
                   "JOB_KIND_CANCEL_PATH",
-                  "JOB_KIND_EVENT_WAIT"
+                  "JOB_KIND_EVENT_WAIT",
+                  "JOB_KIND_INTERACTION_DEADLINE"
                 ],
                 "type": "string"
               },

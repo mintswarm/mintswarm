@@ -6,11 +6,12 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use deadpool_postgres::{Manager, Pool, Runtime};
 use mintswarm_config::{Trust, TrustPermission};
 use mintswarm_domain::digest::canonical_json;
+use mintswarm_domain::engine::{Bound, TimeoutClock};
 use mintswarm_domain::ids::{IssueNumber, JobId, PrNumber, ProjectId, RevId};
 use mintswarm_domain::interaction::attention::{Joined, served_sha256};
 use mintswarm_domain::interaction::notice::{
@@ -18,6 +19,8 @@ use mintswarm_domain::interaction::notice::{
 };
 use mintswarm_domain::interaction::{Answerer, InteractionEnding};
 use mintswarm_domain::ownership::Client as PersonClient;
+use mintswarm_domain::pipeline::load::CallPlace;
+use mintswarm_domain::pipeline::{Duration as Span, Name};
 use mintswarm_domain::tracker::Kinds;
 use mintswarm_proto::control::v1 as pb;
 use mintswarm_proto::job::interaction::{
@@ -1105,4 +1108,224 @@ async fn every_text_prepares() {
             panic!("{text} does not prepare: {error:?}");
         }
     }
+}
+
+/// A human call's full call payload with the timeout steps `steps`, each unfired, the call
+/// neither late, timed out nor an assessment.
+fn call_payload(steps: &[&str]) -> Value {
+    let place = CallPlace {
+        pass: 1,
+        site: Name::parse("ask").expect("a name"),
+        steps: Vec::new(),
+    };
+    let timeouts: Vec<TimeoutClock> = steps
+        .iter()
+        .map(|step| TimeoutClock {
+            after: Span::parse(step).expect("a duration"),
+            fired: false,
+        })
+        .collect();
+    json!({
+        "run": "0190f1d2-0000-7000-8000-00000000000a",
+        "frame": "0190f1d2-0000-7000-8000-00000000000b",
+        "place": serde_json::to_value(place).expect("a place"),
+        "bindings": serde_json::to_value(Bound::default()).expect("bindings"),
+        "executor": "interactive",
+        "worktree": false,
+        "assessment": false,
+        "timeouts": serde_json::to_value(timeouts).expect("clocks"),
+        "timeout": null,
+        "late": false,
+        "timed_out": false,
+        "verdict": null,
+        "head": null,
+    })
+}
+
+impl World {
+    /// The whole seconds of `job`'s stored `open_since`.
+    async fn open_since(&self, job: &JobId) -> SystemTime {
+        let seconds: i64 = self
+            .admin
+            .query_one(
+                "SELECT floor(extract(epoch FROM open_since))::bigint FROM mintswarm.jobs \
+                 WHERE id = $1::text::bigint",
+                &[&job.0],
+            )
+            .await
+            .expect("the job is stored")
+            .get(0);
+        UNIX_EPOCH + Duration::from_secs(u64::try_from(seconds).expect("after the epoch"))
+    }
+
+    /// Runs `update` on `job`'s payload, `$1` its id.
+    async fn set_payload(&self, job: &JobId, update: &str) {
+        self.admin
+            .execute(
+                &format!(
+                    "UPDATE mintswarm.jobs SET payload = {update} WHERE id = $1::text::bigint"
+                ),
+                &[&job.0],
+            )
+            .await
+            .expect("the payload is stored");
+    }
+
+    /// The database's `clock_timestamp()`.
+    async fn clock(&self) -> SystemTime {
+        let micros: i64 = self
+            .admin
+            .query_one(
+                "SELECT (extract(epoch FROM clock_timestamp()) * 1000000)::bigint",
+                &[],
+            )
+            .await
+            .expect("the test database answers")
+            .get(0);
+        UNIX_EPOCH + Duration::from_micros(u64::try_from(micros).expect("after the epoch"))
+    }
+}
+
+/// `at` as the timestamp the reads serve.
+fn served_at(at: SystemTime) -> Option<mintswarm_proto::prost_types::Timestamp> {
+    let since = at.duration_since(UNIX_EPOCH).expect("after the epoch");
+    Some(mintswarm_proto::prost_types::Timestamp {
+        seconds: i64::try_from(since.as_secs()).expect("in range"),
+        nanos: i32::try_from(since.subsec_nanos()).expect("in range"),
+    })
+}
+
+/// The deadline of the sole entry of `interaction` in item `number`'s attention.
+async fn deadline(
+    service: &AttentionService,
+    number: u64,
+    interaction: &str,
+) -> (
+    Option<mintswarm_proto::prost_types::Timestamp>,
+    pb::DeadlineEffect,
+) {
+    let served = item_attention(service, number).await;
+    let entry = served
+        .entries
+        .iter()
+        .find(|entry| entry.interaction == interaction)
+        .unwrap_or_else(|| panic!("{interaction} is served: {served:?}"));
+    (entry.deadline_at, entry.deadline_effect())
+}
+
+#[tokio::test]
+async fn a_human_call_serves_its_next_timeout_step_as_its_deadline() {
+    let world = world().await;
+    let mut call = interaction(3, InteractionKind::HumanCall, &[]);
+    call.job.payload = call_payload(&["2d", "5d"]);
+    let jobs = world.insert(vec![call]).await;
+    let job = &jobs[0];
+    let id = world.record(job).await.id.0;
+    let unblocked = world.open_since(job).await;
+    let service = world.service(my_teams());
+    let day = Duration::from_secs(24 * 60 * 60);
+
+    assert_eq!(
+        deadline(&service, 3, &id).await,
+        (
+            served_at(unblocked + 2 * day),
+            pb::DeadlineEffect::PipelineTimeout
+        )
+    );
+
+    world
+        .set_payload(job, "jsonb_set(payload, '{timeouts,0,fired}', 'true')")
+        .await;
+    assert_eq!(
+        deadline(&service, 3, &id).await,
+        (
+            served_at(unblocked + 5 * day),
+            pb::DeadlineEffect::PipelineTimeout
+        )
+    );
+
+    world
+        .set_payload(job, "jsonb_set(payload, '{timeouts,1,fired}', 'true')")
+        .await;
+    assert_eq!(
+        deadline(&service, 3, &id).await,
+        (None, pb::DeadlineEffect::Unspecified)
+    );
+
+    world
+        .set_payload(
+            job,
+            "jsonb_set(jsonb_set(payload, '{timeouts,1,fired}', 'false'), '{late}', 'true')",
+        )
+        .await;
+    assert_eq!(
+        deadline(&service, 3, &id).await,
+        (None, pb::DeadlineEffect::Unspecified)
+    );
+}
+
+#[tokio::test]
+async fn entries_without_a_deadline_leave_both_fields_empty() {
+    let world = world().await;
+    let jobs = world
+        .insert(vec![
+            // A human call whose payload is no call payload.
+            interaction(1, InteractionKind::HumanCall, &[]),
+            interaction(1, InteractionKind::Answer, &[]),
+            review_request(12, "alice"),
+        ])
+        .await;
+    let service = world.service(my_teams());
+    for job in &jobs[..2] {
+        let id = world.record(job).await.id.0;
+        assert_eq!(
+            deadline(&service, 1, &id).await,
+            (None, pb::DeadlineEffect::Unspecified)
+        );
+    }
+    let listed = rows(&service, pb::AttentionView::Full).await;
+    let pulled = entries(&listed);
+    assert!(!pulled.is_empty(), "{listed:?}");
+    for entry in pulled {
+        assert_eq!(entry.deadline_at, None, "{entry:?}");
+        assert_eq!(
+            entry.deadline_effect(),
+            pb::DeadlineEffect::Unspecified,
+            "{entry:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn both_reads_serve_the_plane_time_of_their_snapshot() {
+    let world = world().await;
+    world
+        .insert(vec![interaction(1, InteractionKind::Answer, &[])])
+        .await;
+    let service = world.service(my_teams());
+    let within = |served: Option<mintswarm_proto::prost_types::Timestamp>,
+                  before: SystemTime,
+                  after: SystemTime| {
+        let served = served.expect("the plane time is served");
+        let at = UNIX_EPOCH
+            + Duration::new(
+                u64::try_from(served.seconds).expect("after the epoch"),
+                u32::try_from(served.nanos).expect("in range"),
+            );
+        assert!(before <= at && at <= after, "{before:?} {at:?} {after:?}");
+    };
+
+    let before = world.clock().await;
+    let page = service
+        .list_attention(list(pb::AttentionView::Full, 0, ""))
+        .await
+        .expect("the list is served")
+        .into_inner();
+    let after = world.clock().await;
+    within(page.plane_time, before, after);
+
+    let before = world.clock().await;
+    let item = item_attention(&service, 1).await;
+    let after = world.clock().await;
+    within(item.plane_time, before, after);
 }

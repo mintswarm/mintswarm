@@ -56,6 +56,12 @@ const PULL_ESCALATIONS_UP: &str =
     include_str!("../migrations/mintswarm/migrations/20261229010411_pull_escalations.up.sql");
 const PULL_ESCALATIONS_DOWN: &str =
     include_str!("../migrations/mintswarm/migrations/20261229010411_pull_escalations.down.sql");
+const INTERACTION_DEADLINE_UP: &str = include_str!(
+    "../migrations/mintswarm/migrations/20270102142449_interaction_deadline_kind.up.sql"
+);
+const INTERACTION_DEADLINE_DOWN: &str = include_str!(
+    "../migrations/mintswarm/migrations/20270102142449_interaction_deadline_kind.down.sql"
+);
 
 fn pool_on(db: &TestDatabase) -> Pool {
     Pool::builder(Manager::new(db.config().clone(), NoTls))
@@ -716,6 +722,7 @@ async fn the_review_request_kind_s_down_migration_withdraws_and_deletes_the_pull
         ],
     )
     .await;
+    run_migration(&admin, INTERACTION_DEADLINE_DOWN).await;
     run_migration(&admin, PULL_ESCALATIONS_DOWN).await;
     run_migration(&admin, NOTICE_KIND_DOWN).await;
     run_migration(&admin, REVIEW_REQUEST_KIND_DOWN).await;
@@ -748,6 +755,7 @@ async fn the_review_request_kind_s_down_migration_withdraws_and_deletes_the_pull
     run_migration(&admin, REVIEW_REQUEST_KIND_UP).await;
     run_migration(&admin, NOTICE_KIND_UP).await;
     run_migration(&admin, PULL_ESCALATIONS_UP).await;
+    run_migration(&admin, INTERACTION_DEADLINE_UP).await;
     queue.schema_ready().await.expect("the schema is ready");
 }
 
@@ -836,6 +844,7 @@ async fn the_pull_escalations_down_migration_withdraws_and_deletes_their_jobs() 
         ],
     )
     .await;
+    run_migration(&admin, INTERACTION_DEADLINE_DOWN).await;
     run_migration(&admin, PULL_ESCALATIONS_DOWN).await;
     let rows = admin
         .query(
@@ -868,6 +877,7 @@ async fn the_pull_escalations_down_migration_withdraws_and_deletes_their_jobs() 
         Err(PgJobQueueError::NotMigrated)
     ));
     run_migration(&admin, PULL_ESCALATIONS_UP).await;
+    run_migration(&admin, INTERACTION_DEADLINE_UP).await;
     queue.schema_ready().await.expect("the schema is ready");
 }
 
@@ -1016,6 +1026,7 @@ async fn the_notice_kind_s_down_migration_withdraws_and_deletes_the_notices() {
         ],
     )
     .await;
+    run_migration(&admin, INTERACTION_DEADLINE_DOWN).await;
     run_migration(&admin, PULL_ESCALATIONS_DOWN).await;
     run_migration(&admin, NOTICE_KIND_DOWN).await;
     let rows = admin
@@ -1049,6 +1060,7 @@ async fn the_notice_kind_s_down_migration_withdraws_and_deletes_the_notices() {
     );
     run_migration(&admin, NOTICE_KIND_UP).await;
     run_migration(&admin, PULL_ESCALATIONS_UP).await;
+    run_migration(&admin, INTERACTION_DEADLINE_UP).await;
     queue.schema_ready().await.expect("the schema is ready");
     let keys: Vec<Option<String>> = admin
         .query(
