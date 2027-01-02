@@ -5491,3 +5491,12 @@ terms:
     kind: "project"
     see: ["keeper"]
     refs: ["CONTRIBUTING.md#releases", ".github/workflows/release.yml"]
+
+  - term: "App hook config"
+    definition: >-
+      A GitHub App's own webhook configuration, its URL, content type, secret and TLS check,
+      which GitHub serves and changes at /app/hook/config for a request signed with that App's
+      JWT.
+    kind: "domain"
+    see: ["webhook secret", "App role"]
+    refs: ["docs/architecture/authentication.md#forwarding-github-webhooks-to-a-local-plane"]
