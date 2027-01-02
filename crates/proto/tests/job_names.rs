@@ -138,6 +138,18 @@ fn the_call_kinds_read_back_by_name() {
 }
 
 #[test]
+fn the_interaction_deadline_kind_reads_back_by_name_and_keeps_every_number() {
+    let kind = Kind::Job(JobKind::InteractionDeadline);
+    assert_eq!(
+        Kind::from_str_name("JOB_KIND_INTERACTION_DEADLINE"),
+        Some(kind)
+    );
+    assert_eq!(kind.as_str_name(), "JOB_KIND_INTERACTION_DEADLINE");
+    assert_eq!(JobKind::InteractionDeadline as i32, 46);
+    assert_eq!(JobKind::EventWait as i32, 45);
+}
+
+#[test]
 fn the_assumption_review_request_and_notice_kinds_read_back_by_name() {
     for (name, kind) in [
         (

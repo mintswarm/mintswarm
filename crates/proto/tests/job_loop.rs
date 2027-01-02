@@ -389,6 +389,14 @@ fn every_row_is_planned() {
 }
 
 #[test]
+fn the_plane_takes_an_interaction_deadline() {
+    assert_eq!(
+        executor_of(Kind::Job(JobKind::InteractionDeadline)),
+        Executor::Plane
+    );
+}
+
+#[test]
 fn an_unspecified_kind_has_no_executor() {
     assert_eq!(
         executor_of(Kind::Job(JobKind::Unspecified)),

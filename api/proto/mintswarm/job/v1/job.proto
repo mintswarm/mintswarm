@@ -371,6 +371,10 @@ enum JobKind {
   // with executor `EXECUTOR_EXTERNAL`. No one leases it, and its interest is its
   // listener row.
   JOB_KIND_EVENT_WAIT = 45;
+  // A per-project service job with no work item that ends a question set at its
+  // stored deadline, which the plane carries out. `auto-accept` plans it
+  // (#1972); no handler takes it yet.
+  JOB_KIND_INTERACTION_DEADLINE = 46;
 }
 
 // The kind of an interaction job: a job that waits for a person, completed by
