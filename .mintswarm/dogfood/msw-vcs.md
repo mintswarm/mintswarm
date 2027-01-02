@@ -5,13 +5,13 @@ The contract of `msw-vcs`, the read-only tool through which stages read the job'
 ## Where it runs
 
 - Under the runner, `msw-vcs` is on the stage's `PATH`, and the runner knows the job's base and head.
-- While dogfooding, it is `.mintswarm/dogfood/msw-vcs`, a shim over git. The shim reads the job's base from `.mintswarm/job/inputs/vcs.json` at the top of the repository, which the dispatching session writes for every stage job:
+- While dogfooding, it is the command prefix every stage dispatch names, `<binary> tool msw-vcs --worktree <job worktree>`, with the work-branch runner the session resolves before each dispatch (`github/README.md`, "Session procedure", step 24). `tool msw-vcs` reads the job's base from `.mintswarm/job/inputs/vcs.json` at the top of the job worktree, as the Python shim `.mintswarm/dogfood/msw-vcs` did, which the dispatching session writes for every stage job:
 
   ```json
   {"base": "e3ffc0aa4007162b6f631bb0dacd485ed125e966"}
   ```
 
-  `base` is the base commit's full id. Other keys are ignored. The shim never falls back to a branch name: without a usable `vcs.json` every call fails with exit code 4. `head` is the worktree's `HEAD`.
+  `base` is the base commit's full id. Other keys are ignored. The tool never falls back to a branch name: without a usable `vcs.json` every call fails with exit code 4. `head` is the worktree's `HEAD`. The shim is no longer run; it stays, uncalled, until #1150 deletes it.
 - `.mintswarm/dogfood/msw-vcs-selftest.py` checks the shim against this contract, and runs as the `msw-vcs-selftest` gate; under `MSW_IMPL=rust` it runs as the `msw-vcs-selftest-rust` gate against `mintswarm-runner tool msw-vcs --worktree .`, run in the fixture repository. Its cases are data: each is an argv with the exact stdout, stderr and exit code expected, over a fixture repository it builds. The `msw-vcs` tool must give the same stdout and exit code as the shim on every case, and the same stderr apart from warnings.
 - The tool only reads. It has no write subcommand, writes no file and fetches nothing.
 

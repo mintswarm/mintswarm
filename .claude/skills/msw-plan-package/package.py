@@ -10,8 +10,13 @@
     package.py pr JOB VALUES DATA_FILE   the PR package's data, as JSON
     package.py check PACKAGE MODE_LINE   exit 1 unless the plane can read the finished package
 
-`band` reads the `envelope` of the assessment's frontmatter through `mintswarm-runner tool frontmatter
-show` ($MSW_RUST_BIN when set, else runner-at-base.sh of this checkout), an absent or null
+Every `mintswarm-runner tool` this script runs goes through one helper, `runner`: `$MSW_RUST_BIN tool ...`
+when MSW_RUST_BIN is set, else runner-at-base.sh of this checkout with `--head origin/<work branch>`, so the
+binary is built at the work branch's tip, whatever a job's fork point; the work branch is MSW_WORK_BRANCH, or
+what `project-setup.py work-branch` beside runner-at-base.sh prints when it is unset, and one it cannot read
+is exit 2.
+
+`band` reads the `envelope` of the assessment's frontmatter through `tool frontmatter show`, an absent or null
 `hard_triggers` or `doubts` read as empty; when the tool cannot run, refuses the frontmatter or shows
 no envelope, it prints `unusable|unusable|`. `tldr` prints `bullets`, null when the plan has no usable
 TL;DR, and `plan`, the URL. It takes the section right after the plan's summary line when it is
@@ -41,16 +46,17 @@ the `fixed`, `disputed` and `left` counts; and `accepted`, a list of `round`, be
 is an integer of 0 or more. A missing file, a key missing or unknown, a bad value or a sha256 of another
 revision is exit 2, naming review-line.json and the key, in `review` and the three data builders alike.
 
-`plan` reads the plan's frontmatter as `band` reads an assessment's, outputs/decision.json,
-outputs/floor-run1.json and outputs/screen.json of JOB, and the glossary at commit BASE with the
-readers of .mintswarm/dogfood/plan-approval/decision.py. `design` reads the design's frontmatter and that
-glossary, and the session's DATA_FILE: `decisions` and `summary`, lists of texts; and, both optional,
-`revision`, such a list, and `decision`, a text; no list of it may be empty. `decomposition` reads the
-decomposition's frontmatter, the envelope of outputs/assessment.md and outputs/floor.json, whose result
-is null when the file is missing or was made for another decomposition. `pr` reads outputs/landing.json
-of JOB when it is there, and the session's DATA_FILE: `change`, a list of texts, and `links`, with
-`review` and the optional `others`, a list of `label` and `url`; and, both optional, `decision`, a text,
-and `external_steps`, a list of texts.
+`plan` reads the plan's frontmatter as `band` reads an assessment's, outputs/decision.json and
+outputs/floor-run1.json of JOB, the packages of outputs/screen.json through `tool screen packages`, and the
+plan's glossary changes against the glossary at commit BASE through `tool glossary changes`, the listing the
+auto-approval comment renders. `design` reads the design's frontmatter, its glossary changes through
+`tool glossary changes` as `plan` does, and the session's DATA_FILE: `decisions` and `summary`, lists of
+texts; and, both optional, `revision`, such a list, and `decision`, a text; no list of it may be empty.
+`decomposition` reads the decomposition's frontmatter, the envelope of outputs/assessment.md and
+outputs/floor.json, whose result is null when the file is missing or was made for another decomposition.
+`pr` reads outputs/landing.json of JOB when it is there, and the session's DATA_FILE: `change`, a list of
+texts, and `links`, with `review` and the optional `others`, a list of `label` and `url`; and, both
+optional, `decision`, a text, and `external_steps`, a list of texts.
 
 Text a model wrote goes through `plain`, which breaks every form GitHub links; the engine escapes HTML.
 Footprint paths, which the template shows in a code fence, keep their text (`literal`). The TL;DR
@@ -65,7 +71,6 @@ otherwise.
 """
 
 import hashlib
-import importlib.util
 import json
 import os
 import re
@@ -75,7 +80,8 @@ import unicodedata
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
-DECISION = ROOT / ".mintswarm/dogfood/plan-approval/decision.py"
+PROJECT_SETUP = ROOT / ".mintswarm/dogfood/project-setup.py"
+RUNNER_AT_BASE = ROOT / ".mintswarm/dogfood/runner-at-base.sh"
 
 NAMES = {
     "blocked": "Blocked",
@@ -107,19 +113,35 @@ class DataError(Exception):
     """Input that gives no package: exit 2."""
 
 
-def frontmatter_command(path: str) -> list:
-    """`tool frontmatter show PATH`: $MSW_RUST_BIN when set, else runner-at-base.sh of this checkout."""
+def work_branch() -> str:
+    """MSW_WORK_BRANCH, or the work branch `project-setup.py work-branch` prints when it is unset."""
+    branch = os.environ.get("MSW_WORK_BRANCH", "")
+    if branch:
+        return branch
+    try:
+        shown = subprocess.run([sys.executable, "-I", str(PROJECT_SETUP), "work-branch"], capture_output=True, cwd=ROOT)
+    except OSError as exc:
+        raise DataError(f"cannot read the work branch: {exc}") from exc
+    branch = shown.stdout.decode("utf-8", "replace").strip()
+    if shown.returncode != 0 or not branch or "\n" in branch:
+        raise DataError("project-setup.py work-branch gives no work branch")
+    return branch
+
+
+def runner(*args: str) -> list:
+    """The command line of `mintswarm-runner tool ARGS`: $MSW_RUST_BIN when set, else runner-at-base.sh of
+    this checkout, built at the work branch's tip."""
     binary = os.environ.get("MSW_RUST_BIN", "")
     if binary:
-        return [binary, "tool", "frontmatter", "show", path]
-    return ["bash", str(ROOT / ".mintswarm/dogfood/runner-at-base.sh"), "frontmatter", "show", path]
+        return [binary, "tool", *args]
+    return ["bash", str(RUNNER_AT_BASE), "--head", f"origin/{work_branch()}", *args]
 
 
 def shown_frontmatter(path: str):
     """The document's frontmatter as `tool frontmatter show` prints it, or None."""
     try:
-        shown = subprocess.run(frontmatter_command(path), capture_output=True)
-    except OSError:
+        shown = subprocess.run(runner("frontmatter", "show", path), capture_output=True)
+    except (OSError, DataError):
         return None
     if shown.returncode != 0:
         return None
@@ -379,19 +401,6 @@ def load_json(path: Path):
         raise DataError(f"cannot read {path}: {exc}") from exc
 
 
-def load_decision():
-    """decision.py of this checkout, with the floor its own main would load."""
-    try:
-        spec = importlib.util.spec_from_file_location("msw_plan_decision", DECISION)
-        module = importlib.util.module_from_spec(spec)
-        sys.dont_write_bytecode = True
-        spec.loader.exec_module(module)
-        module.floor = module.load_floor()
-    except (ImportError, OSError) as exc:
-        raise DataError(f"cannot load {DECISION}: {exc}") from exc
-    return module
-
-
 def decision_bullet(bullets: list) -> tuple:
     """The text of the TL;DR's `Maintainer:` bullet, or None, and the text of the other bullets."""
     asked, others = None, []
@@ -521,50 +530,36 @@ def size_data(size: dict, lines) -> dict:
     }
 
 
-def glossary_data(changes: dict, base: str) -> dict:
-    """The plan's glossary changes against the glossary at commit base: `status` is `none`,
-    `changes`, `unusable-plan` or `unusable-glossary`."""
-    data = {"status": "none", "adds": [], "changes": [], "removes": []}
-    terms, remove = changes.get("terms") or [], changes.get("remove") or []
-    if not terms and not remove:
-        return data
-    decision = load_decision()
+def glossary_data(artefact: Path, base: str) -> dict:
+    """The artefact's glossary changes against the glossary at commit base, as `tool glossary changes`
+    lists them, its texts made plain: `status` is `none`, `changes`, `unusable-plan` or `unusable-glossary`."""
+    shown = subprocess.run(
+        runner(
+            "glossary", "--worktree", str(ROOT), "changes", "--changes-from", str(artefact.resolve()), "--base", base
+        ),
+        capture_output=True,
+    )
+    if shown.returncode != 0:
+        raise DataError(f"tool glossary changes refused {artefact}: {shown.stderr.decode('utf-8', 'replace').strip()}")
     try:
-        terms = [decision.entry_of(entry) for entry in terms]
-    except decision.GlossaryError:
-        return dict(data, status="unusable-plan")
-    decision.floor.neutral_git_env()
-    try:
-        store = decision.floor.run(
-            ["git", "-C", str(ROOT), "rev-parse", "--path-format=absolute", "--git-common-dir"]
-        ).decode()
-        files = decision.glossary_files(base, store.rstrip("\n"))
-        if files is None:
-            return dict(data, status="unusable-glossary")
-        entries = decision.base_entries(files)
-    except (decision.GlossaryError, decision.floor.InputError):
-        return dict(data, status="unusable-glossary")
-    held = {}
-    for entry in entries:
-        held.setdefault(entry["term"].lower(), entry)
-    for entry in terms:
-        old = held.get(entry["term"].lower())
-        row = {key: plain(entry[key]) for key in ("term", "kind", "definition")}
-        if old is None:
-            data["adds"].append(row)
-            continue
-        lists = {"gains": [], "loses": []}
-        for name in decision.ENTRY_LINES:
-            for key, these, those in (("gains", entry, old), ("loses", old, entry)):
-                items = [item for item in these[name] if item not in those[name]]
-                if items:
-                    lists[key].append({"list": name, "items": plains(items)})
-        old_kind = plain(old["kind"]) if old["kind"] != entry["kind"] else None
-        data["changes"].append(dict(row, old_definition=plain(old["definition"]), old_kind=old_kind, **lists))
-    for term in remove:
-        old = held.get(term.lower())
-        data["removes"].append({"term": plain(term), "definition": plain(old["definition"]) if old else None})
-    return dict(data, status="changes")
+        listed = json.loads(shown.stdout.decode("utf-8"))
+        data = {"status": listed["status"], "adds": [], "changes": [], "removes": []}
+        for entry in listed["adds"]:
+            data["adds"].append({key: plain(entry[key]) for key in ("term", "kind", "definition")})
+        for entry in listed["changes"]:
+            row = {key: plain(entry[key]) for key in ("term", "kind", "definition", "old_definition")}
+            row["old_kind"] = None if entry["old_kind"] is None else plain(entry["old_kind"])
+            for key in ("gains", "loses"):
+                row[key] = [{"list": found["list"], "items": plains(found["items"])} for found in entry[key]]
+            data["changes"].append(row)
+        for entry in listed["removes"]:
+            definition = entry["definition"]
+            data["removes"].append(
+                {"term": plain(entry["term"]), "definition": None if definition is None else plain(definition)}
+            )
+    except (ValueError, KeyError, TypeError) as exc:
+        raise DataError(f"tool glossary changes printed no listing for {artefact}") from exc
+    return data
 
 
 def fact(record, *keys):
@@ -576,6 +571,24 @@ def fact(record, *keys):
     return None if record is None else plain(record)
 
 
+def screened(path: Path):
+    """The packages of the screen record at path as `tool screen packages` prints them, or None for a record it
+    answers `unusable-record`; a run that fails or prints neither raises DataError, since it says nothing of the
+    record."""
+    shown = subprocess.run(runner("screen", "packages", "--record", str(path.resolve())), capture_output=True)
+    if shown.returncode != 0:
+        raise DataError(f"tool screen packages refused {path}: {shown.stderr.decode('utf-8', 'replace').strip()}")
+    try:
+        listed = json.loads(shown.stdout.decode("utf-8"))
+        if listed["status"] == "unusable-record":
+            return None
+        if listed["status"] == "usable" and isinstance(listed["packages"], list):
+            return listed["packages"]
+    except (ValueError, TypeError, KeyError):
+        pass
+    raise DataError(f"tool screen packages printed no listing for {path}")
+
+
 def screen_data(declared, path: Path) -> list:
     """One row per package the plan declares, its `status` `screened`, `unscreened`, `not-listed`,
     `no-record` or `unusable-record`."""
@@ -585,11 +598,9 @@ def screen_data(declared, path: Path) -> list:
     if not path.is_file():
         missing = "no-record"
     else:
-        floor = load_decision().floor
-        try:
-            listed = list(floor.parse_screen(path.read_text(encoding="utf-8"))["packages"])
-        except (floor.ScreenError, OSError, UnicodeDecodeError):
-            missing = "unusable-record"
+        listed = screened(path)
+        if listed is None:
+            listed, missing = [], "unusable-record"
     rows = []
     for dependency in declared:
         key = (dependency["name"], dependency["manifest"])
@@ -641,7 +652,7 @@ def plan_data(job: Path, base: str, values: dict) -> dict:
         "urls": values["urls"],
         "footprint": footprint_data(footprint),
         "size": size_data(frontmatter.get("size") or {}, values["size"]),
-        "glossary": glossary_data(frontmatter.get("glossary") or {}, base),
+        "glossary": glossary_data(plan, base),
         "floor_hits": hits,
         "packages": screen_data(footprint.get("new_dependencies"), job / "outputs/screen.json"),
         "related": related_data(frontmatter.get("related")),
@@ -802,7 +813,7 @@ def design_data(job: Path, base: str, values: dict, data_file: Path) -> dict:
         data,
         questions=[question_data(q) for q in frontmatter.get("questions") or []],
         urls=values["urls"],
-        glossary=glossary_data(frontmatter.get("glossary") or {}, base),
+        glossary=glossary_data(job / "inputs/artefacts/design.md", base),
         related=related_data(frontmatter.get("related")),
         commands=values["commands"],
         review=review_data(job, "design"),
