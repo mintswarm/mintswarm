@@ -58,11 +58,11 @@ pub use repo_stores::{
 };
 pub(crate) use retry::redact;
 pub use retry::{FetchFailure, UnrecognisedFailure};
-pub use snapshot::{Pinned, Snapshots, read_blobs, snapshots_path};
+pub use snapshot::{Pinned, Snapshots, read_blobs, snapshots_path, write_location_tree};
 pub use store::{Checkout, GIT_REQUIREMENT, job_head_ref, store_path};
 pub use work_root::{
-    CloneMode, CloneReport, ItemReposError, ItemRootError, RepoSource, WorkName, WorkNameError,
-    WorkRoot, item_repos, move_tree,
+    CloneMode, CloneReport, DefinitionsSource, ItemReposError, ItemRootError, RepoSource, WorkName,
+    WorkNameError, WorkRoot, item_repos, move_tree,
 };
 
 /// What went wrong in the git adapter.
@@ -182,6 +182,14 @@ pub enum GitError {
     /// A destination that already exists.
     #[error("{0} already exists")]
     Exists(PathBuf),
+    /// A location path under which a commit's tree holds nothing, or that names a file.
+    #[error("the location `{path}` holds no file at {commit}")]
+    EmptyLocation {
+        /// The location's path in the tree.
+        path: String,
+        /// The full id of the commit.
+        commit: String,
+    },
     /// An operation this adapter does not implement yet.
     #[error("{0} is not supported by the git adapter yet")]
     Unsupported(&'static str),

@@ -128,8 +128,6 @@ pub(crate) fn script_from_pr(responder: &Responder, opened: bool) {
     } else {
         responder.reply(200, open_pull());
     }
-    // the issue read for pr_opened
-    responder.reply(200, issue(&["mintswarm"]));
     // handoff-artefact: the list, the create, the list again and the read-back
     responder.reply(200, artefacts(&[PIPELINE_STATE]));
     responder.reply(201, ARTIFACT_CREATED);
@@ -155,7 +153,6 @@ fn requests_from_pr(opened: bool) -> Vec<(String, String)> {
         pairs.push(("POST", PULLS_PATH));
     }
     pairs.extend([
-        ("GET", ISSUE_PATH),
         ("GET", LIST_PATH),
         ("POST", ARTIFACTS_PATH),
         ("GET", LIST_PATH),
@@ -264,8 +261,8 @@ async fn a_full_run_with_local_gates_takes_the_fourteen_steps_in_order() {
     assert_eq!(opened["base"], "master");
     assert_eq!(opened["title"], TITLE);
     assert_eq!(opened["body"], "The body.\n\nCloses #1\n");
-    assert_eq!(body(&requests[4])["name"], handoff_name());
-    assert_eq!(body(&requests[4])["body"], HANDOFF);
+    assert_eq!(body(&requests[3])["name"], handoff_name());
+    assert_eq!(body(&requests[3])["body"], HANDOFF);
     let binding = format!(
         "step handoff-artefact: handoff {} 2 https://github.com/acme/widgets/issues/1/artifacts/2",
         mintswarm_domain::digest::sha256_hex(HANDOFF.as_bytes())
@@ -276,7 +273,7 @@ async fn a_full_run_with_local_gates_takes_the_fourteen_steps_in_order() {
         ran.stdout
     );
     let date = format_utc_seconds(NOW);
-    let state = body(&requests[11]);
+    let state = body(&requests[10]);
     assert_eq!(
         state["body"],
         format!(
@@ -286,9 +283,9 @@ async fn a_full_run_with_local_gates_takes_the_fourteen_steps_in_order() {
     );
     let label = &requests[requests.len() - 2];
     assert_eq!(body(label), json!({ "labels": ["msw-state:in review"] }));
-    // pr_opened after the pr step, state_changed after the state step
+    // no pr_opened, which the plane records; state_changed after the state step
     let recorded: Vec<&str> = job.facts().iter().map(|fact| fact.kind().tag()).collect();
-    assert_eq!(recorded, ["pr_opened", "state_changed"]);
+    assert_eq!(recorded, ["state_changed"]);
     assert!(
         ran.stdout
             .lines()
@@ -313,7 +310,7 @@ async fn without_local_gates_no_gate_runs() {
     assert!(!job.path(".mintswarm/job/outputs/gates.md").exists());
     assert!(!job.rounds().exists());
     assert!(
-        body(&responder.requests()[11])["body"]
+        body(&responder.requests()[10])["body"]
             .as_str()
             .is_some_and(|text| text.contains("gates left to CI; pushed; draft PR #42"))
     );

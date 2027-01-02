@@ -26,7 +26,8 @@ Under its heading the package shows, in this order and without opening anything:
 1. the decision asked for, with what it asks of the maintainer when the data file says so;
 2. each open question with its recommendation, or a line saying that the design leaves none open;
 3. the decisions the design takes, as the data file sums them up;
-4. the link to the design artifact.
+4. the review line, from `outputs/review-line.json` of the design's job (Session procedure, step 23, "The review line" in `.mintswarm/dogfood/github/README.md`): the rounds, the last verdict, the finding counts by severity with the fixed, disputed and left counts, and the accepted findings with the full URL of each round's review artefact that holds them;
+5. the link to the design artifact.
 
 Everything else is folded, one `<details>` block for each:
 

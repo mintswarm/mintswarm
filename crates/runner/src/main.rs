@@ -409,7 +409,7 @@ enum Tool {
     #[command(
         name = "pr",
         disable_help_flag = true,
-        override_usage = "mintswarm-runner tool pr --worktree DIR open --repo OWNER/NAME --head BRANCH --base BRANCH --title TITLE --body-file PATH --issue N --config-commit COMMIT [--labels NAMES]"
+        override_usage = "mintswarm-runner tool pr --worktree DIR open --repo OWNER/NAME --head BRANCH --base BRANCH --title TITLE --body-file PATH [--labels NAMES]"
     )]
     Pr {
         /// The tool's arguments, checked by the tool itself
@@ -1240,10 +1240,9 @@ fn main() -> ExitCode {
             artefact_name::run(&argv, &mut io::stdout().lock(), &mut io::stderr())
         }
         Command::Tool(Tool::Pr { .. }) => {
-            let (argv, worktree) = or_exit!(worker("pr"));
+            let (argv, _) = or_exit!(worker("pr"));
             pr::run(
                 &argv,
-                &worktree,
                 &|name| std::env::var_os(name),
                 GITHUB_API,
                 &mut io::stdout().lock(),

@@ -1,20 +1,17 @@
 //! `mintswarm-runner tool artefact` and `tool pr open` against a scripted local GitHub, the fake
 //! GitHub of the publish helper's cases (a) to (i):
 //! each tool's `run` is called with an environment closure and the responder's address, so the
-//! caller's `MSW_TOKEN` plays no part. `pr open` runs in a temporary repository whose config is
-//! committed at `--config-commit`, and records `pr_opened` in a temporary `MINTSWARM_JOURNAL`.
+//! caller's `MSW_TOKEN` plays no part. `pr open` runs with a temporary `MINTSWARM_JOURNAL`, in
+//! which it records nothing.
 //! Failures are checked by exit class and the stderr prefix, never by wording.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use mintswarm_domain::ArtefactKind;
 use mintswarm_domain::digest::sha256_hex;
-use mintswarm_domain::facts::Fact;
-use mintswarm_domain::facts::catalogue::PrAuthor;
 use mintswarm_domain::ids::IssueNumber;
 use mintswarm_github::test_fixtures::responder::{Request, Responder};
 use mintswarm_github::test_fixtures::writes::{ARTIFACT_CREATED, ARTIFACT_UPDATED};
@@ -33,7 +30,6 @@ const PULLS_PATH: &str = "/repos/acme/widgets/pulls";
 const LOOKUP_PATH: &str =
     "/repos/acme/widgets/pulls?state=open&head=acme%3Amintswarm%2F941-x&per_page=100&page=1";
 const LABELS_PATH: &str = "/repos/acme/widgets/issues/42/labels";
-const ISSUE_PATH: &str = "/repos/acme/widgets/issues/941";
 const CREATED_PULL: &str =
     r#"{"number": 42, "html_url": "https://github.com/acme/widgets/pull/42", "state": "open"}"#;
 
@@ -51,143 +47,33 @@ enum Tool {
     Pr,
 }
 
-/// The setup file the item config is read through: `acme/widgets` on `master`, with both
-/// locations at `.mintswarm`.
-const SETUP: &str = "project: widgets
-repositories:
-  - { repo_key: acme--widgets, repo: acme/widgets, work_branch: master }
-trackers:
-  - { tracker_key: acme--widgets, repo: acme/widgets }
-locations:
-  definitions: { repo: acme/widgets, ref: master, path: .mintswarm }
-  settings: { repo: acme/widgets, ref: master, path: .mintswarm }
-memories: { backend: github-branch, repo: acme/widgets, branch: mintswarm-memories }
-decision_tracker: acme--widgets
-";
+/// A temporary journal directory, which `MINTSWARM_JOURNAL` names.
+struct Journal(TempDir);
 
-/// The config committed in the repository `pr open` runs in.
-const CONFIG: &str = "tracker:
-  kinds:
-    implementation: { issue_type: Task }
-  components:
-    source: labels
-    label: \"component:{name}\"
-components:
-  runner:
-    paths: [\"crates/runner/**\"]
-pipeline:
-  plan:
-    approval:
-      mode: human
-  plan-review: { max_rounds: 3 }
-  design-review: { max_rounds: 3 }
-  decomposition-review: { max_rounds: 3 }
-  review: { max_rounds: 5 }
-  landing:
-    mode: human
-    footprint: { lines_factor: 1.5 }
-";
-
-/// A repository with [`CONFIG`] committed, and a journal directory beside it.
-struct Repo {
-    dir: TempDir,
-    journal: TempDir,
-    commit: String,
-}
-
-impl Repo {
-    fn new() -> Repo {
-        let dir = TempDir::new().unwrap();
-        let git = |args: &[&str]| {
-            let output = Command::new("git")
-                .args(args)
-                .current_dir(dir.path())
-                .env_remove("GIT_DIR")
-                .env_remove("GIT_WORK_TREE")
-                .env_remove("GIT_INDEX_FILE")
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_AUTHOR_NAME", "Fixture")
-                .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
-                .env("GIT_COMMITTER_NAME", "Fixture")
-                .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
-                .output()
-                .unwrap();
-            assert!(output.status.success(), "git {args:?}");
-            String::from_utf8(output.stdout).unwrap().trim().to_owned()
-        };
-        git(&["-c", "init.defaultBranch=master", "init", "-q"]);
-        std::fs::create_dir_all(dir.path().join(".mintswarm")).unwrap();
-        std::fs::write(dir.path().join(".mintswarm/config.yaml"), CONFIG).unwrap();
-        std::fs::create_dir_all(dir.path().join(".mintswarm/dogfood")).unwrap();
-        std::fs::write(
-            dir.path().join(".mintswarm/dogfood/project-setup.yaml"),
-            SETUP,
-        )
-        .unwrap();
-        git(&[
-            "add",
-            ".mintswarm/config.yaml",
-            ".mintswarm/dogfood/project-setup.yaml",
-        ]);
-        git(&["commit", "-q", "-m", "config"]);
-        let commit = git(&["rev-parse", "HEAD"]);
-        Repo {
-            dir,
-            journal: TempDir::new().unwrap(),
-            commit,
-        }
+impl Journal {
+    fn new() -> Journal {
+        Journal(TempDir::new().unwrap())
     }
 
-    /// The facts in the journal, in line order.
-    fn facts(&self) -> Vec<Fact> {
-        mintswarm_proto::otlp::journal::read(self.journal.path())
+    /// The journal's day files; a tool that records nothing leaves none.
+    fn day_files(&self) -> Vec<PathBuf> {
+        std::fs::read_dir(self.0.path())
             .unwrap()
-            .flat_map(|day| day.unwrap().into_facts())
+            .map(|entry| entry.unwrap().path())
             .collect()
     }
 }
 
-/// Issue 941 as GitHub answers it: a Task with the runner component.
-fn issue_941() -> String {
-    serde_json::json!({
-        "number": 941,
-        "type": { "name": "Task" },
-        "labels": [{ "name": "mintswarm" }, { "name": "component:runner" }],
-        "created_at": "2026-12-01T08:00:00Z",
-    })
-    .to_string()
-}
-
 /// Runs `tool` with `args` on a blocking thread, so its own runtime does not nest in the test's,
-/// with `token` and the repository's journal as the only environment, the repository as the
-/// working directory and the responder's address as the API.
+/// with `token` and a fresh journal as the only environment and the responder's address as the
+/// API.
 async fn run(tool: Tool, args: Vec<String>, token: Option<&str>, base: &str) -> Ran {
-    let repo = Repo::new();
-    run_in(&repo, tool, args, token, base).await
+    run_in(&Journal::new(), tool, args, token, base).await
 }
 
+/// [`run`] with `journal` as the journal.
 async fn run_in(
-    repo: &Repo,
-    tool: Tool,
-    args: Vec<String>,
-    token: Option<&str>,
-    base: &str,
-) -> Ran {
-    run_with_journal(
-        repo.dir.path(),
-        repo.journal.path(),
-        tool,
-        args,
-        token,
-        base,
-    )
-    .await
-}
-
-async fn run_with_journal(
-    cwd: &Path,
-    journal: &Path,
+    journal: &Journal,
     tool: Tool,
     args: Vec<String>,
     token: Option<&str>,
@@ -195,8 +81,7 @@ async fn run_with_journal(
 ) -> Ran {
     let token = token.map(OsString::from);
     let base = base.to_owned();
-    let cwd: PathBuf = cwd.to_owned();
-    let journal = journal.as_os_str().to_owned();
+    let journal = journal.0.path().as_os_str().to_owned();
     tokio::task::spawn_blocking(move || {
         let argv: Vec<OsString> = args.into_iter().map(OsString::from).collect();
         let env = |name: &str| match name {
@@ -207,7 +92,7 @@ async fn run_with_journal(
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let outcome: Outcome = match tool {
             Tool::Artefact => artefact::run(&argv, &env, &base, &mut out, &mut err),
-            Tool::Pr => pr::run(&argv, &cwd, &env, &base, &mut out, &mut err),
+            Tool::Pr => pr::run(&argv, &env, &base, &mut out, &mut err),
         };
         Ran {
             code: exit::code(&outcome),
@@ -223,15 +108,7 @@ fn strings(args: &[&str]) -> Vec<String> {
     args.iter().map(|arg| (*arg).to_owned()).collect()
 }
 
-/// `pr open` from `mintswarm/941-x` into `master` with `body`, for issue 941 with the config at
-/// `commit`, plus `extra`.
-fn open_args_at(body: &Path, commit: &str, extra: &[&str]) -> Vec<String> {
-    let mut args = open_args(body, &["--issue", "941", "--config-commit", commit]);
-    args.extend(strings(extra));
-    args
-}
-
-/// `pr open` from `mintswarm/941-x` into `master` with `body`, plus `extra`, without the issue.
+/// `pr open` from `mintswarm/941-x` into `master` with `body`, plus `extra`.
 fn open_args(body: &Path, extra: &[&str]) -> Vec<String> {
     let mut args = strings(&[
         "open",
@@ -654,27 +531,26 @@ async fn two_artefacts_under_one_candidate_name_write_nothing() {
 #[tokio::test(flavor = "multi_thread")]
 async fn pr_open_opens_a_draft_with_labels_once() {
     let (_dir, body) = file("The body.");
-    let repo = Repo::new();
+    let journal = Journal::new();
     let responder = Responder::start().await;
     responder.reply(200, "[]");
     responder.reply(201, CREATED_PULL);
     responder.reply(200, r#"[{"name":"mintswarm"},{"name":"component:runner"}]"#);
-    responder.reply(200, issue_941());
     // A space after the comma is trimmed, so the second name is the component label itself.
-    let args = open_args_at(
-        &body,
-        &repo.commit,
-        &["--labels", "mintswarm, component:runner"],
-    );
-    let ran = run_in(&repo, Tool::Pr, args.clone(), Some(TOKEN), &responder.base).await;
+    let args = open_args(&body, &["--labels", "mintswarm, component:runner"]);
+    let ran = run_in(
+        &journal,
+        Tool::Pr,
+        args.clone(),
+        Some(TOKEN),
+        &responder.base,
+    )
+    .await;
     assert_eq!(ran.code, 0, "{}", ran.stderr);
     assert_eq!(ran.stdout, "42\n");
     let first = responder.requests();
-    assert_eq!(methods(&first), ["GET", "POST", "POST", "GET"]);
-    assert_eq!(
-        paths(&first),
-        [LOOKUP_PATH, PULLS_PATH, LABELS_PATH, ISSUE_PATH]
-    );
+    assert_eq!(methods(&first), ["GET", "POST", "POST"]);
+    assert_eq!(paths(&first), [LOOKUP_PATH, PULLS_PATH, LABELS_PATH]);
     let sent = json(&first[1]);
     assert_eq!(sent["draft"], true);
     assert_eq!(sent["head"], "mintswarm/941-x");
@@ -689,72 +565,36 @@ async fn pr_open_opens_a_draft_with_labels_once() {
 
     responder.reply(200, open_pull());
     responder.reply(200, r#"[{"name":"mintswarm"},{"name":"component:runner"}]"#);
-    responder.reply(200, issue_941());
-    let ran = run_in(&repo, Tool::Pr, args, Some(TOKEN), &responder.base).await;
+    let ran = run_in(&journal, Tool::Pr, args, Some(TOKEN), &responder.base).await;
     assert_eq!(ran.code, 0, "{}", ran.stderr);
     assert_eq!(ran.stdout, "42\n");
     let second = &responder.requests()[first.len()..];
-    assert_eq!(paths(second), [LOOKUP_PATH, LABELS_PATH, ISSUE_PATH]);
+    assert_eq!(paths(second), [LOOKUP_PATH, LABELS_PATH]);
     assert!(
         second
             .iter()
             .all(|request| !(request.method == "POST" && request.path == PULLS_PATH))
     );
 
-    // Each run recorded pr_opened; the found PR derives the same fact id.
-    let facts = repo.facts();
-    assert_eq!(facts.len(), 2);
-    for fact in &facts {
-        let Fact::PrOpened(log) = fact else {
-            panic!("not pr_opened: {fact:?}");
-        };
-        assert_eq!(log.attributes.pr.number, 42);
-        assert_eq!(log.attributes.pr.authored_by, PrAuthor::Factory);
-        assert_eq!(log.item.key().to_string(), "github.com/acme/widgets#941");
-        assert_eq!(log.item.components(), ["runner"]);
-    }
-    assert_eq!(facts[0].fact_id(), facts[1].fact_id());
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn pr_open_exits_2_when_the_fact_is_not_recorded() {
-    let (dir, body) = file("The body.");
-    let repo = Repo::new();
-    let not_a_directory = dir.path().join("journal-file");
-    std::fs::write(&not_a_directory, "").unwrap();
-    let responder = Responder::start().await;
-    responder.reply(200, open_pull());
-    responder.reply(200, issue_941());
-    let ran = run_with_journal(
-        repo.dir.path(),
-        &not_a_directory,
-        Tool::Pr,
-        open_args_at(&body, &repo.commit, &[]),
-        Some(TOKEN),
-        &responder.base,
-    )
-    .await;
-    assert_eq!(ran.code, 2, "{}", ran.stderr);
-    assert!(ran.stderr.starts_with("pr: "), "{}", ran.stderr);
-    assert!(ran.stdout.is_empty());
-    assert_eq!(paths(&responder.requests()), [LOOKUP_PATH, ISSUE_PATH]);
+    // Neither run recorded a fact: the plane records the PR's pr_opened.
+    assert_eq!(journal.day_files(), Vec::<PathBuf>::new());
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn without_a_token_neither_tool_sends_a_request() {
     let (_dir, path) = file("Text.");
-    let repo = Repo::new();
+    let journal = Journal::new();
     let responder = Responder::start().await;
     for token in [None, Some("")] {
         for (tool, args, prefix) in [
             (Tool::Artefact, kind_args("plan", &path), "artefact: "),
             (
                 Tool::Pr,
-                open_args_at(&path, &repo.commit, &["--labels", "mintswarm"]),
+                open_args(&path, &["--labels", "mintswarm"]),
                 "pr: ",
             ),
         ] {
-            let ran = run_in(&repo, tool, args, token, &responder.base).await;
+            let ran = run_in(&journal, tool, args, token, &responder.base).await;
             assert_eq!(ran.code, 2, "{token:?}");
             assert!(ran.stderr.starts_with(prefix), "{}", ran.stderr);
             assert!(ran.stderr.contains("MSW_TOKEN"), "{}", ran.stderr);
@@ -767,8 +607,7 @@ async fn without_a_token_neither_tool_sends_a_request() {
 #[tokio::test(flavor = "multi_thread")]
 async fn usage_errors_send_no_request() {
     let (_dir, path) = file("Text.");
-    let repo = Repo::new();
-    let commit = repo.commit.as_str();
+    let journal = Journal::new();
     let responder = Responder::start().await;
     let missing = path.with_file_name("missing.md");
     let cases: Vec<(Tool, Vec<String>)> = vec![
@@ -786,29 +625,9 @@ async fn usage_errors_send_no_request() {
         ),
         (Tool::Pr, strings(&["open", "--repo", "acme/widgets"])),
         (Tool::Pr, strings(&[])),
-        (
-            Tool::Pr,
-            open_args_at(&path, commit, &["--labels", "mintswarm,"]),
-        ),
-        (
-            Tool::Pr,
-            open_args_at(&path, commit, &["--labels", "mintswarm, ,x"]),
-        ),
-        (Tool::Pr, open_args_at(&missing, commit, &[])),
-        // Without the issue, with an issue that is no number, and with a commit that is not one.
-        (Tool::Pr, open_args(&path, &["--config-commit", commit])),
-        (Tool::Pr, open_args(&path, &["--issue", "941"])),
-        (
-            Tool::Pr,
-            open_args(&path, &["--issue", "x", "--config-commit", commit]),
-        ),
-        (
-            Tool::Pr,
-            open_args(
-                &path,
-                &["--issue", "941", "--config-commit", &"0".repeat(40)],
-            ),
-        ),
+        (Tool::Pr, open_args(&path, &["--labels", "mintswarm,"])),
+        (Tool::Pr, open_args(&path, &["--labels", "mintswarm, ,x"])),
+        (Tool::Pr, open_args(&missing, &[])),
         (
             Tool::Pr,
             strings(&[
@@ -823,15 +642,11 @@ async fn usage_errors_send_no_request() {
                 "t",
                 "--body-file",
                 path.to_str().unwrap(),
-                "--issue",
-                "941",
-                "--config-commit",
-                commit,
             ]),
         ),
     ];
     for (tool, args) in cases {
-        let ran = run_in(&repo, tool, args.clone(), Some(TOKEN), &responder.base).await;
+        let ran = run_in(&journal, tool, args.clone(), Some(TOKEN), &responder.base).await;
         assert_eq!(ran.code, 2, "{args:?}");
         assert!(ran.stdout.is_empty(), "{args:?}");
         let prefix = match tool {

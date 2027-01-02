@@ -5483,3 +5483,20 @@ terms:
     see: ["manifest flow"]
     not: ["setup step"]
     refs: ["docs/architecture/authentication.md"]
+
+  - term: "release tag"
+    definition: >-
+      The annotated tag vX.Y.Z or vX.Y.Z-pre that marks a mintswarm release, made by the keeper
+      on a commit whose workspace version it names; pushing it runs the release workflow.
+    kind: "project"
+    see: ["keeper"]
+    refs: ["CONTRIBUTING.md#releases", ".github/workflows/release.yml"]
+
+  - term: "App hook config"
+    definition: >-
+      A GitHub App's own webhook configuration, its URL, content type, secret and TLS check,
+      which GitHub serves and changes at /app/hook/config for a request signed with that App's
+      JWT.
+    kind: "domain"
+    see: ["webhook secret", "App role"]
+    refs: ["docs/architecture/authentication.md#forwarding-github-webhooks-to-a-local-plane"]

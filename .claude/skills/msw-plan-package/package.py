@@ -6,6 +6,7 @@
     package.py plan JOB BASE VALUES      the plan package's data, as JSON
     package.py design JOB BASE VALUES DATA_FILE   the design package's data, as JSON
     package.py decomposition JOB VALUES  the decomposition package's data, as JSON
+    package.py review JOB KIND           exit 2 unless the job's review file reads, for the KIND artefact
     package.py pr JOB VALUES DATA_FILE   the PR package's data, as JSON
     package.py check PACKAGE MODE_LINE   exit 1 unless the plane can read the finished package
 
@@ -35,6 +36,15 @@ since a strict render faults on a missing one. VALUES is a JSON file of what the
 - for `decomposition`: `urls` (decomposition and assessment), `commands`, `judged` (whether the session
   approves it under the judged-80 policy) and `remark`;
 - for `pr`: `plan_mode` and `landing_mode`.
+
+`plan`, `design` and `decomposition` each read outputs/review-line.json of JOB, the review file the
+session writes when the artefact review rounds end, as `review` checks it. It holds exactly `sha256`,
+the sha256 of inputs/artefacts/KIND.md when the rounds ended; `rounds`, at least 1; `verdict`, `pass`
+or `changes_required`; `findings`, a count per severity (`blocker`, `major`, `minor`, `nit`); `answers`,
+the `fixed`, `disputed` and `left` counts; and `accepted`, a list of `round`, between 1 and `rounds`,
+`url`, a https://github.com/ URL, and `findings`, a non-empty list of `id` and `severity`. Every count
+is an integer of 0 or more. A missing file, a key missing or unknown, a bad value or a sha256 of another
+revision is exit 2, naming review-line.json and the key, in `review` and the three data builders alike.
 
 `plan` reads the plan's frontmatter as `band` reads an assessment's, outputs/decision.json and
 outputs/floor-run1.json of JOB, the packages of outputs/screen.json through `tool screen packages`, and the
@@ -648,6 +658,7 @@ def plan_data(job: Path, base: str, values: dict) -> dict:
         "remark": remark,
         "mode_line": values["mode_line"],
         "commands": values["commands"],
+        "review": review_data(job, "plan"),
     }
 
 
@@ -697,6 +708,85 @@ def session_url(value, key: str) -> str:
     return value
 
 
+# --- the review line -----------------------------------------------------------
+
+REVIEW_KINDS = ("plan", "design", "decomposition")
+SEVERITIES = ("blocker", "major", "minor", "nit")
+ANSWERS = ("fixed", "disputed", "left")
+
+
+def review_count(value, key: str, least: int = 0) -> int:
+    """A count of at least `least`; a boolean is none."""
+    if type(value) is not int or value < least:
+        raise DataError(f"{key} is not an integer of {least} or more")
+    return value
+
+
+def review_counts(value, key: str, names: tuple) -> dict:
+    counts = session_object(value, key, names)
+    return {name: review_count(counts[name], f"{key}.{name}") for name in names}
+
+
+def review_accepted(value, rounds: int) -> list:
+    if not isinstance(value, list):
+        raise DataError("accepted is not a list")
+    groups = []
+    for k, group in enumerate(value):
+        key = f"accepted[{k}]"
+        group = session_object(group, key, ("round", "url", "findings"))
+        round_ = review_count(group["round"], f"{key}.round", 1)
+        if round_ > rounds:
+            raise DataError(f"{key}.round is past rounds ({rounds})")
+        url = group["url"]
+        if not isinstance(url, str) or not re.fullmatch(r"https://github\.com/[^\s()<>\[\]]+", url):
+            raise DataError(f"{key}.url is not a https://github.com/ URL")
+        if not isinstance(group["findings"], list) or not group["findings"]:
+            raise DataError(f"{key}.findings is not a list of findings")
+        findings = []
+        for j, finding in enumerate(group["findings"]):
+            finding = session_object(finding, f"{key}.findings[{j}]", ("id", "severity"))
+            if not isinstance(finding["id"], str) or not plain(finding["id"]):
+                raise DataError(f"{key}.findings[{j}].id is not a text")
+            if finding["severity"] not in SEVERITIES:
+                raise DataError(f"{key}.findings[{j}].severity is not one of {', '.join(SEVERITIES)}")
+            findings.append({"id": plain(finding["id"]), "severity": finding["severity"]})
+        groups.append({"round": round_, "url": url, "findings": findings})
+    return groups
+
+
+def review_data(job: Path, kind: str) -> dict:
+    """The review line's data from outputs/review-line.json of JOB, bound to inputs/artefacts/KIND.md;
+    DataError names the file and the key."""
+    path = job / "outputs/review-line.json"
+    try:
+        if not path.is_file():
+            raise DataError("the file is missing: the session writes it when the review rounds end")
+        data = session_object(
+            load_json(path), "the file", ("sha256", "rounds", "verdict", "findings", "answers", "accepted")
+        )
+        artefact = job / f"inputs/artefacts/{kind}.md"
+        if not isinstance(data["sha256"], str) or not re.fullmatch(r"[0-9a-f]{64}", data["sha256"]):
+            raise DataError("sha256 is not a sha256")
+        try:
+            laid_out = hashlib.sha256(artefact.read_bytes()).hexdigest()
+        except OSError as exc:
+            raise DataError(f"sha256 binds no artefact, as inputs/artefacts/{kind}.md does not read: {exc}") from exc
+        if data["sha256"] != laid_out:
+            raise DataError(f"sha256 is of another revision than inputs/artefacts/{kind}.md")
+        rounds = review_count(data["rounds"], "rounds", 1)
+        if data["verdict"] not in ("pass", "changes_required"):
+            raise DataError("verdict is neither pass nor changes_required")
+        return {
+            "rounds": rounds,
+            "verdict": data["verdict"],
+            "findings": review_counts(data["findings"], "findings", SEVERITIES),
+            "answers": review_counts(data["answers"], "answers", ANSWERS),
+            "accepted": review_accepted(data["accepted"], rounds),
+        }
+    except DataError as exc:
+        raise DataError(f"the review file {path}: {exc}") from exc
+
+
 # --- the design package -------------------------------------------------------
 
 
@@ -725,6 +815,7 @@ def design_data(job: Path, base: str, values: dict, data_file: Path) -> dict:
         glossary=glossary_data(job / "inputs/artefacts/design.md", base),
         related=related_data(frontmatter.get("related")),
         commands=values["commands"],
+        review=review_data(job, "design"),
     )
 
 
@@ -779,6 +870,7 @@ def decomposition_data(job: Path, values: dict) -> dict:
         "related": related_data(frontmatter.get("related")),
         "remark": remark,
         "commands": values["commands"],
+        "review": review_data(job, "decomposition"),
     }
 
 
@@ -868,6 +960,8 @@ def main(argv: list) -> int:
             return emit(design_data(Path(args[0]), args[1], load_json(Path(args[2])), Path(args[3])))
         elif command == "decomposition" and len(args) == 2:
             return emit(decomposition_data(Path(args[0]), load_json(Path(args[1]))))
+        elif command == "review" and len(args) == 2 and args[1] in REVIEW_KINDS:
+            review_data(Path(args[0]), args[1])
         elif command == "pr" and len(args) == 3:
             return emit(pr_data(Path(args[0]), load_json(Path(args[1])), Path(args[2])))
         elif command == "check" and len(args) == 2:

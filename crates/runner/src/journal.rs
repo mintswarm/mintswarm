@@ -1,7 +1,6 @@
 //! The journal writer: the one append path to the fact journal, which
-//! `mintswarm-runner tool fact append`, `end`, `sweep`, `request`, `decision` and `root`, `tool
-//! field state set` (its `state_changed`) and `tool pr open` and `tool ship` (their `pr_opened`)
-//! write through. The readers read the day files through `mintswarm_proto::otlp::journal`.
+//! `mintswarm-runner tool fact append`, `end`, `sweep`, `request`, `decision` and `root` and
+//! `tool field state set` (its `state_changed`, and `tool ship`'s through it) write through. The readers read the day files through `mintswarm_proto::otlp::journal`.
 //! `docs/architecture/metrics.md`, under "The journal", is the specification it follows.
 //!
 //! The journal is a directory: `MINTSWARM_JOURNAL` when it is set and not empty, else

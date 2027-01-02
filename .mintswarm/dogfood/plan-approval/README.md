@@ -125,7 +125,8 @@ Under its heading the package shows, in this order and without opening anything:
 2. each open question with its recommendation, then each assumption as one line with the option taken;
 3. the band and confidence with the reason, the hard triggers listed, if any, and each doubt's statement, or a line saying that no assessment ran or that it is not usable (a waived trigger with a safe verdict is listed too, since the package does not read the waivers);
 4. the other TL;DR bullets, or a line saying that the plan has no usable TL;DR;
-5. the link to the plan artifact.
+5. the review line, from `outputs/review-line.json` of the plan's job (Session procedure, step 23, "The review line"): the rounds, the last verdict, the finding counts by severity with the fixed, disputed and left counts, and the accepted findings with the full URL of each round's review artefact that holds them;
+6. the link to the plan artifact.
 
 Everything else is folded, one `<details>` block for each:
 
