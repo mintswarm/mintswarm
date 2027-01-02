@@ -18,8 +18,8 @@
 //! access tokens a joined runner calls the plane with come from [`plane_auth`]. The gate
 //! result cache's store, which `tool gate-select` reads and `tool run-gates`, the gate runner,
 //! reads, records to and evicts, is [`gate_cache`]. The fact journal's one writer, which
-//! `tool fact append`, `end`, `sweep`, `request`, `decision` and `root`, `tool field state set`
-//! and `tool pr open` (and `tool ship` through it) write through, is [`journal`]; `tool fact
+//! `tool fact append`, `end`, `sweep`, `request`, `decision` and `root` and `tool field state
+//! set` (and `tool ship` through it) write through, is [`journal`]; `tool fact
 //! end`, `sweep`, `request` and `decision` and `tool metrics report` read the day files through
 //! `mintswarm_proto::otlp::journal`. The runner's tracker corpus, its one
 //! project's issues and pull requests indexed for search, is [`corpus`],

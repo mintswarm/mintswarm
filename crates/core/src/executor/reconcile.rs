@@ -65,6 +65,9 @@ pub(crate) mod observed;
 #[cfg(test)]
 mod observed_test;
 pub mod pull;
+pub mod pull_facts;
+#[cfg(test)]
+mod pull_facts_test;
 mod review_requests;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
