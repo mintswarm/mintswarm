@@ -49,13 +49,14 @@ revision is exit 2, naming review-line.json and the key, in `review` and the thr
 `plan` reads the plan's frontmatter as `band` reads an assessment's, outputs/decision.json and
 outputs/floor-run1.json of JOB, the packages of outputs/screen.json through `tool screen packages`, and the
 plan's glossary changes against the glossary at commit BASE through `tool glossary changes`, the listing the
-auto-approval comment renders. `design` reads the design's frontmatter and its glossary changes so, and the session's DATA_FILE: `decisions` and `summary`, lists of texts; and, both optional,
-`revision`, such a list, and `decision`, a text; no list of it may be empty. `decomposition` reads the
-decomposition's frontmatter, the envelope of outputs/assessment.md and outputs/floor.json, whose result
-is null when the file is missing or was made for another decomposition. `pr` reads outputs/landing.json
-of JOB when it is there, and the session's DATA_FILE: `change`, a list of texts, and `links`, with
-`review` and the optional `others`, a list of `label` and `url`; and, both optional, `decision`, a text,
-and `external_steps`, a list of texts.
+auto-approval comment renders. `design` reads the design's frontmatter, its glossary changes through
+`tool glossary changes` as `plan` does, and the session's DATA_FILE: `decisions` and `summary`, lists of
+texts; and, both optional, `revision`, such a list, and `decision`, a text; no list of it may be empty.
+`decomposition` reads the decomposition's frontmatter, the envelope of outputs/assessment.md and
+outputs/floor.json, whose result is null when the file is missing or was made for another decomposition.
+`pr` reads outputs/landing.json of JOB when it is there, and the session's DATA_FILE: `change`, a list of
+texts, and `links`, with `review` and the optional `others`, a list of `label` and `url`; and, both
+optional, `decision`, a text, and `external_steps`, a list of texts.
 
 Text a model wrote goes through `plain`, which breaks every form GitHub links; the engine escapes HTML.
 Footprint paths, which the template shows in a code fence, keep their text (`literal`). The TL;DR
