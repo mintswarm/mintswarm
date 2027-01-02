@@ -22,6 +22,15 @@
 //!   login, and sets no session cookie: it only clears the pre-session cookie, keeping the
 //!   session cookie. A pre-session sent to the callback of another kind's route, or one a
 //!   loopback login holds, is refused and stays unused.
+//! - `GET /auth/proxy/start?return_to=&provider=` signs a browser in through a proxy provider,
+//!   the single one when none is named: it reads the provider's header from the connection's
+//!   peer address only when that is a trusted proxy address, by the provider's value rule, opens
+//!   a `web` session of its value, and answers `302` to the public origin followed by
+//!   `return_to`, setting the session cookie. A request from any other peer, or with a value the
+//!   rule refuses, counts as carrying no header: `401` `PROXY_HEADER_MISSING`, writing nothing.
+//!   `/auth/github/start` and `/auth/oidc/start` pass each proxy provider's trusted value on to
+//!   the check of the session cookie's session, so a proxy session's link or fresh sign-in is
+//!   checked as its API calls are.
 //! - `POST /auth/github/device/poll` polls the web device fallback: `{"state":"pending",…}` with
 //!   the user code, or `{"state":"signed_in"}`, setting the session cookie.
 //! - `POST /auth/logout` revokes the session cookie's session and clears the cookie.
@@ -36,12 +45,12 @@
 //! its code; until the API services resolve, every route answers `503`. No body carries a
 //! session token.
 
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use axum::Router;
 use axum::extract::rejection::QueryRejection;
-use axum::extract::{Query, State};
+use axum::extract::{ConnectInfo, Query, State};
 use axum::http::header::{
     ACCESS_CONTROL_ALLOW_CREDENTIALS, ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS,
     ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_MAX_AGE, CACHE_CONTROL, CONTENT_TYPE, LOCATION,
@@ -50,10 +59,13 @@ use axum::http::header::{
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use axum::{Extension, Router};
+use mintswarm_config::ProxySettings;
 use mintswarm_core::auth_service::web::{
-    CSRF_HEADER, CallbackOutcome, CallbackRequest, CookieNames, DevicePoll, SignedIn, StartRequest,
-    WebRefusal, WebSignIn,
+    CSRF_HEADER, CallbackOutcome, CallbackRequest, CookieNames, DevicePoll, ProxyStartRequest,
+    SignedIn, StartRequest, WebRefusal, WebSignIn,
 };
+use mintswarm_domain::ids::ProviderId;
 use mintswarm_transcode::{AllowedOrigin, only_cookie};
 use serde::Deserialize;
 use tonic::Code;
@@ -66,6 +78,8 @@ pub const CALLBACK_PATH: &str = mintswarm_core::auth_service::web::CALLBACK_PATH
 pub const OIDC_START_PATH: &str = "/auth/oidc/start";
 /// The oidc callback route.
 pub const OIDC_CALLBACK_PATH: &str = mintswarm_core::auth_service::web::OIDC_CALLBACK_PATH;
+/// The proxy start route.
+pub const PROXY_START_PATH: &str = "/auth/proxy/start";
 /// The web device fallback's poll route.
 pub const DEVICE_POLL_PATH: &str = "/auth/github/device/poll";
 /// The logout route.
@@ -85,6 +99,8 @@ pub struct Edge {
     web: Arc<OnceLock<WebSignIn>>,
     origins: Arc<Vec<AllowedOrigin>>,
     names: CookieNames,
+    /// The proxy providers, by id, with the header and trusted proxy addresses each reads.
+    proxies: Arc<Vec<(ProviderId, ProxySettings)>>,
 }
 
 impl Edge {
@@ -101,7 +117,30 @@ impl Edge {
             web: Arc::new(OnceLock::new()),
             origins: Arc::new(origins),
             names,
+            proxies: Arc::new(Vec::new()),
         }
+    }
+
+    /// The edge reading the headers of the proxy providers `proxies` from their trusted proxy
+    /// addresses. The router must then be served with the connection's peer address
+    /// (`into_make_service_with_connect_info::<SocketAddr>`); without it every peer is
+    /// untrusted.
+    #[must_use]
+    pub fn with_proxies(mut self, proxies: Vec<(ProviderId, ProxySettings)>) -> Self {
+        self.proxies = Arc::new(proxies);
+        self
+    }
+
+    /// Each proxy provider's header with the value a trusted proxy set in it, for a request from
+    /// `peer` with `headers`, by the provider's value rule.
+    fn trusted_values(&self, peer: Option<IpAddr>, headers: &HeaderMap) -> Vec<(String, String)> {
+        self.proxies
+            .iter()
+            .filter_map(|(_, settings)| {
+                let value = settings.subject(peer, &values(headers, &settings.header))?;
+                Some((settings.header.clone(), value))
+            })
+            .collect()
     }
 
     /// Serves `web` from now on; a second call is ignored.
@@ -149,6 +188,7 @@ pub fn router(edge: Edge) -> Router {
         .route(CALLBACK_PATH, get(callback))
         .route(OIDC_START_PATH, get(start_oidc))
         .route(OIDC_CALLBACK_PATH, get(oidc_callback))
+        .route(PROXY_START_PATH, get(start_proxy))
         .route(DEVICE_POLL_PATH, post(device_poll).options(preflight))
         .route(LOGOUT_PATH, post(logout).options(preflight))
         .with_state(edge)
@@ -170,25 +210,100 @@ struct CallbackQuery {
     error: Option<String>,
 }
 
+/// The connection's peer address, when the router is served with it.
+type Peer = Option<Extension<ConnectInfo<SocketAddr>>>;
+
+/// The IP address of `peer`, when there is one.
+fn peer_ip(peer: Peer) -> Option<IpAddr> {
+    peer.map(|Extension(ConnectInfo(address))| address.ip())
+}
+
+/// Every value of the header `name` in `headers`, as bytes.
+fn values<'a>(headers: &'a HeaderMap, name: &str) -> Vec<&'a [u8]> {
+    headers
+        .get_all(name)
+        .iter()
+        .map(HeaderValue::as_bytes)
+        .collect()
+}
+
 async fn start(
     State(edge): State<Edge>,
+    peer: Peer,
     query: Result<Query<StartQuery>, QueryRejection>,
     headers: HeaderMap,
 ) -> Response {
-    started(&edge, query, &headers, false).await
+    started(&edge, peer_ip(peer), query, &headers, false).await
 }
 
 async fn start_oidc(
     State(edge): State<Edge>,
+    peer: Peer,
     query: Result<Query<StartQuery>, QueryRejection>,
     headers: HeaderMap,
 ) -> Response {
-    started(&edge, query, &headers, true).await
+    started(&edge, peer_ip(peer), query, &headers, true).await
 }
 
-/// Starts a browser flow, through an oidc provider when `oidc` holds and a github one otherwise.
+/// Signs a browser in through a proxy provider, from the value a trusted proxy set in its
+/// header.
+async fn start_proxy(
+    State(edge): State<Edge>,
+    peer: Peer,
+    query: Result<Query<StartQuery>, QueryRejection>,
+    headers: HeaderMap,
+) -> Response {
+    let Query(query) = match query {
+        Ok(query) => query,
+        Err(rejected) => return refusal(&query_refused(&rejected)),
+    };
+    let web = match edge.web() {
+        Ok(web) => web,
+        Err(refused) => return refusal(&refused),
+    };
+    let settings = match query.provider.as_deref() {
+        Some(name) => edge
+            .proxies
+            .iter()
+            .find(|(id, _)| id.0 == name)
+            .map(|(_, settings)| settings),
+        None => match edge.proxies.as_slice() {
+            [(_, settings)] => Some(settings),
+            _ => None,
+        },
+    };
+    let peer = peer_ip(peer);
+    let subject =
+        settings.and_then(|settings| settings.subject(peer, &values(&headers, &settings.header)));
+    let signed = web
+        .start_proxy(ProxyStartRequest {
+            return_to: query.return_to.as_deref(),
+            provider: query.provider.as_deref(),
+            purpose: query.purpose.as_deref(),
+            subject: subject.as_deref(),
+        })
+        .await;
+    match signed {
+        Ok(signed) => {
+            let mut response = match redirect(&signed.location) {
+                Ok(response) => response,
+                Err(refused) => return refusal(&refused),
+            };
+            set_cookie(
+                &mut response,
+                &session_cookie(edge.names.session, signed.session.expose(), signed.lifetime),
+            );
+            response
+        }
+        Err(refused) => refusal(&refused),
+    }
+}
+
+/// Starts a browser flow from `peer`, through an oidc provider when `oidc` holds and a github
+/// one otherwise.
 async fn started(
     edge: &Edge,
+    peer: Option<IpAddr>,
     query: Result<Query<StartQuery>, QueryRejection>,
     headers: &HeaderMap,
     oidc: bool,
@@ -201,11 +316,13 @@ async fn started(
         Ok(web) => web,
         Err(refused) => return refusal(&refused),
     };
+    let proxy = edge.trusted_values(peer, headers);
     let request = StartRequest {
         return_to: query.return_to.as_deref(),
         provider: query.provider.as_deref(),
         purpose: query.purpose.as_deref(),
         session: only_cookie(headers, edge.names.session),
+        proxy: &proxy,
     };
     let started = if oidc {
         web.start_oidc(request).await
