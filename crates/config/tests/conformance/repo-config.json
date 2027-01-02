@@ -1057,6 +1057,10 @@
     "landing": {
       "mode": "judged",
       "threshold": 80
+    },
+    "memory": {
+      "mode": "shadow",
+      "threshold": 25
     }
   },
   "tenets": {

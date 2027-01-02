@@ -1,9 +1,10 @@
 {#- The decomposition approval package, over the data `package.py decomposition` builds (package;
     decomposition.example.json shows every key). `judged` is true when the session approves the split
-    under the standing judged-80 policy, false when the maintainer is asked. The shared blocks are in
-    parts.md. The script writes the marker, the digest line and the binding list above the text. Print
-    through `raw` only `remark` and `commands`, which code checks, each in a paragraph of its own. A
-    block needs a blank line after its summary. -#}
+    under the standing judged-80 policy, false when the maintainer is asked. `review` is the review
+    file's data, which parts.review prints as the review line above the decomposition's link. The shared
+    blocks are in parts.md. The script writes the marker, the digest line and the binding list above the
+    text. Print through `raw` only `remark` and `commands`, which code checks, each in a paragraph of
+    its own. A block needs a blank line after its summary. -#}
 {%- import 'pipelines/templates/packages/parts.md' as parts -%}
 {%- set count = package.children | length -%}
 {%- set split = "this split into " ~ count ~ (" child" if count == 1 else " children") -%}
@@ -32,6 +33,7 @@
 - **{{ child.key }}** ({{ child.kind }}{{ "; " ~ (child.components | join(", ")) if child.components else "" }}{{ "; already " ~ child.existing if child.existing else "" }}{{ "; after " ~ (child.after | join(", ")) if child.after else "" }}{{ "; waits for " ~ (child.waits_for | join(", ")) if child.waits_for else "" }}): {{ child.title }}
 {% endfor %}
 
+{{ parts.review(package.review) }}
 [Read the decomposition]({{ package.urls.decomposition }})
 
 {{ parts.doubts(package.assessment.doubts) }}

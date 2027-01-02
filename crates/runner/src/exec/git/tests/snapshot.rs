@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use mintswarm_domain::ids::{RepoKey, RevId};
 use mintswarm_domain::vcs::{TreeMode, Vcs, Workspace};
 
-use super::super::{GitError, GitStore, Snapshots, snapshots_path};
-use super::{Fixture, fixture_git, hostile, mktree, run_fixture, text};
+use super::super::{GitError, GitStore, Snapshots, snapshots_path, write_location_tree};
+use super::{Fixture, GITLINK, fixture_git, hostile, mktree, run_fixture, text};
 
 /// Every entry under `root`, relative to it, with its metadata, never following a link.
 fn walk(root: &Path) -> Vec<(Vec<u8>, std::fs::Metadata)> {
@@ -348,4 +348,142 @@ fn snapshots_are_kept_while_pinned_or_the_work_head() {
             .snapshot(&store, &RevId("HEAD".to_owned()))
             .is_err()
     );
+}
+
+/// A regular file written: its path, mode and bytes.
+type Written = (Vec<u8>, u32, Vec<u8>);
+
+/// What `write_location_tree` wrote at `dest`: each regular file's path, mode and bytes, and each
+/// directory's path and mode, the root's included under the empty path.
+fn written(dest: &Path) -> (Vec<Written>, Vec<(Vec<u8>, u32)>) {
+    let mut files = Vec::new();
+    let mut dirs = vec![(Vec::new(), mode(&std::fs::symlink_metadata(dest).unwrap()))];
+    for (path, meta) in walk(dest) {
+        assert!(!meta.file_type().is_symlink(), "a symlink at {path:?}");
+        if meta.is_dir() {
+            dirs.push((path, mode(&meta)));
+        } else {
+            let data = std::fs::read(dest.join(OsStr::from_bytes(&path))).unwrap();
+            files.push((path, mode(&meta), data));
+        }
+    }
+    (files, dirs)
+}
+
+#[test]
+fn a_location_tree_is_its_files_read_only_with_the_path_stripped() {
+    let fx = Fixture::new();
+    let store = fx.fetched_store("location");
+    let dest = fx.dir.path().join("dir-of-side");
+    assert_eq!(
+        write_location_tree(&store, &fx.side, "dir", &dest).unwrap(),
+        2
+    );
+    let (files, dirs) = written(&dest);
+    assert_eq!(
+        files,
+        [
+            (b"deep.txt".to_vec(), 0o444, b"d\n".to_vec()),
+            (b"nested.txt".to_vec(), 0o444, b"n\n".to_vec()),
+        ]
+    );
+    assert_eq!(dirs, [(Vec::new(), 0o555)]);
+
+    // The whole tree of `main`, where `script.sh` is not executable.
+    let whole = fx.dir.path().join("main");
+    let count = write_location_tree(&store, &fx.main, "", &whole).unwrap();
+    let (files, dirs) = written(&whole);
+    let entries = store.list_tree(&fx.main).unwrap();
+    assert_eq!(count, entries.len());
+    assert_eq!(files.len(), entries.len());
+    for (entry, (path, file_mode, data)) in entries.iter().zip(&files) {
+        assert_eq!(&entry.path.0, path);
+        assert_eq!(*file_mode, 0o444, "{path:?}");
+        assert_eq!(
+            Some(data.clone()),
+            store.read_blob(&fx.main, &entry.path).unwrap()
+        );
+    }
+    assert_eq!(dirs, [(Vec::new(), 0o555), (b"dir".to_vec(), 0o555)]);
+
+    // An executable and a nested directory under the path, and a file outside it.
+    let blob = |data: &[u8]| {
+        text(&run_fixture(
+            super::fixture_command(Some(&fx.source)),
+            &["hash-object", "-w", "--stdin"],
+            data,
+        ))
+    };
+    let sub = mktree(&fx, &[("100644", "blob", &blob(b"a\n"), b"a.txt")]);
+    let loc = mktree(
+        &fx,
+        &[
+            ("100755", "blob", &blob(b"#!/bin/sh\n"), b"run.sh"),
+            ("040000", "tree", &sub, b"sub"),
+        ],
+    );
+    let tree = mktree(
+        &fx,
+        &[
+            ("040000", "tree", &loc, b"loc"),
+            ("100644", "blob", &blob(b"o\n"), b"other.txt"),
+        ],
+    );
+    let commit = hostile(&fx, &store, "location", &tree);
+    let nested = fx.dir.path().join("loc");
+    assert_eq!(
+        write_location_tree(&store, &commit, "loc", &nested).unwrap(),
+        2
+    );
+    let (files, dirs) = written(&nested);
+    assert_eq!(
+        files,
+        [
+            (b"run.sh".to_vec(), 0o555, b"#!/bin/sh\n".to_vec()),
+            (b"sub/a.txt".to_vec(), 0o444, b"a\n".to_vec()),
+        ]
+    );
+    assert_eq!(dirs, [(Vec::new(), 0o555), (b"sub".to_vec(), 0o555)]);
+}
+
+#[test]
+fn a_location_tree_is_refused_before_anything_is_written() {
+    let fx = Fixture::new();
+    let store = fx.fetched_store("refused");
+    let parent = fx.dir.path().join("locations");
+    std::fs::create_dir(&parent).unwrap();
+    let dest = parent.join("definitions");
+    let missing = RevId(GITLINK.to_owned());
+    let cases: [(&str, &RevId, &str); 5] = [
+        ("absent", &fx.side, "absent"),
+        ("a file", &fx.side, "README"),
+        ("a missing commit", &missing, "dir"),
+        ("a symlink", &fx.side, ""),
+        ("an unsafe path", &fx.side, "../dir"),
+    ];
+    for (case, rev, path) in cases {
+        let result = write_location_tree(&store, rev, path, &dest);
+        let expected = match case {
+            "absent" | "a file" => matches!(
+                &result,
+                Err(GitError::EmptyLocation { path: got, commit })
+                    if got == path && *commit == fx.side.0
+            ),
+            "a missing commit" => matches!(result, Err(GitError::NotFound(_))),
+            _ => matches!(result, Err(GitError::UnsafePath(_))),
+        };
+        assert!(expected, "{case}: {result:?}");
+        assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 0, "{case}");
+    }
+
+    // An existing destination is refused and left as it was.
+    std::fs::create_dir(&dest).unwrap();
+    std::fs::write(dest.join("kept"), b"kept\n").unwrap();
+    assert!(matches!(
+        write_location_tree(&store, &fx.side, "dir", &dest),
+        Err(GitError::Exists(_))
+    ));
+    let left: Vec<_> = walk(&dest).into_iter().map(|(path, _)| path).collect();
+    assert_eq!(left, [b"kept".to_vec()]);
+    assert_eq!(std::fs::read(dest.join("kept")).unwrap(), b"kept\n");
 }

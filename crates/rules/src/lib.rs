@@ -17,6 +17,9 @@
 //!   at its `---` lines and reads the block as its kind's, and the renderers of its data keys
 //!   for people, such as the questions as `## Questions` bullets and an assessment's envelope as
 //!   its Confidence, Hard triggers and Doubt lines.
+//! - [`memory`]: a memory's layout, its path rules and the file's strict reader and writer, and
+//!   the memory output check of a memory and of a memory change, which the runner and the plane
+//!   share.
 //! - [`related`]: the relation stop rule, the `duplicate` and `contradicts` rows of a related
 //!   list that no `must_decide` question names, which the floors and `tool related check` share,
 //!   and the relation write's link planner, the blocked-by and sub-issue links an approved
@@ -109,6 +112,7 @@ pub mod landing_facts;
 pub mod landing_floor;
 pub mod landing_judgement;
 pub mod markdown;
+pub mod memory;
 pub mod metrics;
 pub mod output;
 pub mod plan_decision;

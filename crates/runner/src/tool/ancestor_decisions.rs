@@ -100,6 +100,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use mintswarm_config::{IntakeTrust, Trust};
+use mintswarm_domain::corpus::BEE_CUTOVER;
 use mintswarm_domain::ids::IssueNumber;
 use mintswarm_domain::issue_text::IssueText;
 use mintswarm_domain::records::Json;
@@ -140,10 +141,6 @@ const MAX_ANCESTORS: usize = 10;
 
 /// The line that marks a relayed steer.
 const MARKER: &str = "<!-- mintswarm: steer -->";
-
-/// Bee marker comments created before this still count: the bee relayed decisions until the
-/// keeper took it over. In GitHub's form, so it compares as text with a checked time.
-const BEE_CUTOVER: &str = "2026-12-01T00:00:00Z";
 
 /// The most comment pages read of one ancestor.
 const MAX_PAGES: u32 = 30;

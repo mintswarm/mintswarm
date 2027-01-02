@@ -1,10 +1,11 @@
 {#- The plan approval package, over the data `package.py plan` builds (package; plan.example.json shows
     every key). Under the approval mode `human`, `assessment`, `floor_hits` and `mode_line` are null,
-    and so are the links to the records that did not run. The shared blocks are in parts.md. The
-    script writes the marker, the digest line and the binding list above the text. Keep `mode_line`
-    on a line of its own, with a blank line on both sides: the plane reads it. Print through `raw`
-    only `decision`, `tldr`, `remark`, `mode_line` and `commands`, which code checks, each in a
-    paragraph or list item of its own. A block needs a blank line after its summary. -#}
+    and so are the links to the records that did not run. `review` is the review file's data, which
+    parts.review prints as the review line above the plan's link. The shared blocks are in parts.md. The
+    script writes the marker, the digest line and the binding list above the text. Keep `mode_line` on a
+    line of its own, with a blank line on both sides: the plane reads it. Print through `raw` only
+    `decision`, `tldr`, `remark`, `mode_line` and `commands`, which code checks, each in a paragraph or
+    list item of its own. A block needs a blank line after its summary. -#}
 {%- import 'pipelines/templates/packages/parts.md' as parts -%}
 {%- set judged = package.assessment -%}
 ## Approval package: plan
@@ -39,6 +40,7 @@ The plan has no usable TL;DR.
 {% endfor %}
 {% endif %}
 
+{{ parts.review(package.review) }}
 [Read the plan]({{ package.urls.plan }})
 
 {% if package.questions or package.assumptions %}

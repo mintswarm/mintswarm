@@ -12,6 +12,23 @@
 //!   exits 0 once the PR is open, and 2, with one `glossary: ` line on stderr, on a usage error
 //!   or any other failure.
 //!
+//! - `changes --changes-from ARTEFACT.md --base COMMIT` lists the glossary changes of a stage
+//!   artefact against the glossary at the base commit, as the approval packages show them, and
+//!   commits, pushes and sends nothing. It prints one JSON object, `{"status", "adds",
+//!   "changes", "removes"}`, from [`mintswarm_rules::render::glossary::listing`], the listing the
+//!   auto-approval comment renders, so a package and the comment list the same changes.
+//!   `status` is `none` (the artefact proposes nothing), `changes`, `unusable-plan` (its
+//!   frontmatter does not read) or `unusable-glossary` (the glossary at the base, [`FILE`] or the
+//!   files under `.mintswarm/glossary/`, cannot be read, or the base does not resolve in the
+//!   worktree's repository); the three lists are empty unless it is `changes`. Each `adds` entry
+//!   holds `term`, `kind` and `definition`; each `changes` entry those of the new entry, with
+//!   `old_definition`, `old_kind` (null when the kind is unchanged), and `gains` and `loses`,
+//!   each a list of `{list, items}` for the `aliases`, `see`, `not` and `replaces` that changed;
+//!   each `removes` entry `term` and `definition`, null when the base does not hold the term.
+//!   The texts are as the artefact and the glossary hold them. A relative ARTEFACT.md resolves
+//!   against the worktree. It exits 0 on every status, and 2, with one `glossary: ` line on
+//!   stderr, on a usage error or an artefact that cannot be read.
+//!
 //! Checking a repository's glossary is `mintswarm-glossary check`'s, in its own crate: a runner
 //! tool authors glossary PRs, and the checks it applies to a proposal are that crate's.
 //!
@@ -39,7 +56,7 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
 
-use mintswarm_domain::glossary::{self, Changes, FILE};
+use mintswarm_domain::glossary::{self, Changes, Entry, FILE};
 use mintswarm_domain::ids::RevId;
 use mintswarm_domain::vcs::{
     self, BranchName, Identity, PushOutcome, Remote, RemoteHead, RepoPath, Vcs,
@@ -50,12 +67,14 @@ use mintswarm_glossary::{apply, body, decode, title};
 use mintswarm_proto::frontmatter::KindFrontmatter;
 use mintswarm_rules::exit::{Outcome, Unusable, Verdict};
 use mintswarm_rules::frontmatter;
+use mintswarm_rules::render::glossary::{Change, Listing, Removal, kind_name, listing};
+use serde_json::json;
 
 use super::tracker;
-use crate::exec::git::{FileChange, GitStore};
+use crate::exec::git::{FileChange, GitStore, glossary_files};
 
-/// The usage line.
-pub const USAGE: &str = "usage: mintswarm-runner tool glossary --worktree DIR propose (--changes FILE | --changes-from ARTEFACT.md) --base COMMIT --into BRANCH --branch mintswarm-glossary/NAME --repo OWNER/NAME --source URL [--title TITLE]";
+/// The usage line, of both forms.
+pub const USAGE: &str = "usage: mintswarm-runner tool glossary --worktree DIR propose (--changes FILE | --changes-from ARTEFACT.md) --base COMMIT --into BRANCH --branch mintswarm-glossary/NAME --repo OWNER/NAME --source URL [--title TITLE]; mintswarm-runner tool glossary --worktree DIR changes --changes-from ARTEFACT.md --base COMMIT";
 
 /// The label a proposal's PR carries: decoration, so people can tell the workflow's PRs apart.
 /// Nothing relies on it; the branch, under [`BRANCH_PREFIX`], is what qualifies a PR.
@@ -79,9 +98,23 @@ pub fn run(
     if args.len() != argv.len() {
         return usage(stderr, USAGE.to_owned());
     }
-    let ["propose", rest @ ..] = args.as_slice() else {
-        return usage(stderr, USAGE.to_owned());
+    let (command, rest) = match args.as_slice() {
+        [command @ ("propose" | "changes"), rest @ ..] => (*command, rest),
+        _ => return usage(stderr, USAGE.to_owned()),
     };
+    if command == "changes" {
+        return match changes_args(rest) {
+            None => usage(stderr, USAGE.to_owned()),
+            Some((artefact, base)) => match list_changes(artefact, base, worktree) {
+                Ok(listing) => {
+                    let _ = writeln!(stdout, "{listing}");
+                    let _ = stdout.flush();
+                    Ok(Verdict::Clean)
+                }
+                Err(message) => usage(stderr, message),
+            },
+        };
+    }
     match propose_args(rest) {
         None => usage(stderr, USAGE.to_owned()),
         Some(request) => match propose(&request, worktree, stdout) {
@@ -314,6 +347,91 @@ fn artefact_changes(path: &str) -> Result<Changes, String> {
         .glossary()
         .cloned()
         .ok_or_else(|| format!("{path}: the frontmatter has no glossary key"))
+}
+
+/// `changes`' arguments: the artefact and the base, each given once.
+fn changes_args<'a>(args: &[&'a str]) -> Option<(&'a str, &'a str)> {
+    match args {
+        ["--changes-from", artefact, "--base", base]
+        | ["--base", base, "--changes-from", artefact] => Some((artefact, base)),
+        _ => None,
+    }
+}
+
+/// The JSON object `changes` prints for the artefact at `path`, against the glossary at `base`
+/// in the repository of `worktree`; an artefact that cannot be read is an error.
+fn list_changes(path: &str, base: &str, worktree: &Path) -> Result<String, String> {
+    let document =
+        std::fs::read(worktree.join(path)).map_err(|e| format!("cannot read {path}: {e}"))?;
+    let files = GitStore::open_checkout(worktree).ok().and_then(|checkout| {
+        let commit = checkout.store.resolve_rev(base).ok().flatten()?;
+        glossary_files(&checkout.store, &commit).ok()
+    });
+    let json = match listing(&document, files.as_deref()) {
+        Listing::UnusablePlan => changes_json("unusable-plan", &[], &[], &[]),
+        Listing::NoChanges => changes_json("none", &[], &[], &[]),
+        Listing::UnusableGlossary => changes_json("unusable-glossary", &[], &[], &[]),
+        Listing::Changes {
+            adds,
+            changes,
+            removes,
+        } => changes_json("changes", &adds, &changes, &removes),
+    };
+    Ok(json.to_string())
+}
+
+/// The object `changes` prints.
+fn changes_json(
+    status: &str,
+    adds: &[Entry],
+    changes: &[Change],
+    removes: &[Removal],
+) -> serde_json::Value {
+    let row = |entry: &Entry| {
+        json!({
+            "term": entry.term.as_str(),
+            "kind": kind_name(entry.kind),
+            "definition": entry.definition,
+        })
+    };
+    let changes: Vec<serde_json::Value> = changes
+        .iter()
+        .map(|change| {
+            let (mut gains, mut loses) = (Vec::new(), Vec::new());
+            for (list, gained, lost) in change.lists() {
+                if !gained.is_empty() {
+                    gains.push(json!({"list": list, "items": gained}));
+                }
+                if !lost.is_empty() {
+                    loses.push(json!({"list": list, "items": lost}));
+                }
+            }
+            let mut value = row(&change.entry);
+            let old_kind =
+                (change.old.kind != change.entry.kind).then(|| kind_name(change.old.kind));
+            let object = value.as_object_mut().expect("a row is an object");
+            object.insert("old_definition".into(), json!(change.old.definition));
+            object.insert("old_kind".into(), json!(old_kind));
+            object.insert("gains".into(), json!(gains));
+            object.insert("loses".into(), json!(loses));
+            value
+        })
+        .collect();
+    let removes: Vec<serde_json::Value> = removes
+        .iter()
+        .map(|removal| {
+            json!({
+                "term": removal.term.as_str(),
+                "definition": removal.old.as_ref().map(|old| old.definition.as_str()),
+            })
+        })
+        .collect();
+    json!({
+        "status": status,
+        "adds": adds.iter().map(row).collect::<Vec<_>>(),
+        "changes": changes,
+        "removes": removes,
+    })
 }
 
 /// The commit identity: the checkout's configured `user.name` and `user.email`, which is the

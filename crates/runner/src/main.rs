@@ -43,9 +43,9 @@ use mintswarm_runner::tool::worktree;
 use mintswarm_runner::tool::{
     address, approval_record, artefact, artefact_name, check, cla, commit, corpus,
     decomposition_floor, fact, frontmatter, gate_launch, gate_paths, gate_select, glossary,
-    guideline_pack, intake_trust, job_agent, job_inputs, metrics, msw_tracker, msw_vcs,
+    guideline_pack, identities, intake_trust, job_agent, job_inputs, metrics, msw_tracker, msw_vcs,
     plan_decision, plan_floor, pr, pr_labels, push, readiness, related, render_agents, run_gates,
-    save_output, ship, size, template, wall_clock,
+    save_output, ship, size, template, verdict_subjects, wall_clock,
 };
 
 /// The mintswarm runner
@@ -196,11 +196,13 @@ enum Tool {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         operands: Vec<OsString>,
     },
-    /// Propose changes to the project's glossary as a labelled PR
+    /// Propose changes to the project's glossary as a labelled PR (propose), or list a stage
+    /// artefact's glossary changes against the glossary at a base commit as JSON (changes)
     #[command(
         name = "glossary",
         disable_help_flag = true,
-        override_usage = "mintswarm-runner tool glossary --worktree DIR propose (--changes FILE | --changes-from ARTEFACT.md) --base COMMIT --into BRANCH --branch mintswarm-glossary/NAME --repo OWNER/NAME --source URL [--title TITLE]"
+        override_usage = "mintswarm-runner tool glossary --worktree DIR propose (--changes FILE | --changes-from ARTEFACT.md) --base COMMIT --into BRANCH --branch mintswarm-glossary/NAME --repo OWNER/NAME --source URL [--title TITLE]\n       \
+                          mintswarm-runner tool glossary --worktree DIR changes --changes-from ARTEFACT.md --base COMMIT"
     )]
     Glossary {
         /// The tool's arguments, checked by the tool itself
@@ -312,12 +314,14 @@ enum Tool {
     /// Screen the packages a plan declares, from the registries, for the plan approval (plan),
     /// or the packages prefetch fetched, from their registry metadata, for the review stage's
     /// dependency verdict (review), each with the OSV advisories and the typosquat rule: the port
-    /// of `dependencies/screen.py`
+    /// of `dependencies/screen.py`; or print the packages of a plan-mode screen record as the
+    /// plan floor reads it (packages)
     #[command(
         name = "screen",
         disable_help_flag = true,
         override_usage = "mintswarm-runner tool screen plan --plan PATH --root DIR --out FILE\n       \
-                          mintswarm-runner tool screen review --dir DIR"
+                          mintswarm-runner tool screen review --dir DIR\n       \
+                          mintswarm-runner tool screen packages --record FILE"
     )]
     Screen {
         /// The arguments of `screen.py`, checked by the tool itself
@@ -405,7 +409,7 @@ enum Tool {
     #[command(
         name = "pr",
         disable_help_flag = true,
-        override_usage = "mintswarm-runner tool pr --worktree DIR open --repo OWNER/NAME --head BRANCH --base BRANCH --title TITLE --body-file PATH --issue N --config-commit COMMIT [--labels NAMES]"
+        override_usage = "mintswarm-runner tool pr --worktree DIR open --repo OWNER/NAME --head BRANCH --base BRANCH --title TITLE --body-file PATH [--labels NAMES]"
     )]
     Pr {
         /// The tool's arguments, checked by the tool itself
@@ -681,6 +685,30 @@ enum Tool {
     )]
     Template {
         /// `render ...`, checked by the tool itself
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        operands: Vec<OsString>,
+    },
+    /// Print the paths a glob matches case-insensitively (protected), or the config and the words
+    /// the gate commands may name (gate-words), as the plan floor reads them, as one JSON array
+    #[command(
+        name = "verdict-subjects",
+        disable_help_flag = true,
+        override_usage = "mintswarm-runner tool verdict-subjects protected --globs FILE --paths FILE\n       \
+                          mintswarm-runner tool verdict-subjects gate-words --gates FILE"
+    )]
+    VerdictSubjects {
+        /// The tool's arguments, checked by the tool itself
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        operands: Vec<OsString>,
+    },
+    /// Print the bee's login, the keeper's login and the bee cut-over, one per line
+    #[command(
+        name = "identities",
+        disable_help_flag = true,
+        override_usage = "mintswarm-runner tool identities"
+    )]
+    Identities {
+        /// No operands; any is refused by the tool itself
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         operands: Vec<OsString>,
     },
@@ -1212,10 +1240,9 @@ fn main() -> ExitCode {
             artefact_name::run(&argv, &mut io::stdout().lock(), &mut io::stderr())
         }
         Command::Tool(Tool::Pr { .. }) => {
-            let (argv, worktree) = or_exit!(worker("pr"));
+            let (argv, _) = or_exit!(worker("pr"));
             pr::run(
                 &argv,
-                &worktree,
                 &|name| std::env::var_os(name),
                 GITHUB_API,
                 &mut io::stdout().lock(),
@@ -1451,6 +1478,19 @@ fn main() -> ExitCode {
         Command::Tool(Tool::Template { .. }) => {
             let (argv, cwd) = or_exit!(path_only("template"));
             template::run(&argv, &cwd, &mut io::stdout().lock(), &mut io::stderr())
+        }
+        Command::Tool(Tool::VerdictSubjects { .. }) => {
+            let (argv, cwd) = or_exit!(path_only("verdict-subjects"));
+            verdict_subjects::run(&argv, &cwd, &mut io::stdout().lock(), &mut io::stderr())
+        }
+        Command::Tool(Tool::Identities { .. }) => {
+            let (argv, _) = or_exit!(path_only("identities"));
+            identities::run(
+                &argv,
+                &|name| std::env::var_os(name),
+                &mut io::stdout().lock(),
+                &mut io::stderr(),
+            )
         }
         Command::Tool(Tool::WallClock { .. }) => {
             let (argv, _) = or_exit!(path_only("wall-clock"));

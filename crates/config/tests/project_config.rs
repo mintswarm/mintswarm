@@ -33,13 +33,14 @@ use std::time::Duration;
 
 use mintswarm_config::{
     Action, DEFAULT_DEADMISSION_GRACE, Document, DocumentKind, HomeError, IntakeTrust,
-    LoadContextFromConfig, LocationKind, LocationReader, MappingDocument, People, Pins,
-    ProjectConfig, ProjectConfigError, ProjectSettings, RECORD_HOMES, REQUIRED_OPTIONS, RepoConfig,
-    RoleActionTable, SINGLE_FILES, STAGE_FILES, STAGES_FILE, StageDefinitionError, TENETS_FILE,
-    TrackerMapping, TrustPermission, UnmappedApp, UnresolvedRole, leaf_paths, load_formatters,
-    load_project_config, load_project_setup, load_repo_config, load_tracker_mapping,
-    missing_repository_settings, normalise, parse_yaml, read_component_names,
-    read_project_settings, role_installation, split, stage_capabilities, unresolved_roles,
+    LoadContextFromConfig, LocationKind, LocationReader, MappingDocument, MemoryKnob, MemoryMode,
+    People, Pins, ProjectConfig, ProjectConfigError, ProjectSettings, RECORD_HOMES,
+    REQUIRED_OPTIONS, RepoConfig, RoleActionTable, SINGLE_FILES, STAGE_FILES, STAGES_FILE,
+    StageDefinitionError, TENETS_FILE, TrackerMapping, TrustPermission, UnmappedApp,
+    UnresolvedRole, leaf_paths, load_formatters, load_project_config, load_project_setup,
+    load_repo_config, load_tracker_mapping, missing_repository_settings, normalise, parse_yaml,
+    read_component_names, read_project_settings, role_installation, split, stage_capabilities,
+    unresolved_roles,
 };
 use mintswarm_domain::digest::sha256_hex;
 use mintswarm_domain::hosting::Host;
@@ -2381,6 +2382,22 @@ fn settings_approval_knob_loads_into_the_load_context() {
 }
 
 #[test]
+fn settings_memory_knob_reads_typed_from_the_settings_document() {
+    let project = one_repo();
+    let settings = format!("{SETTINGS}approval:\n  memory: {{ mode: shadow, threshold: 40 }}\n");
+    let reader = documents(&project, &[("a", REPOSITORY)], &settings);
+    let config = load(&reader, &project).expect("the memory knob loads");
+    let view = config.view(&repo_key("a")).expect("the view");
+    assert_eq!(
+        view.config().memory_knob(),
+        MemoryKnob {
+            mode: MemoryMode::Shadow,
+            threshold: 40,
+        }
+    );
+}
+
+#[test]
 fn from_documents_over_the_loaded_documents_equals_from_config() {
     let project = one_repo();
     let settings = format!(
@@ -2463,6 +2480,14 @@ fn approval_knob_with_a_bad_mode_threshold_or_key_is_refused() {
         (
             "approval:\n  Plan: { mode: judged, threshold: 80 }\n",
             "approval.Plan",
+        ),
+        (
+            "approval:\n  memory: { mode: human, threshold: 25 }\n",
+            "approval.memory.mode",
+        ),
+        (
+            "approval:\n  memory: { mode: dangerously-auto, threshold: 25 }\n",
+            "approval.memory.mode",
         ),
     ] {
         let settings = format!("{SETTINGS}{approval}");

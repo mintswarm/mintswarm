@@ -37,6 +37,15 @@
 {% endif %}
 {% endmacro %}
 
+{#- The review line: the rounds of the artefact review, its last verdict, the finding counts by
+    severity with the fixed, disputed and left counts, and the accepted findings by the round whose
+    review artefact holds them. -#}
+{% macro review(r) %}
+{% set f = r.findings %}
+{% set a = r.answers %}
+**Review:** {{ r.rounds }} round{{ "" if r.rounds == 1 else "s" }}, last verdict `{{ r.verdict }}`{{ ", accepted at the cap" if r.verdict == "changes_required" else "" }}. Findings: {{ f.blocker }} blocker, {{ f.major }} major, {{ f.minor }} minor, {{ f.nit }} nit; {{ a.fixed }} fixed, {{ a.disputed }} disputed, {{ a.left }} left. {% for group in r.accepted %}{{ "Accepted: " if loop.first else "" }}{% for finding in group.findings %}{{ finding.id }} ({{ finding.severity }}){{ "" if loop.last else ", " }}{% endfor %} in [round {{ group.round }}]({{ group.url }}){{ "." if loop.last else "; " }}{% else %}No finding was accepted.{% endfor %}{{ "" }}
+{% endmacro %}
+
 {#- The folded block of an assessment's doubts. -#}
 {% macro doubts(doubts) %}
 <details><summary>Doubts in full: consequence and resolution</summary>

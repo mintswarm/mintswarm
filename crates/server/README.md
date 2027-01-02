@@ -88,7 +88,7 @@ Every subcommand writes each warning and error its code raises to stderr as one 
 - The `file` key store gives one warning at each read of a key.
 - A 5xx answer over HTTP JSON also gives a line whose target starts with `tower_http`, beside the warning that says what failed.
 - `serve` gives one warning at start, when a provider of kind `github`, `oidc` or `proxy` is configured and `installation.public_origin` is `http` on a host that is not a loopback address: it names `installation.public_origin` and says web sign-in needs `https`, since browsers drop the edge's `Secure` cookies there.
-- `serve` gives one warning at start, after its `listening on` and `serving the API on` lines, when `installation.public_origin` is a loopback address and an App role has no `installation.webhook_url`: it names the roles and points to [forwarding GitHub webhooks to a local plane](../../docs/architecture/authentication.md#forwarding-github-webhooks-to-a-local-plane).
+- `serve` gives one warning at start, after its `listening on` and `serving the API on` lines, when `installation.public_origin` is a loopback address and an App role has no `installation.webhook_url`: it names the roles and points to [forwarding GitHub webhooks to a local plane](../../docs/architecture/authentication.md#forwarding-github-webhooks-to-a-local-plane). It reflects only whether `installation.webhook_url` is set, not whether the App's hook was updated; [`setup apps webhook --check`](#setting-and-checking-an-apps-webhook-with-setup-apps-webhook) says that.
 
 ### The settings
 
@@ -186,7 +186,7 @@ apps:                           # optional: the installation's GitHub Apps by ro
     id: 103
     client_id: Iv23liAcme       # optional, sign-in only: the App's OAuth client id, which a github provider's device flow needs
     client_secret: envoy-client # optional, sign-in only: the SecretStore entry holding its client secret
-    private_key: envoy-key      # optional here: kept only for the App's own hook configuration (#663); nothing in serve reads it
+    private_key: envoy-key      # optional here: kept only for the App's own hook configuration (see setup apps webhook below); nothing in serve reads it
 secret_store:                   # required: the settings serve opens the SecretStore with, at start
   key:                          # required unless MINTSWARM_SECRET_STORE_KEY gives the key: the key-store entry holding the store's key
     store: file                 # required: keychain, secret-service, pass, systemd-creds or file
@@ -486,13 +486,73 @@ mintswarm-server setup apps --config mintswarm.yaml --base-name mintswarm-acme [
 
 It creates the installation's sign-in App, named `--base-name` (the sign-in App takes no suffix), through GitHub's manifest flow, owned by the organisation `--owner` or else by the person who confirms it, and on `github.web` and `github.api` of the settings. The whole file must load, with the same overrides as `serve`, `MINTSWARM_SECRET_STORE_KEY` among them.
 
-1. **The store check.** Before anything is created it opens the SecretStore from `secret_store`, applies the embedded migrations as [`migrate`](#applying-the-migrations) does, after the [descent gate](#the-descent-gate) as `migrate`'s do, printing how many it applied, and writes a probe version of each of the App's three entries in a transaction it rolls back. A refusal there, settings that do not load, a name that is not letters, digits and `-`, or a page listener that cannot bind, exits 2 and says no App was created.
-2. **The page.** It prints the page URL on `--page-listen`, which posts the manifest to GitHub, and writes the same page to `setup-apps-page.html`, mode 0600, in the settings file's directory, with an `ssh -L` hint for a browser on another machine. The page file is removed once the code is in, and on every exit, a SIGINT or SIGTERM among them, which stops the command with exit 2 before anything is created and 1 after, the rerun's Device Flow walk-through included. After the conversion, its line gives the advice end of input gives at the same point: to delete the App at its settings URL while the secrets are not stored, and to run `setup apps` again to finish Device Flow once `apps.sign-in` is written. Without the envoy's `installation.webhook_url` on a loopback origin, the manifest has no webhook, the App is created with its webhook inactive, and it prints the warning naming `installation.webhook_url`.
-3. **The code.** GitHub redirects to `http://127.0.0.1:<port>/callback`. When that cannot load, paste the redirect address, or the code alone, at the prompt. The first valid code is converted once; the code, the state and the secrets are never printed.
-4. **The writes.** It stores the private key, the client secret and the webhook secret, a random one when GitHub sends none, as `<slug>-private-key`, `<slug>-client-secret` and `<slug>-webhook-secret`, retrying a failed write three times and then on each Enter, and then adds `apps.sign-in` with the slug, the id, the client id and those three references to the settings file, every other line kept. A flow-style `apps` is refused with the block to add by hand.
-5. **Device Flow.** It prints the steps that tick **Expire user authorization tokens** and **Enable Device Flow** on the App's settings page, and on each Enter makes a device-code request with the App's client id until one succeeds.
+Every step prints its report, from the step-report model in `mintswarm_github::app_creation` that [`setup app-report`](#printing-a-step-report-with-setup-app-report) prints too: `STEP: done: …` or `STEP: waiting: …` on stdout, and a failure on stderr as four lines, `STEP: failed: REASON`, `on GitHub: …`, `here: …` and `next: …`, the next safe action. Each line follows `mintswarm-server setup apps: `.
+
+1. **The checks before the page.** Each refusal exits 2 with nothing created:
+   - `manifest`: the fields of the built manifest that GitHub's form would refuse;
+   - `key-store`: it opens the SecretStore from `secret_store`, applies the embedded migrations as [`migrate`](#applying-the-migrations) does, after the [descent gate](#the-descent-gate) as `migrate`'s do, and writes a probe version of each of the App's three entries in a transaction it rolls back. Its done report counts the migrations it applied;
+   - `settings`: the settings file can take an `apps.sign-in` block;
+   - `name`: `GET /apps/NAME`, with no credential, answered 200 means a public App holds the name. Any other answer reports waiting, since GitHub's form shows whether a private App, or a renamed App's held slug, holds it.
+   Settings that do not load, and a bad `--owner`, are refused with exit 2 before them.
+2. **The page.** It binds `--page-listen` (`page not-served` when it cannot) and prints the page URL, which posts the manifest to GitHub. It also writes the same page to `setup-apps-page.html`, mode 0600, in the settings file's directory. The `form` report says to open it, with an `ssh -L` hint for a browser on another machine. The page file is removed once the code is in, and on every exit. A SIGINT or SIGTERM stops the command with the `stopped` report of the step it is at, exiting 2 before anything is created and 1 after; in the rerun's Device Flow walk-through it says to run `setup apps` again. Without the envoy's `installation.webhook_url` on a loopback origin, the manifest has no webhook, the App is created with its webhook inactive, and it prints the warning naming `installation.webhook_url`.
+3. **The code.** GitHub redirects to `http://127.0.0.1:<port>/callback`. When that cannot load, paste the redirect address, or the code alone, at the prompt. A code with the right state that is not of GitHub's form is reported as `code malformed` and never sent; its next step is to paste the redirect's address again, since the command keeps waiting. After end of input it keeps waiting for the redirect, and a stop before a code is `redirect no-redirect`. The first valid code is converted once, whatever the answer: `conversion spent` for a 404, `refused` with GitHub's status, `unreachable` or `malformed-answer`, each naming the recovery. The code, the state and the secrets are never printed.
+4. **The writes.** It stores the private key, the client secret and the webhook secret (a random one when GitHub sends none) as `<slug>-private-key`, `<slug>-client-secret` and `<slug>-webhook-secret`. It then adds `apps.sign-in` with the slug, the id, the client id and those three references to the settings file, read again for each try, every other line kept. Each write is retried three times a second apart and then on each Enter, with a waiting report giving the reason. At end of input, `settings write-failed` names the `--recover` command that finishes the App from the stored entries, and `key-store write-failed` names the recovery with a new private key.
+5. **The permissions.** What GitHub created is compared with the role's permissions and events. A difference is `permissions differ`, naming each field and the App's settings page. An answer that lists them in another shape keeps the App and its secrets, and is `permissions uncompared`. The command goes on either way.
+6. **Device Flow.** It prints the steps that tick **Expire user authorization tokens** and **Enable Device Flow** on the App's settings page, and on each Enter makes a device-code request with the App's client id until one succeeds.
 
 It exits 0 once Device Flow is confirmed, 2 for a refusal before anything is created and 1 after. End of input during the walk-through exits 1 with the App stored; running `setup apps` again with `apps.sign-in` and its `client_id` set creates nothing and runs only the Device Flow check. Under [compose](#running-it-with-compose), the `setup` service runs it with `--page-listen 0.0.0.0:8765` published on the host's `127.0.0.1:8765`, the settings directory mounted read-write, and the database and SecretStore key of `serve`.
+
+### Finishing a half-stored App with `--recover`
+
+```sh
+mintswarm-server setup apps --config mintswarm.yaml --base-name mintswarm-acme [--owner acme] --recover --client-id Iv23li... [--key mintswarm-acme.private-key.pem]
+```
+
+It finishes an App that exists on GitHub without stored credentials or settings, the `--client-id` copied from its settings page, and never sends a code again. It refuses while `apps.sign-in` is set, then runs the `key-store` check and:
+
+1. **The key** (`app-key`). It reads `--key`, a private key generated and downloaded on the App's settings page, once, and never prints it; without `--key` it takes the stored `<slug>-private-key`. With neither it reports `app-key no-key`.
+2. **The App check.** `GET /app` under a JWT the client id issues must answer the App's name as slug, the given client id, and `--owner` when given, compared ignoring case. A refused key is `app-key refused`, with GitHub's status, and another App is `app-key other-app`; either stores nothing.
+3. **The client secret.** It takes the stored one, or else asks for one generated under **Client secrets** on the App's settings page, pasted at the prompt.
+4. **The webhook secret** (`webhook-secret`). It takes the stored one, or else stores a generated one and sets it with `PATCH /app/hook/config`, the secret only, when `installation.webhook_url` is set.
+5. **The writes, the permissions and Device Flow**, as a created App has them.
+
+It exits 2 while nothing was stored and nothing changed on GitHub, and 1 after. Under compose, put the `--key` file in the mounted settings directory and name it by its path in the container. When no key can be had, delete the App at its settings page and create it again.
+
+### Printing a step report with `setup app-report`
+
+```sh
+mintswarm-server setup app-report conversion spent --name mintswarm-acme --owner acme
+```
+
+It prints one step's report, as `setup apps` renders it, for tools that drive the manifest flow themselves, such as the dogfood `store-credentials.sh create`. The positional arguments are the step and its state: `done`, `waiting`, or a failure outcome of that step. The facts are `--name` (required), `--owner`, `--web` (default `https://github.com`), `--id`, `--status`, `--field` (repeatable), `--page-file`, `--page-url`, `--rerun`, `--recover`, `--cleanup`, `--detail` and the flag `--keyless`, for an App kept without its key and secrets, whose reports say only its key-less config is stored; none is a secret. It reads no stdin, environment or file. It exits 0 with the report on stdout, and 2 with one `mintswarm-server setup app-report: ` line for an unknown step or state, a state the step does not have, or a fact the outcome needs that is missing.
+
+```sh
+mintswarm-server setup app-fields manifest MANIFEST
+jq -c '{permissions, events}' answer.json | mintswarm-server setup app-fields differences MANIFEST
+```
+
+`setup app-fields` prints, one per line, the fields the `manifest invalid` and `permissions differ` reports list, from the same Rust checks, so such a tool never words or computes them itself. `manifest` gives the fields a manifest whose redirect a loopback listener takes is refused for: the name, the URLs and the hook as `setup apps` checks them, a `redirect_url` of `http://127.0.0.1:PORT/` with PORT from 1024 to 65535, and `public` false. `differences` reads an App record's `permissions` and `events` as JSON on stdin, and nothing else of the answer need be given, and prints those that differ from the manifest's `default_permissions` and `default_events`. It exits 0 with the fields, none when it passes, 3 when the record lists them in another shape (`permissions uncompared`), and 2 with one `mintswarm-server setup app-fields: ` line for a manifest or record that is not JSON of the expected shape.
+
+## Setting and checking an App's webhook with `setup apps webhook`
+
+```sh
+mintswarm-server setup apps webhook --config mintswarm.yaml [--role bee|keeper|sign-in] [--check]
+```
+
+It sets or changes an existing App's own webhook, its URL and its secret, without recreating the App: the other way to do the last step of [forwarding webhooks to a local plane](../../docs/architecture/authentication.md#forwarding-github-webhooks-to-a-local-plane), beside the by-hand update in the App's settings. It acts on the App `--role` names, or on every role with an `apps` entry, and prints a line for each role it skips. Each App's call is signed with that App's own JWT, from the key its `private_key` names in the SecretStore. The whole file must load, with the same overrides as `serve`, `MINTSWARM_SECRET_STORE_KEY` among them. The file is only read.
+
+- **The refusals.** Before it contacts GitHub at all, it refuses, with exit 2: settings that do not load, a loopback `installation.webhook_url` among them, named by its key; a role without a webhook URL, naming its `installation.webhook_url` key (`envoy` for the sign-in App); a role without `webhook_secret`, naming `apps.<role>.webhook_secret`, for a write; `--role sign-in` when `apps.sign-in` has no `private_key` (without `--role` that App is skipped); and a store entry with no version, an empty one, or a key that does not sign an App JWT, naming its settings key. The store is read in a transaction that is rolled back, and no migration runs.
+- **The write.** It sends `PATCH /app/hook/config` with the role's webhook URL and the webhook secret stored for the App, which `setup apps` generated when GitHub sent none. GitHub's API cannot mark a webhook active, so it then prints the one manual step: tick **Active** under **Webhook** in the App's settings on GitHub.
+- **The check.** With `--check` it only reads `GET /app/hook/config`, and prints, per App, whether the hook's URL matches, differs from or is not set against `installation.webhook_url`. It says that GitHub does not report whether the hook is active, and that the secret is masked, so it is not compared. It writes nothing to GitHub, the SecretStore or the settings. `serve`'s start-up warning says only whether `installation.webhook_url` is set, not whether the App's hook was updated; this check says that.
+
+No line holds a URL, a secret, a key or a JWT. A GitHub failure names the endpoint and its status, and the run goes on to the next App. It exits 0 when every App was set, or matches under `--check`, 2 for a refusal before GitHub, and 1 for a GitHub failure or a hook that does not match. Under [compose](#running-it-with-compose), run it on the `setup` service with its entrypoint replaced:
+
+```sh
+docker compose -f docker/compose.yaml run --rm --entrypoint mintswarm-server setup \
+  setup apps webhook --config /home/msw/.config/mintswarm/mintswarm.yaml --check
+```
+
+[Setting an App's webhook](../../docs/architecture/authentication.md#setting-an-apps-webhook-setup-apps-webhook) gives the order and R22's finding on the hook-config endpoints.
 
 ## Choosing the ownership policy with `setup ownership`
 
@@ -792,7 +852,7 @@ On success `assign` prints each login assigned and a newline on stdout, and `rel
 
 ## The record options
 
-Every keeper command (`comment`, `assign`, `release`, `pr snapshot|close|reopen`, `label add|remove`, `check-run`, `workflow-runs approve`, `review post`, `request-review`, `reclassify split|check-parent`, and `tool file-tickets`, `land`, `settle-threads`, `close-issue` and `tag-release`) writes to a repository only when the project records name it, and never to a source tracker (`docs/architecture/projects.md`, "Tracker handles"). Each takes exactly one of two options, as `token` does; giving both is a usage error, exit 2:
+Every keeper command (`comment`, `assign`, `release`, `pr snapshot|close|reopen`, `label add|remove`, `check-run`, `workflow-runs approve`, `review post`, `request-review`, `reclassify split|check-parent`, and `tool file-tickets`, `land`, `settle-threads`, `close-issue` and `tag-release`) writes to a repository only when the project records name it, and never to a source tracker (`docs/architecture/projects.md`, "Tracker handles"). Each takes exactly one of two options, as `token` does; giving both is a usage error, exit 2. `tool file-tickets` takes only `--config`, whose database also stores its facts:
 
 - `--project-setup PATH`: one project setup file, such as `.mintswarm/dogfood/project-setup.yaml`, read as `load_project_setup` reads it, and its project record.
 - `--config PATH`: the plane's `mintswarm.yaml`: the `projects` it holds, and the trackers its `database` holds in `project_trackers`, each with its role. The store is read once, waiting at most 30 s for the connection and the answer.
@@ -978,14 +1038,14 @@ A mapping read that fails is classed by the keeper error behind it when there is
 ### Filing a decomposition's children: `tool file-tickets`
 
 ```sh
-mintswarm-server tool file-tickets N --repo OWNER/NAME (--config PATH | --project-setup PATH) --setup FILE --base COMMIT --record-url URL [--artefact NUMBER]
+mintswarm-server tool file-tickets N --repo OWNER/NAME --config PATH --setup FILE --base COMMIT --record-url URL [--artefact NUMBER]
 ```
 
 It runs the `file_tickets` built-in (`crates/core/src/file_tickets.rs`) for parent issue `N`, as the keeper: each child of the approved decomposition is filed with its issue type and labels, linked as a sub-issue of `N`, and given a blocked-by link for each sibling its `depends_on` names and each issue its `external_waits` numbers. A child with `existing` is filed as none and not linked; its blocked-by links go on that issue.
 
 - `N`: the parent's number, 1 or more. It must be a plan or a design issue.
 - `--repo OWNER/NAME`: the repository the parent is in.
-- `--config PATH` or `--project-setup PATH`, exactly one of them: the [record options](#the-record-options), the project records the repository is checked against before anything is sent.
+- `--config PATH`: the plane's `mintswarm.yaml`, as [the record options](#the-record-options) read it: the project records the repository is checked against before anything is sent, and the database whose facts table stores the facts of the links. `--project-setup` is refused, as is a run with neither, with exit 2 before any request.
 - `--setup FILE`: the project setup file the project record is read from.
 - `--base COMMIT`: the full commit id the project config is read at. Its intake trust gives the labels every child carries (`tracker.ingest.trusted.labels`), and the repository's view the issue types (`tracker.kinds`) and the component labels: the label template and per-name labels `tracker.components` gives (`label` and `labels`), in either mode, with `component:{name}` the template only when none is set outside labels mode.
 - `--record-url URL`: the approval record, `https://github.com/OWNER/NAME/issues/N#issuecomment-ID`. It must be the keeper's `decomposition approved` record on `N`.
@@ -995,24 +1055,25 @@ The artefact is read from `N` and put in canonical form, and refused unless its 
 
 Re-running is safe: the built-in finds the children an earlier run filed by that first line, among `N`'s sub-issues and the keeper's own issues updated since the approval record, and files, links and edges only what is missing. GitHub's issue listing lags a few seconds behind a create, so while a child is unaccounted for it reads the listing again after 5 s and 10 s. Two issues for one key, and a found child whose type or labels are not the rendered ones, are refused for a person to fix.
 
-It prints one line per child with an issue, then one line per link it added, then the outcome:
+Once the round returns, whatever its outcome, the tool appends one `link_changed` fact per link it added, with provenance `live` and source `plane`: `sub_issue` on the parent and `blocked_by` on the blocked issue, with the other issue as the target, op `added` and the time the link was added. The item's kind and components come from the issue as the round read or filed it, and an issue `tracker.kinds` maps to no kind gets no fact. The facts go into the facts table of the `--config` database with one `PgFacts::append`, a transaction of its own after the tracker writes that takes no lock but `facts_head`, written by a fresh writer instance per run. A link that was already there records nothing, so a rerun stores nothing. A failed append never undoes a link.
+
+It prints one line per child with an issue, then the outcome:
 
 ```text
 ticket <key> #<n> <url> filed|found|existing
-fact <issue> <the link_changed fact as compact JSON>
 outcome: done|partial
 ```
 
-Each `fact` line is the `link_changed` fact the session records on `<issue>` with `tool fact append`: `sub_issue` on the parent, `blocked_by` on the blocked issue, with the time the link was added.
-
 The keeper's App config is found and checked as for [`comment`](#posting-a-comment-as-the-keeper). The tokens are minted in process from that config, `issues` and `pull_requests` write with `metadata` read for every read and write of the issues, and an inherited `MSW_TOKEN` is never read. Neither the token, the App JWT nor any part of the private key appears on stdout or stderr. Exit codes:
 
-- `0`: `outcome: done`.
+- `0`: `outcome: done`, every fact stored.
 - `3`: `outcome: partial`: a tracker write failed part-way. The lines are on stdout, and one `mintswarm-server tool file-tickets: ` line on stderr names the failure; run it again.
+- `4`: `outcome: done`, but a fact was not recorded: the append failed or was refused, or an issue maps to no kind. The filing stands. The lines are on stdout, and one `mintswarm-server tool file-tickets: ` line on stderr says how many of how many facts were lost and why, or that they may have been recorded when the commit got no answer.
+- `5`: `outcome: partial`, and a fact of a link the round added was not recorded, as for `4`. The lines are on stdout, and one `mintswarm-server tool file-tickets: ` line on stderr names the tracker failure and the lost facts. Run it again as for `3`, and report the lost facts: a rerun adds those links no more, so no later round records them.
 - `1`: a parent that is neither a plan nor a design issue, or a failure while reaching GitHub or answered by it before any write.
-- `2`: refused before any write: a bad argument, records that refuse the repository as [the record options](#the-record-options) say; an unusable setup file or project config; an artefact, record or decomposition that is refused (another digest, no decomposition approval by the keeper, an unknown sibling, a cycle, a missing section); two issues for one key, or a found child whose type or labels differ; or a keeper config refused before any request. A project config read that fails is classed as `reclassify` classes its mapping read.
+- `2`: refused before any write: a bad argument, no `--config` or a `--project-setup`, settings whose `database` is not a connection string, records that refuse the repository as [the record options](#the-record-options) say; an unusable setup file or project config; an artefact, record or decomposition that is refused (another digest, no decomposition approval by the keeper, an unknown sibling, a cycle, a missing section); two issues for one key, or a found child whose type or labels differ; or a keeper config refused before any request. A project config read that fails is classed as `reclassify` classes its mapping read.
 
-Every exit but `0` and `3` prints nothing on stdout and one `mintswarm-server tool file-tickets: ` line on stderr.
+Exits `0`, `3`, `4` and `5` print the lines on stdout; every other exit prints nothing on stdout and one `mintswarm-server tool file-tickets: ` line on stderr.
 
 ### Landing a pull request as the keeper: `tool land`
 
