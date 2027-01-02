@@ -40,9 +40,6 @@
 //! `FILTER_INVALID` for an unknown view, `DATABASE_UNAVAILABLE` and `DATABASE_FAILED`. The
 //! writes' are listed in `attention/write.rs`.
 
-mod deadline;
-#[cfg(test)]
-mod deadline_test;
 mod sql;
 mod write;
 
@@ -76,9 +73,9 @@ use tokio_postgres::Row;
 use tonic::metadata::MetadataMap;
 use tonic::{Code, Request, Response, Status};
 
-use self::deadline::human_call_deadline;
 use crate::availability::load::Availability;
 use crate::blob::PgBlobs;
+use crate::engine_writer::human_call_deadline;
 use crate::executor::reconcile::github::GitHubReconcileReads;
 use crate::executor::reconcile::pull::PullReads;
 use crate::item_dag::micros;

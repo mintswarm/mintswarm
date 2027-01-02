@@ -83,8 +83,9 @@ use mintswarm_domain::pipeline::load::{CompiledProgram, Sha256};
 use mintswarm_domain::pipeline::{Name, Outcome, StatusKey};
 use mintswarm_domain::queue::RetryDecision;
 use mintswarm_proto::job::interaction::{Answer, Answered};
+use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{
-    AttemptFailure, Completed, ContinueFor, Fenced, JobScope, LoggedOutcome, RetrySettings,
+    AttemptFailure, Completed, ContinueFor, Fenced, Job, JobScope, LoggedOutcome, RetrySettings,
 };
 use mintswarm_proto::job::v1::InteractionKind;
 use mintswarm_proto::runner::v1::AttemptOutcomeKind;
@@ -99,6 +100,18 @@ use crate::item_dag::TrackedItemsError;
 use crate::pins::{PgPins, PgPinsError};
 use crate::queue::{LockedTx, PgJobQueue, PgJobQueueError, TxError, TxFailure};
 use crate::runs::{PgRuns, PgRunsError};
+
+/// When the next timeout step of the human call `job` falls, as [`CallPayload::next_timeout`]
+/// counts it from the job's `open_since`; `None` for a job of another kind and for one whose
+/// payload is no call payload.
+pub(crate) fn human_call_deadline(job: &Job) -> Option<std::time::SystemTime> {
+    if job.kind != Kind::Interaction(InteractionKind::HumanCall) {
+        return None;
+    }
+    CallPayload::from_value(&job.payload)
+        .ok()?
+        .next_timeout(job.open_since)
+}
 
 /// What has finished, for the writer.
 #[derive(Debug, Clone)]

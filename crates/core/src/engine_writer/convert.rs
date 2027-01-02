@@ -8,12 +8,13 @@
 //! by its readers, which refuse any other form.
 
 use std::collections::{BTreeMap, HashMap};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use mintswarm_domain::engine::Bound;
 use mintswarm_domain::engine::{
     Cause, Closing, CounterKey, Counters, EnteredBy, Frame, FrameState, FrameStatus, Hold,
-    InteractionKind, LiveJob, LiveWork, Owner, RecordedResult, ReportedFact, Resource, ResultEnd,
-    Revision, RevisionKey, RevisionRef, TimeoutClock, Validity,
+    InteractionKind, LiveJob, LiveWork, Owner, PlaneTime, RecordedResult, ReportedFact, Resource,
+    ResultEnd, Revision, RevisionKey, RevisionRef, TimeoutClock, Validity,
 };
 use mintswarm_domain::ids::{FrameId, JobId, RepoKey, ResourceId, RevId, RunId};
 use mintswarm_domain::pipeline::builtins::Executor;
@@ -582,6 +583,28 @@ impl CallPayload {
             verdict: optional("verdict")?.map(Sha256),
             head: optional("head")?.map(RevId),
         })
+    }
+
+    /// When the next timeout step of a human call with this payload falls, counted from
+    /// `unblocked`, when its job became unblocked: the earliest time among its unfired steps,
+    /// each the step's duration after the whole seconds of `unblocked`, as the engine's due rule
+    /// counts it. `None` for a call that is late, has timed out or is an assessment, and for one
+    /// with no unfired step.
+    pub(crate) fn next_timeout(&self, unblocked: SystemTime) -> Option<SystemTime> {
+        if self.late || self.timed_out || self.assessment {
+            return None;
+        }
+        let from = PlaneTime(
+            unblocked
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |since| since.as_secs()),
+        );
+        self.timeouts
+            .iter()
+            .filter(|clock| !clock.fired)
+            .map(|clock| from.after(clock.after).0)
+            .min()
+            .map(|seconds| UNIX_EPOCH + std::time::Duration::from_secs(seconds))
     }
 }
 
