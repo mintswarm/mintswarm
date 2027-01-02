@@ -595,10 +595,15 @@ pipeline:
 # triggers and protected paths are under pipeline.landing. Every floor hit counts, except one of
 # steers when the judge gives each steer a followed verdict; a file on protected_paths needs the
 # judge's safe verdict.
+# The runner reads approval.memory itself: its mode is only shadow or judged, and it reads as
+# judged at 25 when absent.
 approval:
   landing:
     mode: judged
     threshold: 80
+  memory:
+    mode: shadow
+    threshold: 25
 
 # The contributor licence agreement contributors sign (CONTRIBUTING.md): its document, its
 # versions oldest first, each with the sign-off line that signs it, and the identities never asked

@@ -8,10 +8,10 @@
 
 use std::collections::BTreeSet;
 
+use mintswarm_domain::memory::Scope;
 use unicode_normalization::UnicodeNormalization;
 use unicode_normalization::char::is_combining_mark;
 
-use super::Scope;
 use super::store::StoredMemory;
 
 /// The distinct words of `text`, normalised to NFC: each run of characters that are letters,

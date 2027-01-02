@@ -50,10 +50,12 @@ use local::{
 };
 use mintswarm_domain::hosting::{GitHost, RemoteRepository};
 use mintswarm_domain::ids::{RepoKey, RevId};
+use mintswarm_domain::memory::{Provenance, Scope};
 use mintswarm_proto::runner::local::v1 as local;
 use mintswarm_proto::runner::local::v1::job_tools_service_server::{
     JobToolsService, JobToolsServiceServer,
 };
+use mintswarm_rules::memory::check::Reason;
 use tokio::net::UnixListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -64,10 +66,8 @@ use tonic::{Request, Response, Status};
 use super::job_records::{BindError, JobRecord, JobRecords, RecordError};
 use super::session::{Facts, PushedHead, Session, SessionState};
 use crate::exec::store::Store;
-use crate::memory::check::Reason;
 use crate::memory::save::{self, NewMemory, PullRequestHost, Saved};
 use crate::memory::store::{StoreClone, StoreCloneError, StoredMemory};
-use crate::memory::{Provenance, Scope};
 
 /// The metadata key of a bound call's job.
 pub const JOB_KEY: &str = "x-mintswarm-job";

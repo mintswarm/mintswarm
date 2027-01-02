@@ -11,6 +11,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mintswarm_config::load_runner_config;
 use mintswarm_domain::hosting::GitHost;
+use mintswarm_domain::memory::{Created, Provenance, Scope};
 use mintswarm_github::GITHUB_API;
 use mintswarm_github::test_fixtures::responder::Request as GithubRequest;
 use mintswarm_proto::fakes::plane::{CredentialAnswer, CredentialLogEntry, Intention};
@@ -20,14 +21,14 @@ use mintswarm_proto::runner::local::v1::{
     SaveMemoryRequest, StageScope, memory_scope, save_memory_response,
 };
 use mintswarm_proto::runner::v1::{credential_request, credential_target};
+use mintswarm_rules::memory::{parse, path_for, scope_path_matches, slug_from_title};
 use sha2::{Digest as _, Sha256};
 use tonic::{Code, Request, Status};
 
 use super::{Fixture, PR_REPOSITORY, Setup, one_memory, with_binding};
+use crate::memory::save::hash_hex;
 use crate::memory::save::{self, BRANCH_PREFIX, NewMemory, PullRequestHost, SaveHook};
 use crate::memory::tests::{BOUND, BRANCH, Source, TOKEN_TEXT, memory, script};
-use crate::memory::{Created, Provenance, Scope, parse, path_for, scope_path_matches};
-use crate::memory::{save::hash_hex, slug_from_title};
 
 /// A memory of `scope` to save, titled `title`.
 fn request(title: &str, scope: memory_scope::Scope) -> SaveMemoryRequest {

@@ -520,6 +520,8 @@ approval:
     threshold: $setting.approval.plan.threshold
 ```
 
+`approval.memory` is the memory pipeline's knob, and no call site takes it: the runner reads it itself, from the factory settings at the commit its settings store holds. Its `mode` is only `shadow` or `judged`, and its `threshold` an integer from 0 to 100. When absent it reads as `{ mode: judged, threshold: 25 }`. The name `memory` is reserved for it, so the narrower mode rule applies to any knob given that name.
+
 ### The outcomes of `check_verdict`
 
 `check_verdict` ends with one of three outcomes. The pure rule in [`crates/rules/src/check_verdict.rs`](../../crates/rules/src/check_verdict.rs) decides which; the job that calls it is planned ([#1249](https://github.com/mintswarm/mintswarm/issues/1249)).
