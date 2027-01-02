@@ -150,11 +150,11 @@ impl<S> WatchService<S> {
         if !check.serves_providers() {
             return Ok((Some(StreamAuth::Sessionless(served)), None));
         }
-        let hash = SessionCheck::token_hash(metadata)?;
-        let caller = check.keep_alive(&hash).await?;
+        let presented = check.presented(metadata)?;
+        let caller = check.keep_alive(&presented).await?;
         let session = StreamSession {
             check: check.clone(),
-            hash,
+            presented,
             absolute_expiry: caller.session.absolute_expiry,
             idle_limit: caller.session.idle_limit,
             recheck_max: *recheck_max,

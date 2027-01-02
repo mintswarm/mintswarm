@@ -1769,6 +1769,7 @@ async fn an_oidc_fresh_sign_in_through_the_start_route_asks_for_a_new_login_and_
             purpose: Some("fresh_sign_in"),
             return_to: Some("/settings"),
             session: Some(&token),
+            proxy: &[],
         })
     };
     let complete = |pre_session: String, code: String, state: String| async move {

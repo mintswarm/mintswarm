@@ -37,6 +37,17 @@
 //! set the CSRF header without a CORS preflight, which only allowed origins
 //! pass.
 //!
+//! With [proxy headers](Transcoder::proxy_header), every request that passed the origin rule,
+//! gRPC and gRPC-Web included, is judged by the proxy-header step before the session-cookie
+//! step. A request that carries one of the internal metadata names itself is answered 403 with
+//! the `ErrorInfo` reason `PROXY_METADATA_FORBIDDEN`, and over gRPC `PERMISSION_DENIED`. For any
+//! other, each configured header's values are judged, with the connection's peer address, by the
+//! value rule the caller gives; the peer is the TCP peer, never the client address resolved
+//! from `X-Forwarded-For`, which a client could set. A value the rule gives is passed on under
+//! the header's internal metadata name, and when it gives nothing, nothing is. The configured
+//! header itself is never forwarded over HTTP JSON; over gRPC it reaches the services as
+//! ordinary metadata, which only the internal name is to be trusted over.
+//!
 //! This crate is the only code that names the transcoding library,
 //! structured-proxy in embedded mode: no public item here names one of its
 //! types.
@@ -69,10 +80,13 @@ use tonic::service::Routes;
 
 use crate::origins::OriginRule;
 pub use crate::origins::{AllowedOrigin, InvalidOrigin};
+use crate::proxy_header::ProxyHeader;
+pub use crate::proxy_header::ProxySubject;
 pub use crate::session_cookie::only_cookie;
 use crate::session_cookie::{Gate, SessionCookie};
 
 mod origins;
+mod proxy_header;
 mod session_cookie;
 
 /// Where the library mounts its forward-auth endpoint, which comes with the
@@ -123,7 +137,7 @@ pub enum Error {
 }
 
 /// Builds a [`TranscodeService`] over a descriptor pool.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Transcoder {
     /// The descriptors of the services served, with their annotations.
     pool: DescriptorPool,
@@ -135,6 +149,25 @@ pub struct Transcoder {
     allowed_origins: Vec<AllowedOrigin>,
     /// The session cookie's name and the CSRF header's, when the session-cookie step runs.
     session_cookie: Option<(String, String)>,
+    /// Each configured proxy header, its internal metadata name and its value rule.
+    proxy_headers: Vec<(String, String, ProxySubject)>,
+}
+
+impl std::fmt::Debug for Transcoder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let proxies: Vec<(&str, &str)> = self
+            .proxy_headers
+            .iter()
+            .map(|(header, metadata, _)| (header.as_str(), metadata.as_str()))
+            .collect();
+        f.debug_struct("Transcoder")
+            .field("info", &self.info)
+            .field("forwarded_headers", &self.forwarded_headers)
+            .field("allowed_origins", &self.allowed_origins)
+            .field("session_cookie", &self.session_cookie)
+            .field("proxy_headers", &proxies)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Transcoder {
@@ -147,6 +180,7 @@ impl Transcoder {
             forwarded_headers: Vec::new(),
             allowed_origins: Vec::new(),
             session_cookie: None,
+            proxy_headers: Vec::new(),
         }
     }
 
@@ -180,6 +214,23 @@ impl Transcoder {
         self
     }
 
+    /// Passes the value a trusted proxy sets in `header` on to the services as the metadata
+    /// `metadata_name`, as the crate docs describe: `subject` judges the header's values with
+    /// the connection's peer address, and only a value it gives is passed on. A request that
+    /// carries `metadata_name` itself is refused. Adds `metadata_name` to the forwarded headers;
+    /// each call adds one header.
+    #[must_use]
+    pub fn proxy_header(
+        mut self,
+        header: impl Into<String>,
+        metadata_name: impl Into<String>,
+        subject: ProxySubject,
+    ) -> Self {
+        self.proxy_headers
+            .push((header.into(), metadata_name.into(), subject));
+        self
+    }
+
     /// The service answering `routes` over gRPC and their annotated RPCs over
     /// HTTP JSON, with [`OPENAPI_PATH`] and [`HEALTH_PATHS`].
     ///
@@ -187,7 +238,7 @@ impl Transcoder {
     ///
     /// [`Error::Build`] when the library refuses the descriptors or the
     /// configuration, the OpenAPI document cannot be configured, or the CSRF
-    /// header is not a header name.
+    /// header, a proxy header or its metadata name is not a header name.
     pub fn service(self, routes: Routes) -> Result<TranscodeService, Error> {
         let document = openapi(&self.pool, &self.info, &[] as &[&str])?;
         let body = serde_json::to_string_pretty(&document).map_err(build_error)?;
@@ -204,13 +255,26 @@ impl Transcoder {
             )),
             None => None,
         };
+        let mut forwarded = self.forwarded_headers;
+        let mut proxies = Vec::with_capacity(self.proxy_headers.len());
+        for (header, metadata, subject) in self.proxy_headers {
+            let header = http::HeaderName::try_from(header).map_err(build_error)?;
+            let metadata_name = http::HeaderName::try_from(metadata).map_err(build_error)?;
+            forwarded.push(metadata_name.as_str().to_owned());
+            proxies.push(ProxyHeader {
+                header,
+                metadata: metadata_name,
+                subject,
+            });
+        }
         let gate = Arc::new(Gate {
             origins: rule.clone(),
+            proxies,
             cookie,
         });
         let service = ProxyServer::from_config(config)
             .with_descriptors(self.pool)
-            .with_forwarded_headers(self.forwarded_headers)
+            .with_forwarded_headers(forwarded)
             .with_extra_routes([route])
             .with_auth_decider(gate)
             .with_auth_decider_scope(ScopeConfig::traffic([Traffic::All]))

@@ -9,6 +9,7 @@ const providers = {
   providers: [
     { id: "github", displayName: "GitHub", kind: "PROVIDER_KIND_GITHUB" },
     { id: "sso", displayName: "Acme SSO", kind: "PROVIDER_KIND_OIDC" },
+    { id: "proxy", displayName: "Company proxy", kind: "PROVIDER_KIND_PROXY" },
     { id: "ops-token", displayName: "Ops token", kind: "PROVIDER_KIND_TOKEN" },
   ],
 };
@@ -61,13 +62,32 @@ test("an oidc provider navigates to the oidc start route with the return path", 
   );
 });
 
+test("a proxy provider navigates to the proxy start route with the return path", async () => {
+  const navigate = vi.fn();
+  render(
+    <LoginPage
+      auth={authAnswering(200, providers)}
+      returnTo="/items?state=open#top"
+      navigate={navigate}
+    />,
+  );
+
+  const button = await screen.findByRole("button", { name: "Company proxy" });
+  expect(button.closest("li")?.textContent).not.toContain("mintswarm login");
+  fireEvent.click(button);
+
+  expect(navigate).toHaveBeenCalledExactlyOnceWith(
+    "/auth/proxy/start?provider=proxy&return_to=%2Fitems%3Fstate%3Dopen%23top",
+  );
+});
+
 test("a token provider has no button and names the CLI command", async () => {
   render(<LoginPage auth={authAnswering(200, providers)} returnTo="/" navigate={vi.fn()} />);
 
   const entry = await screen.findByText(/Ops token/);
   expect(entry.closest("li")?.querySelector("button")).toBeNull();
   expect(entry.closest("li")?.textContent).toContain("mintswarm login --provider ops-token");
-  expect(screen.getAllByRole("button")).toHaveLength(2);
+  expect(screen.getAllByRole("button")).toHaveLength(3);
 });
 
 test("a failed read shows the error's message", async () => {

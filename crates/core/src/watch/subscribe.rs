@@ -7,8 +7,9 @@
 //! watch that ingest advances after each committed append.
 //!
 //! A stream opened with a session ([`StreamSession`]) checks it again with
-//! [`SessionCheck::keep_alive`] at the interval [`recheck_after`] gives, which writes its
-//! `last_seen`, and ends with the check's status when the check refuses it or fails.
+//! [`SessionCheck::keep_alive`] at the interval [`recheck_after`] gives, with what it presented
+//! when it opened, a proxy session's header value included, which writes its `last_seen`, and
+//! ends with the check's status when the check refuses it or fails.
 //!
 //! A stream opened without a session by a service that holds a check, while no login provider
 //! was served, holds the served watch instead ([`StreamAuth::Sessionless`]) and ends with
@@ -22,14 +23,13 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime};
 
-use mintswarm_domain::auth::TokenHash;
 use mintswarm_proto::watch::v1::{Mark, MarkKind, SubscribeResponse, subscribe_response};
 use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot, watch};
 use tokio::time::{Instant, Sleep};
 use tonic::Status;
 use tonic::codegen::tokio_stream::Stream;
 
-use crate::auth_service::SessionCheck;
+use crate::auth_service::{Presented, SessionCheck};
 
 use super::service::{event_cursor, gap_mark, later, unavailable};
 use super::{Cursor, Filter, WatchLog};
@@ -93,8 +93,9 @@ pub(super) fn recheck_after(
 pub(super) struct StreamSession {
     /// The check the stream calls.
     pub(super) check: SessionCheck,
-    /// The hash of the session's token; the stream never keeps the token.
-    pub(super) hash: TokenHash,
+    /// What the opening request presented: the hash of the session's token, never the token,
+    /// and any proxy header value, which every check compares again.
+    pub(super) presented: Presented,
     /// The session's absolute expiry, as the opening check found it.
     pub(super) absolute_expiry: SystemTime,
     /// The session's idle limit, as the opening check found it.
@@ -117,7 +118,7 @@ impl StreamSession {
     async fn recheck(&mut self, sleep: Pin<&mut Sleep>) -> Result<(), End> {
         let caller = self
             .check
-            .keep_alive(&self.hash)
+            .keep_alive(&self.presented)
             .await
             .map_err(End::Failed)?;
         self.absolute_expiry = caller.session.absolute_expiry;

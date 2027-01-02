@@ -9,10 +9,10 @@
 //! ([`LoginProviders::served_changes`]) tells whether either layer serves a provider.
 //!
 //! The login provider trait, [`AuthProvider`], cannot be a `dyn` object, so the served providers
-//! are the cases of [`ServedProvider`]. Token, github and oidc entries are served, the github ones
-//! only when the plane has a [`GitHubLogin`] to read GitHub with, and the oidc ones only when it
-//! has an [`OidcLogin`] holding the client secret each names; an entry left out is not listed,
-//! and a login with it is an unknown provider.
+//! are the cases of [`ServedProvider`]. Token, github, oidc and proxy entries are served, the
+//! github ones only when the plane has a [`GitHubLogin`] to read GitHub with, and the oidc ones
+//! only when it has an [`OidcLogin`] holding the client secret each names; an entry left out is
+//! not listed, and a login with it is an unknown provider.
 //!
 //! Per-request admission is a method of the served set rather than of the trait, in two parts.
 //! [`LoginProviders::admit`] is the database part, run in the session check's transaction: a
@@ -21,7 +21,9 @@
 //! provider's `role`. When only a role read could admit it, it asks for one, and
 //! [`LoginProviders::admit_remote`] reads the role after that transaction has ended. An oidc
 //! session is admitted while its provider is served: its claim rule admitted it at login, and
-//! the plane holds no issuer token to ask again.
+//! the plane holds no issuer token to ask again. A proxy session is admitted only while the
+//! request presents, under its provider's internal metadata name, a value whose login binding
+//! is the session's identity.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -37,11 +39,12 @@ use mintswarm_proto::auth::v1::{
     ProviderKind as WireKind, begin_login_response,
 };
 
-use super::check::Clock;
+use super::check::{Clock, Presented};
 use super::github::{GitHubLogin, GitHubProvider, listed};
 use super::oidc::{ClientSecret, OidcLogin, OidcProvider};
+use super::proxy::ProxyProvider;
 use super::repo_roles::{RefreshError, meets};
-use crate::auth_store::{AuthStoreError, login_tokens};
+use crate::auth_store::{AuthStoreError, bindings, login_tokens};
 use crate::ext::{AuthError, AuthProvider, PgTx, VerifiedSubject};
 use tokio::sync::watch;
 
@@ -132,26 +135,29 @@ pub enum ServedProvider {
     GitHub(GitHubProvider),
     /// An oidc login provider.
     Oidc(OidcProvider),
+    /// A proxy login provider.
+    Proxy(ProxyProvider),
 }
 
 impl ServedProvider {
     /// Whether the provider takes `credentials` with `CompleteLogin`: a github provider takes
-    /// none, since its logins complete by device flow, and an oidc provider a loopback
-    /// redirect.
+    /// none, since its logins complete by device flow, an oidc provider a loopback redirect, and
+    /// a proxy provider none, since it signs in only at the HTTP edge.
     pub fn takes(&self, credentials: &Credentials) -> bool {
         match self {
             Self::Token(_) => matches!(credentials, Credentials::Token(_)),
-            Self::GitHub(_) => false,
+            Self::GitHub(_) | Self::Proxy(_) => false,
             Self::Oidc(_) => matches!(credentials, Credentials::Redirect(_)),
         }
     }
 
     /// Whether the sessions the provider opens are interactive: false for a token provider, true
-    /// for a github or an oidc one, whose person signs in at GitHub or at the issuer.
+    /// for a github, an oidc or a proxy one, whose person signs in at GitHub, at the issuer or at
+    /// the proxy.
     pub fn interactive(&self) -> bool {
         match self {
             Self::Token(_) => false,
-            Self::GitHub(_) | Self::Oidc(_) => true,
+            Self::GitHub(_) | Self::Oidc(_) | Self::Proxy(_) => true,
         }
     }
 
@@ -161,6 +167,7 @@ impl ServedProvider {
             Self::Token(_) => WireKind::Token,
             Self::GitHub(_) => WireKind::Github,
             Self::Oidc(_) => WireKind::Oidc,
+            Self::Proxy(_) => WireKind::Proxy,
         }
     }
 }
@@ -171,6 +178,7 @@ impl AuthProvider for ServedProvider {
             Self::Token(provider) => provider.id(),
             Self::GitHub(provider) => provider.id(),
             Self::Oidc(provider) => provider.id(),
+            Self::Proxy(provider) => provider.id(),
         }
     }
 
@@ -182,6 +190,7 @@ impl AuthProvider for ServedProvider {
             Self::Token(provider) => provider.begin(request).await,
             Self::GitHub(provider) => provider.begin(request).await,
             Self::Oidc(provider) => provider.begin(request).await,
+            Self::Proxy(provider) => provider.begin(request).await,
         }
     }
 
@@ -190,6 +199,7 @@ impl AuthProvider for ServedProvider {
             Self::Token(provider) => provider.complete(request).await,
             Self::GitHub(provider) => provider.complete(request).await,
             Self::Oidc(provider) => provider.complete(request).await,
+            Self::Proxy(provider) => provider.complete(request).await,
         }
     }
 }
@@ -221,6 +231,10 @@ pub enum AdmitError {
     /// No rule of the session's github provider admits it any more.
     #[error("the session's github provider no longer admits it")]
     NotAdmitted,
+    /// The request presents no value of the session's proxy header, or one whose login binding
+    /// is not the session's identity.
+    #[error("the session's proxy header is missing or names another person")]
+    ProxySubject,
     /// Only a role read could admit the session, and it failed; the session is not ended.
     #[error("the session's role could not be read")]
     RoleUnavailable,
@@ -323,6 +337,9 @@ fn build_entries(
                         return None;
                     };
                     ServedProvider::Oidc(provider)
+                }
+                (ProviderKind::Proxy(proxy), _) => {
+                    ServedProvider::Proxy(ProxyProvider::new(id.clone(), proxy.clone()))
                 }
                 (ProviderKind::GitHub(_), None) => {
                     left_out(
@@ -505,6 +522,20 @@ impl LoginProviders {
             .collect()
     }
 
+    /// The served proxy providers, the file layer's first: the headers the listeners pass on
+    /// from trusted proxy addresses.
+    pub fn proxy_headers(&self) -> Vec<ProxyProvider> {
+        let layer = self.layer();
+        self.file
+            .values()
+            .chain(layer.served.values())
+            .filter_map(|entry| match &entry.provider {
+                ServedProvider::Proxy(proxy) => Some(proxy.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Whether no provider is served.
     pub fn is_empty(&self) -> bool {
         self.file.is_empty() && self.layer().served.is_empty()
@@ -540,7 +571,9 @@ impl LoginProviders {
     /// admitted while the organisation that admitted it is still listed, its login is still
     /// listed, ignoring ASCII case, or a fresh cached role meets the provider's `role`; when the
     /// provider has a `role` and some served repository has no fresh cached role, it needs a role
-    /// read ([`Admission::NeedsRoleRead`]), and otherwise it is not admitted.
+    /// read ([`Admission::NeedsRoleRead`]), and otherwise it is not admitted. A proxy session is
+    /// admitted only when `presented` holds a value under its provider's internal metadata name
+    /// and the login binding of that provider and value is the session's identity.
     ///
     /// # Errors
     ///
@@ -549,10 +582,25 @@ impl LoginProviders {
         &self,
         tx: &PgTx,
         session: &Session,
+        presented: &Presented,
         now: std::time::SystemTime,
     ) -> Result<Admission, AdmitError> {
         match self.get(&session.provider) {
             None => Err(AdmitError::NotServed),
+            Some(ServedProvider::Proxy(proxy)) => {
+                let subject = presented
+                    .proxy_value(&proxy.metadata_name())
+                    .ok_or(AdmitError::ProxySubject)?;
+                let binding = bindings::find(tx, &session.provider, subject)
+                    .await
+                    .map_err(AdmitError::Store)?;
+                match binding {
+                    Some(binding) if binding.identity == session.identity => {
+                        Ok(Admission::Admitted)
+                    }
+                    _ => Err(AdmitError::ProxySubject),
+                }
+            }
             Some(ServedProvider::Token(_)) => {
                 let token = login_tokens::for_identity(tx, &session.provider, &session.identity)
                     .await

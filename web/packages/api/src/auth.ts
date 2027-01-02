@@ -21,6 +21,8 @@ const CONFIRM_STATE = "confirm";
 const START_PATH = "/auth/github/start";
 /** The oidc providers' start route. */
 const OIDC_START_PATH = "/auth/oidc/start";
+/** The proxy providers' start route, which signs a browser in from a trusted proxy's header. */
+const PROXY_START_PATH = "/auth/proxy/start";
 
 /**
  * What a start route sign-in is for: a login, a GitHub link for the current session, or a fresh
@@ -68,6 +70,11 @@ export interface AuthClient {
    * `purpose` when it is given.
    */
   oidcStartUrl(providerId: string, returnTo: string, purpose?: StartPurpose): string;
+  /**
+   * The proxy start route's URL for `providerId`, returning to `returnTo` after the sign-in. It
+   * takes only the login purpose.
+   */
+  proxyStartUrl(providerId: string, returnTo: string): string;
 }
 
 /** Reads an edge device poll's answer, or throws when it is neither of its two shapes. */
@@ -151,6 +158,9 @@ export function createAuthClient(options: ClientOptions): AuthClient {
       `${options.baseUrl}${OIDC_START_PATH}?provider=${encodeURIComponent(providerId)}` +
       `&return_to=${encodeURIComponent(returnTo)}` +
       (purpose === undefined ? "" : `&purpose=${purpose}`),
+    proxyStartUrl: (providerId, returnTo) =>
+      `${options.baseUrl}${PROXY_START_PATH}?provider=${encodeURIComponent(providerId)}` +
+      `&return_to=${encodeURIComponent(returnTo)}`,
   };
 }
 

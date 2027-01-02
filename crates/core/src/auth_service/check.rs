@@ -13,9 +13,15 @@
 //! admission are all `UNAUTHENTICATED`, each with a fixed message; a database failure, and a
 //! failed role read that leaves the session as it is, are `UNAVAILABLE`.
 //!
-//! [`SessionCheck::keep_alive`] runs the same check for the token hash an open stream keeps
-//! ([`SessionCheck::token_hash`]), and writes `last_seen` every time, so the stream counts as
-//! activity whatever its session's idle limit.
+//! A proxy session is also checked against the value its request presents under its provider's
+//! internal `x-mintswarm-proxy-<header>` metadata, which only the listeners set, from a trusted
+//! proxy address: a missing value, or one whose login binding is not the session's identity,
+//! revokes the session in a short transaction of its own and is `UNAUTHENTICATED`, so the same
+//! session token stays refused once the header returns.
+//!
+//! [`SessionCheck::keep_alive`] runs the same check for what an open stream presented when it
+//! opened ([`SessionCheck::presented`]), and writes `last_seen` every time, so the stream counts
+//! as activity whatever its session's idle limit.
 //!
 //! [`SessionCheck::authorise`] adds a [`Right`] the caller must hold, `PERMISSION_DENIED` when
 //! it does not.
@@ -27,7 +33,10 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use deadpool_postgres::Pool;
+use std::collections::BTreeMap;
+
 use mintswarm_domain::auth::{Identity, Session, TokenHash};
+use mintswarm_domain::ids::SessionId;
 use tonic::Status;
 use tonic::metadata::MetadataMap;
 
@@ -74,8 +83,38 @@ pub trait Right {
     fn held_by(&self, caller: &Caller) -> bool;
 }
 
+/// What a request presents to the session check: its session token's hash, and the values of
+/// the served proxy providers' internal metadata it carries. No value reaches a `Debug` output.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Presented {
+    hash: TokenHash,
+    /// Each internal metadata name present, with its value.
+    proxies: BTreeMap<String, String>,
+}
+
+impl fmt::Debug for Presented {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let names: Vec<&str> = self.proxies.keys().map(String::as_str).collect();
+        f.debug_struct("Presented")
+            .field("proxies", &names)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Presented {
+    /// The session token's hash.
+    pub fn hash(&self) -> &TokenHash {
+        &self.hash
+    }
+
+    /// The value presented under the internal metadata name `name`, if any.
+    pub fn proxy_value(&self, name: &str) -> Option<&str> {
+        self.proxies.get(name).map(String::as_str)
+    }
+}
+
 /// Why a request's session is refused; each case has its fixed message.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Refusal {
     NoHeader,
     Malformed,
@@ -84,10 +123,12 @@ enum Refusal {
     Disabled,
     NotServed,
     NotAdmitted,
+    /// A proxy session's header is missing or names another person; the session is revoked.
+    ProxySubject(SessionId),
 }
 
 impl Refusal {
-    fn status(self) -> Status {
+    fn status(&self) -> Status {
         Status::unauthenticated(match self {
             Self::NoHeader => "the call carries no session",
             Self::Malformed => "the authorization metadata is not a Bearer session token",
@@ -96,6 +137,9 @@ impl Refusal {
             Self::Disabled => "the session's identity is disabled",
             Self::NotServed => "the session's login provider is not served",
             Self::NotAdmitted => "the session's login provider no longer admits it",
+            Self::ProxySubject(_) => {
+                "the session's proxy header is missing or names another person"
+            }
         })
     }
 }
@@ -180,7 +224,28 @@ impl SessionCheck {
     ///
     /// `UNAUTHENTICATED` for a missing or malformed header.
     pub fn token_hash(metadata: &MetadataMap) -> Result<TokenHash, Status> {
-        bearer_hash(metadata).map_err(Refusal::status)
+        bearer_hash(metadata).map_err(|refusal| refusal.status())
+    }
+
+    /// What a request with `metadata` presents: the hash of its Bearer session token and the
+    /// values of the served proxy providers' internal metadata names.
+    ///
+    /// # Errors
+    ///
+    /// `UNAUTHENTICATED` for a missing or malformed `authorization`.
+    pub fn presented(&self, metadata: &MetadataMap) -> Result<Presented, Status> {
+        let hash = Self::token_hash(metadata)?;
+        let proxies = self
+            .providers
+            .proxy_headers()
+            .iter()
+            .filter_map(|proxy| {
+                let name = proxy.metadata_name();
+                let value = metadata.get(name.as_str())?.to_str().ok()?.to_owned();
+                Some((name, value))
+            })
+            .collect();
+        Ok(Presented { hash, proxies })
     }
 
     /// The caller of a request with `metadata`.
@@ -189,34 +254,40 @@ impl SessionCheck {
     ///
     /// `UNAUTHENTICATED` for a missing, malformed, unknown, invalid or no longer admitted
     /// session, and for a disabled identity; `UNAVAILABLE` when the database fails, or when the
-    /// role read that alone could admit the session fails.
+    /// role read that alone could admit the session fails. A proxy session whose header is
+    /// missing or names another person is revoked first.
     pub async fn authenticate(&self, metadata: &MetadataMap) -> Result<Caller, Status> {
-        let hash = Self::token_hash(metadata)?;
-        self.run(&hash, Touch::Debounced).await
+        let presented = self.presented(metadata)?;
+        self.run(&presented, Touch::Debounced).await
     }
 
-    /// The caller of the session of `hash`, checked again for an open stream, with its
-    /// `last_seen` written every time.
+    /// The caller of the session `presented` names, checked again for an open stream with what
+    /// it presented when it opened, with its `last_seen` written every time.
     ///
     /// # Errors
     ///
     /// As [`SessionCheck::authenticate`], except for the header, which was read before.
-    pub async fn keep_alive(&self, hash: &TokenHash) -> Result<Caller, Status> {
-        self.run(hash, Touch::Always).await
+    pub async fn keep_alive(&self, presented: &Presented) -> Result<Caller, Status> {
+        self.run(presented, Touch::Always).await
     }
 
-    /// The check of the session of `hash`: the database part in one transaction, any role read
-    /// after it, and `last_seen` written as `touch` says, in a second transaction.
-    async fn run(&self, hash: &TokenHash, touch: Touch) -> Result<Caller, Status> {
+    /// The check of the session `presented` names: the database part in one transaction, any
+    /// role read after it, and `last_seen` written as `touch` says, in a second transaction. A
+    /// proxy refusal revokes the session in a transaction of its own before it answers.
+    async fn run(&self, presented: &Presented, touch: Touch) -> Result<Caller, Status> {
         let now = (self.clock)();
         let tx = PgTx::begin(&self.pool)
             .await
             .map_err(|_| database_unavailable())?;
-        let checked = self.check(&tx, hash, now).await;
+        let checked = self.check(&tx, presented, now).await;
         // Nothing was written; a failed rollback closes the connection.
         let _ = tx.rollback().await;
         let (mut caller, admission) = match checked {
             Ok(Ok(checked)) => checked,
+            Ok(Err(Refusal::ProxySubject(session))) => {
+                self.revoke(&session, now).await?;
+                return Err(Refusal::ProxySubject(session).status());
+            }
             Ok(Err(refusal)) => return Err(refusal.status()),
             Err(error) => return Err(store_status(&error)),
         };
@@ -230,7 +301,12 @@ impl SessionCheck {
                 }
                 Err(AdmitError::Store(error)) => return Err(store_status(&error)),
                 Err(AdmitError::NotServed) => return Err(Refusal::NotServed.status()),
-                Err(AdmitError::NotAdmitted | AdmitError::NoToken | AdmitError::Token(_)) => {
+                Err(
+                    AdmitError::NotAdmitted
+                    | AdmitError::NoToken
+                    | AdmitError::Token(_)
+                    | AdmitError::ProxySubject,
+                ) => {
                     return Err(Refusal::NotAdmitted.status());
                 }
             }
@@ -243,6 +319,20 @@ impl SessionCheck {
             caller.session.last_seen = now;
         }
         Ok(caller)
+    }
+
+    /// Revokes `session` at `now`, in a transaction of its own.
+    async fn revoke(&self, session: &SessionId, now: SystemTime) -> Result<(), Status> {
+        let tx = PgTx::begin(&self.pool)
+            .await
+            .map_err(|_| database_unavailable())?;
+        match sessions::revoke(&tx, session, now).await {
+            Ok(_) => tx.commit().await.map_err(|_| database_unavailable()),
+            Err(error) => {
+                let _ = tx.rollback().await;
+                Err(store_status(&error))
+            }
+        }
     }
 
     /// Writes `session`'s `last_seen` as `now`, in a transaction of its own.
@@ -279,15 +369,15 @@ impl SessionCheck {
         }
     }
 
-    /// The session of `hash` and its identity at `now`, read in `tx`, with what the database
-    /// part of its admission found.
+    /// The session `presented` names and its identity at `now`, read in `tx`, with what the
+    /// database part of its admission found.
     async fn check(
         &self,
         tx: &PgTx,
-        hash: &TokenHash,
+        presented: &Presented,
         now: SystemTime,
     ) -> Result<Result<(Caller, Admission), Refusal>, AuthStoreError> {
-        let Some(session) = sessions::find_by_token_hash(tx, hash).await? else {
+        let Some(session) = sessions::find_by_token_hash(tx, &presented.hash).await? else {
             return Ok(Err(Refusal::Unknown));
         };
         if session.validity(now).is_err() {
@@ -297,9 +387,10 @@ impl SessionCheck {
             Some(identity) if !identity.disabled => identity,
             _ => return Ok(Err(Refusal::Disabled)),
         };
-        let admission = match self.providers.admit(tx, &session, now).await {
+        let admission = match self.providers.admit(tx, &session, presented, now).await {
             Ok(admission) => admission,
             Err(AdmitError::NotServed) => return Ok(Err(Refusal::NotServed)),
+            Err(AdmitError::ProxySubject) => return Ok(Err(Refusal::ProxySubject(session.id))),
             Err(
                 AdmitError::NoToken
                 | AdmitError::Token(_)

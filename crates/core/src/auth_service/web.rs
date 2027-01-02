@@ -1,7 +1,8 @@
 //! Web sign-in (design #634, §7.1, §8.1 and §13): the flows of the HTTP edge's `/auth/` routes,
 //! free of HTTP. [`WebSignIn`] starts a browser flow, completes GitHub's or an OpenID Connect
-//! issuer's redirect, polls the web device fallback and logs out; `crates/server` parses the
-//! requests and writes the cookies, redirects and JSON shapes around it.
+//! issuer's redirect, signs a browser in from a trusted proxy's header, polls the web device
+//! fallback and logs out; `crates/server` parses the requests, reads the peer address, and
+//! writes the cookies, redirects and JSON shapes around it.
 //!
 //! - **Start.** [`WebSignIn::start`] refuses a public origin on which browsers drop the
 //!   `Secure` cookies ([`InstallationSettings::drops_secure_cookies`]), sweeps the used and
@@ -16,7 +17,17 @@
 //!   any pre-session is stored as `BeginFreshSignIn` refuses it: `NON_INTERACTIVE_SESSION` for a
 //!   non-interactive session, `PROVIDER_INVALID` for a provider neither the session's own nor
 //!   the github provider of its GitHub link, and `FAILED_PRECONDITION` for a linked session of
-//!   another kind on a plane that serves no links or whose link is not active.
+//!   another kind on a plane that serves no links or whose link is not active. The session a
+//!   `link` or `fresh_sign_in` names is checked as a gRPC call's is, with the trusted proxy
+//!   header values the edge passes in [`StartRequest::proxy`], so a proxy session whose header is
+//!   still the same passes, and one whose header is missing or changed is revoked.
+//! - **Proxy start.** [`WebSignIn::start_proxy`] refuses an insecure public origin and a bad
+//!   `return_to` as [`WebSignIn::start`] does, takes only the `login` purpose
+//!   (`PURPOSE_INVALID` otherwise) and a served proxy provider, the single one when none is
+//!   named (`PROVIDER_UNKNOWN` otherwise), and refuses a request that carries no trusted value
+//!   of its header with `UNAUTHENTICATED` and `PROXY_HEADER_MISSING`, writing nothing. It then
+//!   opens a `web` session of the value, as both the subject and the display name, with no
+//!   pre-session, since the header is the whole sign-in ([`SignedIn`]).
 //! - **The callbacks' pre-session check.** Both callbacks run one check, in this order: the
 //!   cookie is present and its pre-session is taken, locked, unused and unexpired; its purpose
 //!   is `login`, `link` or `fresh_sign_in`; it has no `redirect_uri`, so a CLI or console MCP loopback
@@ -89,9 +100,10 @@ use super::fresh_sign_in::{FreshProvider, FreshRefusal};
 use super::github::{DevicePollOutcome, GitHubProvider, GrantedLogin, GrantedPoll};
 use super::links::{self, LinkOutcome};
 use super::oidc::OidcProvider;
+use super::proxy::{ProxyProvider, metadata_name};
 use super::{AuthServiceImpl, OpenedLogin, ServedProvider, mint_token, same};
 use crate::auth_store::{Consumed, device_logins, pre_sessions, sessions};
-use crate::ext::{AuthError, AuthProvider, PgTx};
+use crate::ext::{AuthError, AuthProvider, PgTx, VerifiedSubject};
 
 /// The header a state-changing request that carries the session cookie must also carry.
 pub const CSRF_HEADER: &str = "x-mintswarm-csrf";
@@ -260,6 +272,22 @@ pub struct StartRequest<'a> {
     pub purpose: Option<&'a str>,
     /// The session cookie's value, which `link` and `fresh_sign_in` need.
     pub session: Option<&'a str>,
+    /// Each served proxy provider's header with the value a trusted proxy set in it, which the
+    /// check of the session cookie's session compares; empty when there is none.
+    pub proxy: &'a [(String, String)],
+}
+
+/// What the proxy start route was asked, and the trusted value of the proxy header.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ProxyStartRequest<'a> {
+    /// `return_to`; `/` when absent.
+    pub return_to: Option<&'a str>,
+    /// `provider`; the single proxy provider when absent.
+    pub provider: Option<&'a str>,
+    /// `purpose`: only `login`, the default.
+    pub purpose: Option<&'a str>,
+    /// The header's value, when a trusted proxy address sent one the value rule takes.
+    pub subject: Option<&'a str>,
 }
 
 /// A started flow: the pre-session cookie to set and where to send the browser.
@@ -438,7 +466,7 @@ impl WebSignIn {
         let session = match purpose {
             PreSessionPurpose::Login | PreSessionPurpose::DeviceFallback => None,
             PreSessionPurpose::Link | PreSessionPurpose::FreshSignIn => {
-                let caller = self.caller(request.session).await?;
+                let caller = self.caller(request.session, request.proxy).await?;
                 // Only an interactive session links, as at `BeginLink`.
                 if purpose == PreSessionPurpose::Link && !caller.session.interactive {
                     return Err(WebRefusal::new(
@@ -556,7 +584,7 @@ impl WebSignIn {
         let (provider, oidc) = self.oidc_provider(request.provider)?;
         let (provider, oidc) = (&provider, &oidc);
         let session = if purpose == PreSessionPurpose::FreshSignIn {
-            let caller = self.caller(request.session).await?;
+            let caller = self.caller(request.session, request.proxy).await?;
             // A fresh sign-in is refused as at `BeginFreshSignIn`.
             match self.service.fresh_provider(&caller, provider).await {
                 Ok(FreshProvider::Oidc(_)) => {}
@@ -606,6 +634,62 @@ impl WebSignIn {
             pre_session: CookieValue(cookie),
             location,
         })
+    }
+
+    /// Signs a browser in through a proxy provider, from the value a trusted proxy set in its
+    /// header.
+    ///
+    /// # Errors
+    ///
+    /// `FAILED_PRECONDITION` with reason `INSECURE_PUBLIC_ORIGIN` on a public origin that drops
+    /// the `Secure` cookies; `INVALID_ARGUMENT` with `RETURN_TO_INVALID` for a bad `return_to`,
+    /// with `PURPOSE_INVALID` for any purpose but `login`, and with `PROVIDER_UNKNOWN` for a
+    /// provider that is not a served proxy one; `UNAUTHENTICATED` with `PROXY_HEADER_MISSING`
+    /// without a trusted value, writing nothing; `PERMISSION_DENIED` for a disabled identity;
+    /// `UNAVAILABLE` when the database fails.
+    pub async fn start_proxy(
+        &self,
+        request: ProxyStartRequest<'_>,
+    ) -> Result<SignedIn, WebRefusal> {
+        self.secure_origin()?;
+        let return_to = return_to(request.return_to)?;
+        if request.purpose.unwrap_or("login") != "login" {
+            return Err(WebRefusal::new(
+                Code::InvalidArgument,
+                "PURPOSE_INVALID",
+                "a proxy sign-in takes only the login purpose",
+            ));
+        }
+        let proxy = self.proxy_provider(request.provider)?;
+        let Some(subject) = request.subject else {
+            return Err(WebRefusal::new(
+                Code::Unauthenticated,
+                "PROXY_HEADER_MISSING",
+                "the request carries no value of the proxy provider's header from a trusted proxy address",
+            ));
+        };
+        let verified = VerifiedSubject {
+            subject: subject.to_owned(),
+            display_name: subject.to_owned(),
+            expires_at: None,
+        };
+        let grant = self
+            .service
+            .open_session(
+                &ServedProvider::Proxy(proxy),
+                OpenedLogin {
+                    client_kind: web_client_kind(),
+                    host: "",
+                    subject: &verified,
+                    github: None,
+                    device: None,
+                    pre_session: None,
+                    tokens: None,
+                },
+            )
+            .await
+            .map_err(|status| WebRefusal::of_status(&status))?;
+        self.signed_in(grant, Some(return_to.as_str()))
     }
 
     /// Takes the pre-session a callback of a provider of `kind` completes, running the check
@@ -1168,6 +1252,28 @@ impl WebSignIn {
         }
     }
 
+    /// The proxy provider `named`, or the single one served when none is named.
+    fn proxy_provider(&self, named: Option<&str>) -> Result<ProxyProvider, WebRefusal> {
+        let unknown = || {
+            WebRefusal::new(
+                Code::InvalidArgument,
+                "PROVIDER_UNKNOWN",
+                "the provider is not a proxy login provider the plane serves",
+            )
+        };
+        let served = self.service.providers.proxy_headers();
+        match named {
+            Some(name) => served
+                .into_iter()
+                .find(|proxy| proxy.id().0 == name)
+                .ok_or_else(unknown),
+            None => match <[ProxyProvider; 1]>::try_from(served) {
+                Ok([proxy]) => Ok(proxy),
+                Err(_) => Err(unknown()),
+            },
+        }
+    }
+
     /// The served oidc provider `id`, as a served provider and as the oidc provider.
     fn served_oidc(&self, id: &ProviderId) -> Result<(ServedProvider, OidcProvider), WebRefusal> {
         match self.service.providers.get(id) {
@@ -1204,8 +1310,13 @@ impl WebSignIn {
         }
     }
 
-    /// The caller of the session cookie's value `session`, checked as a gRPC call's is.
-    async fn caller(&self, session: Option<&str>) -> Result<super::Caller, WebRefusal> {
+    /// The caller of the session cookie's value `session`, checked as a gRPC call's is, with the
+    /// trusted proxy header values `proxy` as the listeners pass them on.
+    async fn caller(
+        &self,
+        session: Option<&str>,
+        proxy: &[(String, String)],
+    ) -> Result<super::Caller, WebRefusal> {
         let unauthenticated = || {
             WebRefusal::new(
                 Code::Unauthenticated,
@@ -1218,6 +1329,16 @@ impl WebSignIn {
             MetadataValue::try_from(format!("Bearer {token}")).map_err(|_| unauthenticated())?;
         let mut metadata = MetadataMap::new();
         metadata.insert("authorization", value);
+        for (header, value) in proxy {
+            let name = metadata_name(header);
+            let (Ok(name), Ok(value)) = (
+                tonic::metadata::AsciiMetadataKey::from_bytes(name.as_bytes()),
+                MetadataValue::try_from(value.as_str()),
+            ) else {
+                continue;
+            };
+            metadata.insert(name, value);
+        }
         match self.service.check.authenticate(&metadata).await {
             Ok(caller) => Ok(caller),
             Err(status) if status.code() == Code::Unauthenticated => Err(unauthenticated()),

@@ -331,12 +331,14 @@ pub enum FallbackState {
     Unavailable(Unavailable),
 }
 
-/// The provider kinds a bootstrap operator entry may name.
+/// The provider kinds of the served providers; a bootstrap operator entry names any but
+/// `Proxy`, whose operators the host confirms (the administration plan).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OperatorKind {
     GitHub,
     Token,
     Oidc,
+    Proxy,
 }
 
 impl OperatorKind {
@@ -345,6 +347,7 @@ impl OperatorKind {
             ProviderKind::GitHub(_) => Self::GitHub,
             ProviderKind::Token => Self::Token,
             ProviderKind::Oidc(_) => Self::Oidc,
+            ProviderKind::Proxy(_) => Self::Proxy,
         }
     }
 

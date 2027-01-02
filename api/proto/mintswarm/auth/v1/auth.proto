@@ -254,9 +254,9 @@ enum LinkState {
   LINK_STATE_REVOKED = 3;
 }
 
-// The kind of a login provider (§6). A browser signs in through github and
-// oidc providers, and a token provider signs in from the CLI or the console
-// MCP.
+// The kind of a login provider (§6). A browser signs in through github, oidc
+// and proxy providers, and a token provider signs in from the CLI or the
+// console MCP.
 enum ProviderKind {
   // Not set; never sent.
   PROVIDER_KIND_UNSPECIFIED = 0;
@@ -267,6 +267,9 @@ enum ProviderKind {
   // An oidc login provider, which signs a person in at an OpenID Connect
   // issuer and admits them by its claim rule.
   PROVIDER_KIND_OIDC = 3;
+  // A proxy login provider, which signs a browser in from the header a
+  // trusted proxy sets; never the CLI or the console MCP.
+  PROVIDER_KIND_PROXY = 4;
 }
 
 // The branch an accepted state is kept for (§10.1).
@@ -316,9 +319,9 @@ message Provider {
   string id = 1;
   // The name to show.
   string display_name = 2;
-  // The provider's kind. A browser signs in through `PROVIDER_KIND_GITHUB`
-  // and `PROVIDER_KIND_OIDC` providers, and a `PROVIDER_KIND_TOKEN` provider
-  // signs in from the CLI or the console MCP.
+  // The provider's kind. A browser signs in through `PROVIDER_KIND_GITHUB`,
+  // `PROVIDER_KIND_OIDC` and `PROVIDER_KIND_PROXY` providers, and a
+  // `PROVIDER_KIND_TOKEN` provider signs in from the CLI or the console MCP.
   ProviderKind kind = 3;
 }
 

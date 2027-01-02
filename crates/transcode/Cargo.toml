@@ -23,6 +23,8 @@ tokio = { workspace = true, features = ["net"] }
 tonic = { workspace = true }
 
 [dev-dependencies]
+# The proxy-header test builds its value rule from `ProxySettings`, as `serve` does.
+mintswarm-config = { path = "../config" }
 # The `control.v1` `ObserveService` the tests serve, and its descriptor pool.
 mintswarm-proto = { path = "../proto" }
 # The HTTP JSON calls of `tests/transcode.rs`.

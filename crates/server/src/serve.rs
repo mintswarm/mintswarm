@@ -144,7 +144,8 @@ use axum::http::StatusCode;
 use axum::routing::get;
 use mintswarm_config::AppSettings;
 use mintswarm_config::{
-    GithubStatusSettings, PlaneConfig, ProviderKind, ProviderSettings, QueueSettings, Trust,
+    GithubStatusSettings, PlaneConfig, ProviderKind, ProviderSettings, ProxySettings,
+    QueueSettings, Trust,
 };
 use mintswarm_core::accepted_states::{
     AcceptedMarks, AcceptedReport, DefaultNames, KeeperOwnershipReads, Placement, PlacementFiles,
@@ -154,6 +155,7 @@ use mintswarm_core::admin_window;
 use mintswarm_core::app_keys::{AppKeyError, app_token_client, bot_login, read_app_keys};
 use mintswarm_core::assigner::{ASSIGN_TICK, Assigner, AssignerReport, DirectiveEvents};
 use mintswarm_core::attention::AttentionService;
+use mintswarm_core::auth_service::proxy;
 use mintswarm_core::auth_service::repo_roles::{
     KeeperRoleReader, RoleRead, RoleReadError, RoleReader,
 };
@@ -250,7 +252,7 @@ use mintswarm_proto::job::queue::{AffinityGraces, AssignSettings, RetrySettings}
 use mintswarm_proto::job::v1::JobKind;
 use mintswarm_proto::otlp::Origin;
 use mintswarm_proto::watch::v1::watch_service_server::WatchServiceServer;
-use mintswarm_transcode::{AllowedOrigin, Transcoder};
+use mintswarm_transcode::{AllowedOrigin, ProxySubject, Transcoder};
 use serde::Serialize;
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
@@ -1596,6 +1598,21 @@ impl RoleReader for NoRoles {
     }
 }
 
+/// The proxy providers of `providers`, by id, with the header and the trusted proxy addresses
+/// each reads: what the edge and the API listener pass on from a trusted proxy.
+#[must_use]
+pub fn proxy_providers(
+    providers: &BTreeMap<ProviderId, ProviderSettings>,
+) -> Vec<(ProviderId, ProxySettings)> {
+    providers
+        .iter()
+        .filter_map(|(id, provider)| match &provider.kind {
+            ProviderKind::Proxy(settings) => Some((id.clone(), settings.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
 /// The sign-in App's `client_id` the github login providers of `config` start their device flow
 /// with, or `None` when no provider is of kind github. `serve` checks it before anything
 /// connects, and [`github_login`] again.
@@ -1660,14 +1677,14 @@ pub fn github_login(
 
 /// The start-up warning web sign-in gives on `config`'s public origin:
 /// [`InstallationSettings::insecure_origin_warning`](mintswarm_config::InstallationSettings::insecure_origin_warning)
-/// when `providers` holds a github or an oidc entry, through which browsers sign in, and `None`
-/// otherwise.
+/// when `providers` holds a github, an oidc or a proxy entry, through which browsers sign in,
+/// and `None` otherwise.
 #[must_use]
 pub fn web_sign_in_warning(config: &PlaneConfig) -> Option<String> {
     let signs_in = config.providers.values().any(|provider| {
         matches!(
             provider.kind,
-            ProviderKind::GitHub(_) | ProviderKind::Oidc(_)
+            ProviderKind::GitHub(_) | ProviderKind::Oidc(_) | ProviderKind::Proxy(_)
         )
     });
     if signs_in {
@@ -2193,7 +2210,12 @@ impl SignInSecret {
 /// `ObserveService`, `ControlService` and `IntakeService` and the fact feed's `FactsService`,
 /// its totals snapshot included, over gRPC and over HTTP JSON at their annotated routes, through `mintswarm_transcode`, which
 /// forwards the `x-mintswarm-client` and `authorization` headers as metadata and answers only web
-/// pages of the listener's own origin and of the allowed ones. With them it also answers
+/// pages of the listener's own origin and of the allowed ones. With
+/// [`ApiListener::with_proxy_headers`], each proxy provider's header is also passed on, as the
+/// metadata `x-mintswarm-proxy-<header>`, only from the connection's peer when it is a trusted
+/// proxy address and the value meets the provider's value rule, and a request that sends an
+/// `x-mintswarm-proxy-<header>` name itself is refused with `403` (`PERMISSION_DENIED` over
+/// gRPC) before any service runs. With them it also answers
 /// `AuthService` over gRPC: `ListProviders` and the login RPCs answer without a session and the
 /// others need one, and its nine annotated RPCs, `ListProviders`, `GetSession`, `ListSessions`,
 /// `RevokeSession`, `Unlink`, `GetLink`, `BeginHostConfirm`, `GetAcceptedState` and
@@ -2208,6 +2230,7 @@ pub struct ApiListener {
     listener: TcpListener,
     origins: Vec<AllowedOrigin>,
     session_cookie: Option<&'static str>,
+    proxies: Vec<ProxySettings>,
     services: Option<Pin<Box<dyn Future<Output = ApiServices> + Send>>>,
 }
 
@@ -2217,6 +2240,7 @@ impl std::fmt::Debug for ApiListener {
             .field("listener", &self.listener)
             .field("origins", &self.origins)
             .field("session_cookie", &self.session_cookie)
+            .field("proxies", &self.proxies.len())
             .field("services", &self.services.is_some())
             .finish()
     }
@@ -2229,6 +2253,7 @@ impl ApiListener {
             listener,
             origins: Vec::new(),
             session_cookie: None,
+            proxies: Vec::new(),
             services: None,
         }
     }
@@ -2244,6 +2269,7 @@ impl ApiListener {
             listener,
             origins: Vec::new(),
             session_cookie: None,
+            proxies: Vec::new(),
             services: Some(Box::pin(services)),
         }
     }
@@ -2263,6 +2289,15 @@ impl ApiListener {
         self.session_cookie = Some(name);
         self
     }
+
+    /// Passes each of `proxies`' header on as `x-mintswarm-proxy-<header>` metadata, from a
+    /// trusted proxy address only, by the provider's value rule
+    /// ([`ProxySettings::subject`]), and refuses a request that sends that name itself.
+    #[must_use]
+    pub fn with_proxy_headers(mut self, proxies: Vec<ProxySettings>) -> Self {
+        self.proxies = proxies;
+        self
+    }
 }
 
 /// Serves `api` with `watch` until `stop` resolves: it waits for the Control API's services, if
@@ -2270,8 +2305,9 @@ impl ApiListener {
 /// check, which they call while at least one login provider is served at the time of the call,
 /// a sessionless `Subscribe` stream ending when one is first served, then builds the routes once
 /// and serves them through the transcoder, with the Control API's descriptors and identity, forwarding the
-/// `x-mintswarm-client` and `authorization` headers, allowing the listener's origins and
-/// reading its session cookie, if any. Fails with [`ServeError::Watch`] when the transcoder cannot be
+/// `x-mintswarm-client` and `authorization` headers, passing each proxy provider's header on as
+/// `x-mintswarm-proxy-<header>` from trusted proxy addresses and refusing a client-sent one,
+/// allowing the listener's origins and reading its session cookie, if any. Fails with [`ServeError::Watch`] when the transcoder cannot be
 /// built or the listener fails.
 async fn serve_api<S: WatchLog + 'static>(
     api: ApiListener,
@@ -2311,6 +2347,15 @@ async fn serve_api<S: WatchLog + 'static>(
         Some(name) => transcoder.session_cookie(name, CSRF_HEADER),
         None => transcoder,
     };
+    let transcoder = api
+        .proxies
+        .into_iter()
+        .fold(transcoder, |transcoder, settings| {
+            let header = settings.header.clone();
+            let subject: ProxySubject =
+                Arc::new(move |peer, values| settings.subject(peer, values));
+            transcoder.proxy_header(header.clone(), proxy::metadata_name(&header), subject)
+        });
     let service = transcoder.service(routes).map_err(|error| {
         api_failed("the API listener's transcoder does not build", error.into())
     })?;
@@ -3812,15 +3857,20 @@ async fn serve_plane(
     let (readiness_tx, readiness) = watch::channel(Readiness::default());
     let (shutdown, shutdown_rx) = oneshot::channel::<()>();
     let names = CookieNames::of(&config.installation);
+    let proxies = proxy_providers(&config.providers);
     let edge = Edge::pending(
         &config.installation.public_origin,
         &settings.api_origins,
         names,
-    );
+    )
+    .with_proxies(proxies.clone());
     let mut server = tokio::spawn(
         axum::serve(
             listener,
-            routes(readiness, receiver.clone()).merge(auth_edge::router(edge.clone())),
+            routes(readiness, receiver.clone())
+                .merge(auth_edge::router(edge.clone()))
+                // The proxy routes read the connection's peer address.
+                .into_make_service_with_connect_info::<SocketAddr>(),
         )
         .with_graceful_shutdown(async move {
             let _ = shutdown_rx.await;
@@ -4104,7 +4154,8 @@ async fn serve_plane(
         deliveries,
         ApiListener::with_api(api_listener, services)
             .with_origins(settings.api_origins)
-            .with_session_cookie(names.session),
+            .with_session_cookie(names.session)
+            .with_proxy_headers(proxies.into_iter().map(|(_, proxy)| proxy).collect()),
         settings.retention,
         IngestHooks {
             relay: Some(relay),

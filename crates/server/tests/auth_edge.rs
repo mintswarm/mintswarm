@@ -12,8 +12,12 @@
 //! CORS, a refused foreign origin, the insecure-origin refusal and the `503` before the API
 //! services resolve, and the oidc routes: their callback refusing each pre-session case as the
 //! github callback does, a sign-in through a fake issuer, and an oidc fresh sign-in returning to
-//! its stored path with the session cookie kept and the window open. No real credential or
-//! network is used.
+//! its stored path with the session cookie kept and the window open, and the proxy start route:
+//! its refusal of a header from an untrusted peer and of a value the value rule refuses, a
+//! trusted sign-in whose session the API listener admits only with the header, and a proxy
+//! session's refused oidc fresh sign-in leaving it admitted. The edge and the API listener are
+//! served with the connection's peer address, `127.0.0.1`. No real credential or network is
+//! used.
 
 #![cfg(feature = "pg-tests")]
 
@@ -43,7 +47,7 @@ use mintswarm_github::test_fixtures::responder::Responder;
 use mintswarm_github::test_fixtures::user_token;
 use mintswarm_github::{RetryPolicy, SecretBytes, UserTokenClient};
 use mintswarm_server::auth_edge::{self, Edge};
-use mintswarm_server::serve::{ApiListener, api_services, github_login, host};
+use mintswarm_server::serve::{ApiListener, api_services, github_login, host, proxy_providers};
 use mintswarm_server::webhooks::{Limits, Receiver, Secret, bind};
 use mintswarm_transcode::AllowedOrigin;
 use reqwest::header::{HeaderMap, SET_COOKIE};
@@ -93,15 +97,23 @@ struct World {
     hosted: tokio::task::JoinHandle<Result<(), mintswarm_server::serve::ServeError>>,
 }
 
+/// The proxy providers of a proxy world: `proxy`, whose `X-Forwarded-User` is trusted from
+/// the tests' own peer, and `elsewhere`, whose `X-Remote-User` is trusted only from an address
+/// the tests never connect from.
+const PROXIES: &str = "  proxy:\n    kind: proxy\n    header: X-Forwarded-User\n    trusted_proxies: [127.0.0.1]\n  elsewhere:\n    kind: proxy\n    header: X-Remote-User\n    trusted_proxies: [192.0.2.1]\n";
+
 /// The settings of a plane on `origin`, serving one github provider admitting `octocat`, with
-/// GitHub on `github`, and with an oidc provider `sso` of `issuer` admitting the group `staff`
-/// as a public client when `issuer` holds.
-fn config(origin: &str, github: &str, issuer: Option<&str>) -> PlaneConfig {
-    let oidc = issuer.map_or_else(String::new, |issuer| {
+/// GitHub on `github`, with an oidc provider `sso` of `issuer` admitting the group `staff` as a
+/// public client when `issuer` holds, and with [`PROXIES`] when `proxies` holds.
+fn config(origin: &str, github: &str, issuer: Option<&str>, proxies: bool) -> PlaneConfig {
+    let mut oidc = issuer.map_or_else(String::new, |issuer| {
         format!(
             "  sso:\n    kind: oidc\n    issuer: {issuer}\n    client_id: {CLIENT_ID}\n    admission:\n      claims:\n        groups: [staff]\n"
         )
     });
+    if proxies {
+        oidc.push_str(PROXIES);
+    }
     load_plane_config(
         &format!(
             "listen: 127.0.0.1:0\ndatabase:\n  url: postgres://127.0.0.1:1/mintswarm\nsecret_store:\n  key:\n    store: file\n    service: mintswarm-secret-store\n    account: plane\ninstallation:\n  public_origin: {origin}\nproviders:\n  github:\n    kind: github\n    admission:\n      logins: [octocat]\n{oidc}apps:\n  sign-in:\n    slug: acme\n    id: 103\n    client_id: Iv23liAcme\ngithub:\n  api: {github}\n  web: {github}\n"
@@ -119,7 +131,14 @@ async fn queue_on(db: &TestDatabase) -> PgJobQueue {
 
 /// Serves a plane on `origin`, with the sign-in App's client secret when `secret` holds.
 async fn world(origin: &str, secret: bool) -> World {
-    world_on(origin, secret, None).await
+    world_on(origin, secret, None, false).await
+}
+
+/// Serves a plane on `origin` with the sign-in App's client secret and [`PROXIES`], and with an
+/// oidc provider `sso` of a fake issuer when `oidc` holds.
+async fn proxy_world(origin: &str, oidc: bool) -> World {
+    let issuer = oidc.then(|| FakeIssuer::start(false, ClientAuth::Public));
+    world_on(origin, true, issuer, true).await
 }
 
 /// Serves a plane on `origin` with the sign-in App's client secret, and an oidc provider `sso`
@@ -129,13 +148,14 @@ async fn oidc_world(origin: &str) -> World {
         origin,
         true,
         Some(FakeIssuer::start(false, ClientAuth::Public)),
+        false,
     )
     .await
 }
 
-/// Serves a plane on `origin`, with the sign-in App's client secret when `secret` holds and an
-/// oidc provider of `issuer` when it holds.
-async fn world_on(origin: &str, secret: bool, issuer: Option<FakeIssuer>) -> World {
+/// Serves a plane on `origin`, with the sign-in App's client secret when `secret` holds, an
+/// oidc provider of `issuer` when it holds, and [`PROXIES`] when `proxies` holds.
+async fn world_on(origin: &str, secret: bool, issuer: Option<FakeIssuer>, proxies: bool) -> World {
     let (db, _) = pg::migrated_database(migrations::embedded())
         .await
         .expect("the test database is migrated");
@@ -150,6 +170,7 @@ async fn world_on(origin: &str, secret: bool, issuer: Option<FakeIssuer>) -> Wor
         origin,
         &github.base,
         issuer.as_ref().map(FakeIssuer::issuer),
+        proxies,
     );
     let queue = queue_on(&db).await;
     let login = github_login(&config, None)
@@ -200,7 +221,9 @@ async fn world_on(origin: &str, secret: bool, issuer: Option<FakeIssuer>) -> Wor
         .with_links(GitHubLinks::new(store, 103, code_client.clone()));
     let names = CookieNames::of(&config.installation);
     let origins = vec![UI.parse::<AllowedOrigin>().expect("an origin")];
-    let edge = Edge::pending(&config.installation.public_origin, &origins, names);
+    let proxies = proxy_providers(&config.providers);
+    let edge = Edge::pending(&config.installation.public_origin, &origins, names)
+        .with_proxies(proxies.clone());
     edge.serve(
         services
             .auth
@@ -210,7 +233,14 @@ async fn world_on(origin: &str, secret: bool, issuer: Option<FakeIssuer>) -> Wor
         .await
         .expect("a port");
     let edge_addr = edge_listener.local_addr().expect("bound");
-    tokio::spawn(axum::serve(edge_listener, auth_edge::router(edge)).into_future());
+    // Served with the peer address, as `serve` serves `listen`.
+    tokio::spawn(
+        axum::serve(
+            edge_listener,
+            auth_edge::router(edge).into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .into_future(),
+    );
 
     let secret = Secret::new(b"an auth edge test secret".to_vec()).expect("a secret");
     let (receiver, deliveries) = Receiver::channel(secret, Limits::default());
@@ -228,7 +258,8 @@ async fn world_on(origin: &str, secret: bool, issuer: Option<FakeIssuer>) -> Wor
         deliveries,
         ApiListener::with_api(api_listener, async move { services })
             .with_origins(origins)
-            .with_session_cookie(names.session),
+            .with_session_cookie(names.session)
+            .with_proxy_headers(proxies.into_iter().map(|(_, proxy)| proxy).collect()),
         Retention::new(Duration::from_secs(86_400), 100).expect("valid retention"),
         None,
         |_| {},
@@ -1613,5 +1644,114 @@ async fn an_oidc_fresh_sign_in_returns_to_the_stored_path_keeping_the_session_co
         .get(0);
     assert_eq!(opener.as_deref(), Some("oidc_fresh_sign_in"));
     assert_eq!(world.count("sessions").await, sessions, "no session opens");
+    world.stop().await;
+}
+
+/// The trusted header of the `proxy` provider with `value`.
+fn forwarded_user(value: &str) -> (&'static str, String) {
+    ("x-forwarded-user", value.to_owned())
+}
+
+impl World {
+    /// Signs a browser in through the `proxy` provider as `subject`: the session token.
+    async fn proxy_sign_in(&self, subject: &str) -> String {
+        let reply = self
+            .edge_get(
+                "/auth/proxy/start?provider=proxy&return_to=/items",
+                &[forwarded_user(subject)],
+            )
+            .await;
+        assert_eq!(reply.status, 302, "{reply:?}");
+        assert_eq!(reply.location(), format!("{ORIGIN}/items"));
+        reply
+            .cookie(self.names.session)
+            .expect("the session cookie is set")
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_proxy_start_refuses_an_untrusted_peer_and_an_unfit_value() {
+    let world = proxy_world(ORIGIN, false).await;
+
+    // `elsewhere` trusts only 192.0.2.1, so the tests' own peer is untrusted.
+    let untrusted = world
+        .edge_get(
+            "/auth/proxy/start?provider=elsewhere",
+            &[("x-remote-user", "mallory".to_owned())],
+        )
+        .await;
+    assert_eq!(untrusted.status, 401, "{untrusted:?}");
+    assert_eq!(untrusted.reason(), "PROXY_HEADER_MISSING");
+    assert!(untrusted.cookie(world.names.session).is_none());
+
+    let unfit = world
+        .edge_get(
+            "/auth/proxy/start?provider=proxy",
+            &[forwarded_user("José")],
+        )
+        .await;
+    assert_eq!(unfit.status, 401, "{unfit:?}");
+    assert_eq!(unfit.reason(), "PROXY_HEADER_MISSING");
+    assert_eq!(world.count("sessions").await, 0);
+    world.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_trusted_proxy_start_signs_in_and_the_api_needs_the_header() {
+    let world = proxy_world(ORIGIN, false).await;
+    let token = world.proxy_sign_in("alice").await;
+    assert_eq!(world.count("sessions").await, 1);
+
+    let admitted = world
+        .api_call(
+            Method::GET,
+            "/v1/auth/session",
+            &[world.session_cookie(&token), forwarded_user("alice")],
+        )
+        .await;
+    assert_eq!(admitted.status, 200, "{admitted:?}");
+    assert_eq!(
+        admitted.json()["session"]["provider"],
+        "proxy",
+        "{admitted:?}"
+    );
+
+    let ended = world
+        .api_call(
+            Method::GET,
+            "/v1/auth/session",
+            &[world.session_cookie(&token)],
+        )
+        .await;
+    assert_eq!(ended.status, 401, "{ended:?}");
+    world.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_proxy_sessions_refused_oidc_fresh_sign_in_leaves_it_admitted() {
+    let world = proxy_world(ORIGIN, true).await;
+    let token = world.proxy_sign_in("alice").await;
+
+    // The session check of the start sees the trusted header, so it reaches the provider check.
+    let refused = world
+        .edge_get(
+            "/auth/oidc/start?purpose=fresh_sign_in&provider=sso",
+            &[world.session_cookie(&token), forwarded_user("alice")],
+        )
+        .await;
+    assert_eq!(refused.status, 400, "{refused:?}");
+    assert_eq!(refused.reason(), "PROVIDER_INVALID");
+
+    let admitted = world
+        .api_call(
+            Method::GET,
+            "/v1/auth/session",
+            &[world.session_cookie(&token), forwarded_user("alice")],
+        )
+        .await;
+    assert_eq!(
+        admitted.status, 200,
+        "the session stays valid: {admitted:?}"
+    );
     world.stop().await;
 }
