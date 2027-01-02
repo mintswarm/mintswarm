@@ -144,7 +144,7 @@ MSW_RESULT_FENCE = "```yaml\nmsw-result:\n  status: complete\n  artefact: review
 # data-only kind lists them.
 STAGE_KINDS = (
     "analysis | design | plan | decomposition | assessment | handoff | address | gates | review"
-    " | landing | decision | merge_triage | external_triage"
+    " | landing | decision | merge_triage | external_triage | memory_assessment"
 )
 
 

@@ -29,8 +29,10 @@ use mintswarm_proto::runner::v1::{
     GoAway, GoAwayReason, Goodbye, GoodbyeReason, Harness, HeadPushed, HeadRecorded, Heartbeat,
     HeartbeatAck, HeldAttempt, Hello, HelloAccepted, HelloAck, HelloRejected, HelloRejectionStatus,
     HelloRepository, InputRef, KeepRoundKind, KeepRoundParameters, LandingFactsParameters, Lease,
-    LeaseState, LoadSummary, LocationRole, LocationTarget, MemoryStoreLocation, MemoryStoreTarget,
-    NeedBlobs, NoWork, OpenPullRequestBinding, PermissionChangeDelete, PermissionChangeFile,
+    LeaseState, LoadSummary, LocationRole, LocationTarget, MemoryApprovalMode, MemoryAssessed,
+    MemoryAssessmentOutcome, MemoryAssessmentRecorded, MemoryChange, MemoryChangeKind,
+    MemoryProvenance, MemoryStoreLocation, MemoryStoreTarget, NeedBlobs, NoWork,
+    OpenPullRequestBinding, PermissionChangeDelete, PermissionChangeFile,
     PermissionChangeParameters, PlaneAttemptState, PlaneHeldAttempt, ProbeResult, Progress,
     ProjectLocation, ProjectRepository, PushBinding, PushParameters, PutBlobHeader, PutBlobRequest,
     PutBlobResponse, Question, QuestionKind, QuestionSetAcknowledgement, QuestionSetOpened,
@@ -40,9 +42,9 @@ use mintswarm_proto::runner::v1::{
     SourceRefs, StageJob, StageResult, StageStatus, StatBlobsRequest, StatBlobsResponse, StepJob,
     StepKind, SuspendReason, Telemetry, TrackerBinding, Usage, Warning, assignment,
     connect_request, connect_response, credential_request, credential_response, credential_target,
-    directive, field_binding, get_blob_response, hello_ack, lease_state, permission_change_file,
-    probe_result, progress, put_blob_request, question_set_acknowledgement, runner_event,
-    source_refs, step_job, usage,
+    directive, field_binding, get_blob_response, hello_ack, lease_state, memory_provenance,
+    permission_change_file, probe_result, progress, put_blob_request, question_set_acknowledgement,
+    runner_event, source_refs, step_job, usage,
 };
 
 const REQUEST: &str = "mintswarm.runner.v1.ConnectRequest";
@@ -784,6 +786,7 @@ fn push_binding() -> PushBinding {
         commit: commit(),
         expected_remote_head: Some("78".repeat(20)),
         changes_bundle_sha256: sha(),
+        memory_change: None,
     }
 }
 
@@ -1015,7 +1018,39 @@ fn every_request() -> Vec<ConnectRequest> {
         request(connect_request::Body::QuestionSetRequest(
             question_set_request(),
         )),
+        request(connect_request::Body::MemoryAssessed(memory_assessed())),
     ]
+}
+
+fn memory_change() -> MemoryChange {
+    MemoryChange {
+        kind: MemoryChangeKind::Edit.into(),
+        path: "stage/implement/gates.md".to_owned(),
+        text_sha256: sha(),
+    }
+}
+
+fn memory_assessed() -> MemoryAssessed {
+    MemoryAssessed {
+        request_id: "m1".to_owned(),
+        store: Some(MemoryStoreTarget {}),
+        change: Some(memory_change()),
+        provenance: Some(MemoryProvenance {
+            source: Some(memory_provenance::Source::Job(memory_provenance::Job {
+                job_id: "j1".to_owned(),
+                step: "write_code".to_owned(),
+                pin: commit(),
+            })),
+        }),
+        mode: MemoryApprovalMode::Judged.into(),
+        threshold: 60,
+        hard_triggers: vec!["secret".to_owned()],
+        outcome: MemoryAssessmentOutcome::Pass.into(),
+        definitions_commit: commit(),
+        attempt_id: "a9".to_owned(),
+        usage: None,
+        document_sha256: sha(),
+    }
 }
 
 fn head_pushed() -> HeadPushed {
@@ -1082,7 +1117,19 @@ fn directives() -> Vec<Directive> {
             min_protocol_minor: 1,
             detail: String::new(),
         })),
+        with(directive::Kind::ProposeMemoryRemoval(
+            propose_memory_removal(),
+        )),
     ]
+}
+
+fn propose_memory_removal() -> directive::ProposeMemoryRemoval {
+    directive::ProposeMemoryRemoval {
+        store: Some(MemoryStoreTarget {}),
+        path: "stage/implement/leak.md".to_owned(),
+        text_sha256: sha(),
+        record_id: "r9".to_owned(),
+    }
 }
 
 fn every_response() -> Vec<ConnectResponse> {
@@ -1151,6 +1198,22 @@ fn every_response() -> Vec<ConnectResponse> {
             recorded: false,
             detail: "no such repository".to_owned(),
         })),
+        response(connect_response::Body::MemoryAssessmentRecorded(
+            MemoryAssessmentRecorded {
+                request_id: "m1".to_owned(),
+                recorded: true,
+                detail: String::new(),
+                record_id: "r9".to_owned(),
+            },
+        )),
+        response(connect_response::Body::MemoryAssessmentRecorded(
+            MemoryAssessmentRecorded {
+                request_id: "m1".to_owned(),
+                recorded: false,
+                detail: "the development service records no memory assessment".to_owned(),
+                record_id: String::new(),
+            },
+        )),
         immediate(answer(
             PermissionDecision::Allow,
             Some(exact_rule(ItemRuleEffect::Allow)),
@@ -3155,6 +3218,8 @@ fn the_new_rules_display_their_wording() {
         Rule::Unsupported { raw: 99 }.to_string(),
         "has the step kind 99, which is unsupported"
     );
+    assert_eq!(Rule::OutOfRange.to_string(), "lies outside its range");
+    assert!(Rule::OutOfRange.closes_stream());
 }
 
 #[test]
@@ -4256,4 +4321,271 @@ fn a_jobs_source_refs_refuse_at_the_jobs_root() {
         "sources.sources[0].forks[0]",
         Rule::InvalidRepoLocator,
     );
+}
+
+/// Refuses a `memory_assessed` changed by `change` at `field` with `rule`.
+fn refused_assessed(change: impl FnOnce(&mut MemoryAssessed), field: &str, rule: Rule) {
+    let mut m = memory_assessed();
+    change(&mut m);
+    refused(
+        request(connect_request::Body::MemoryAssessed(m)).receive(),
+        REQUEST,
+        &format!("body.memory_assessed.{field}"),
+        rule,
+    );
+}
+
+#[test]
+fn a_memory_assessed_needs_its_ids_change_provenance_mode_and_outcome() {
+    refused_assessed(|m| m.request_id.clear(), "request_id", Rule::EmptyId);
+    refused_assessed(|m| m.store = None, "store", Rule::Missing);
+    refused_assessed(|m| m.change = None, "change", Rule::Missing);
+    refused_assessed(
+        |m| m.change.as_mut().expect("a change").kind = 0,
+        "change.kind",
+        Rule::Unspecified,
+    );
+    refused_assessed(
+        |m| m.change.as_mut().expect("a change").path.clear(),
+        "change.path",
+        Rule::Missing,
+    );
+    refused_assessed(
+        |m| m.change.as_mut().expect("a change").text_sha256 = "AB".repeat(32),
+        "change.text_sha256",
+        Rule::MalformedSha256,
+    );
+    refused_assessed(|m| m.provenance = None, "provenance", Rule::Missing);
+    refused_assessed(
+        |m| m.provenance = Some(MemoryProvenance { source: None }),
+        "provenance.source",
+        Rule::Missing,
+    );
+    let job = |change: fn(&mut memory_provenance::Job)| {
+        move |m: &mut MemoryAssessed| {
+            if let Some(MemoryProvenance {
+                source: Some(memory_provenance::Source::Job(job)),
+            }) = m.provenance.as_mut()
+            {
+                change(job);
+            }
+        }
+    };
+    refused_assessed(
+        job(|job| job.job_id.clear()),
+        "provenance.source.job.job_id",
+        Rule::EmptyId,
+    );
+    refused_assessed(
+        job(|job| job.step.clear()),
+        "provenance.source.job.step",
+        Rule::Missing,
+    );
+    refused_assessed(
+        job(|job| job.pin = "0".repeat(40)),
+        "provenance.source.job.pin",
+        Rule::MalformedCommit,
+    );
+    refused_assessed(
+        |m| {
+            m.provenance = Some(MemoryProvenance {
+                source: Some(memory_provenance::Source::Person(
+                    memory_provenance::Person {
+                        login: String::new(),
+                    },
+                )),
+            });
+        },
+        "provenance.source.person.login",
+        Rule::Missing,
+    );
+    refused_assessed(|m| m.mode = 0, "mode", Rule::Unspecified);
+    refused_assessed(|m| m.mode = 9, "mode", Rule::UnknownValue { raw: 9 });
+    refused_assessed(|m| m.threshold = 101, "threshold", Rule::OutOfRange);
+    refused_assessed(|m| m.threshold = -101, "threshold", Rule::OutOfRange);
+    refused_assessed(
+        |m| m.hard_triggers = vec![String::new()],
+        "hard_triggers[0]",
+        Rule::Missing,
+    );
+    refused_assessed(|m| m.outcome = 0, "outcome", Rule::Unspecified);
+    refused_assessed(
+        |m| m.definitions_commit = "abc".to_owned(),
+        "definitions_commit",
+        Rule::MalformedCommit,
+    );
+    refused_assessed(|m| m.attempt_id.clear(), "attempt_id", Rule::EmptyId);
+    refused_assessed(
+        |m| m.document_sha256.clear(),
+        "document_sha256",
+        Rule::MalformedSha256,
+    );
+    for threshold in [-100, 0, 100] {
+        accepted(request(connect_request::Body::MemoryAssessed(
+            MemoryAssessed {
+                threshold,
+                ..memory_assessed()
+            },
+        )));
+    }
+    for source in [
+        memory_provenance::Source::Session(memory_provenance::Session {}),
+        memory_provenance::Source::Person(memory_provenance::Person {
+            login: "octocat".to_owned(),
+        }),
+    ] {
+        accepted(request(connect_request::Body::MemoryAssessed(
+            MemoryAssessed {
+                provenance: Some(MemoryProvenance {
+                    source: Some(source),
+                }),
+                hard_triggers: Vec::new(),
+                usage: Some(Usage::default()),
+                ..memory_assessed()
+            },
+        )));
+    }
+}
+
+#[test]
+fn a_memory_assessment_recorded_has_a_record_id_exactly_when_recorded() {
+    let recorded = |recorded: bool, record_id: &str| {
+        response(connect_response::Body::MemoryAssessmentRecorded(
+            MemoryAssessmentRecorded {
+                request_id: "m1".to_owned(),
+                recorded,
+                detail: String::new(),
+                record_id: record_id.to_owned(),
+            },
+        ))
+    };
+    refused(
+        recorded(true, "").receive(),
+        RESPONSE,
+        "body.memory_assessment_recorded.record_id",
+        Rule::EmptyId,
+    );
+    refused(
+        recorded(false, "r9").receive(),
+        RESPONSE,
+        "body.memory_assessment_recorded.record_id",
+        Rule::Exclusive,
+    );
+    refused(
+        response(connect_response::Body::MemoryAssessmentRecorded(
+            MemoryAssessmentRecorded {
+                request_id: String::new(),
+                recorded: false,
+                detail: String::new(),
+                record_id: String::new(),
+            },
+        ))
+        .receive(),
+        RESPONSE,
+        "body.memory_assessment_recorded.request_id",
+        Rule::EmptyId,
+    );
+    accepted(recorded(true, "r9"));
+    accepted(recorded(false, ""));
+}
+
+#[test]
+fn a_propose_memory_removal_needs_its_store_path_subject_and_record() {
+    let refused_removal =
+        |change: fn(&mut directive::ProposeMemoryRemoval), field: &str, rule: Rule| {
+            let mut removal = propose_memory_removal();
+            change(&mut removal);
+            refused(
+                Directive {
+                    directive_id: "d1".to_owned(),
+                    kind: Some(directive::Kind::ProposeMemoryRemoval(removal)),
+                }
+                .receive(),
+                "mintswarm.runner.v1.Directive",
+                &format!("kind.propose_memory_removal.{field}"),
+                rule,
+            );
+        };
+    refused_removal(|m| m.store = None, "store", Rule::Missing);
+    refused_removal(|m| m.path.clear(), "path", Rule::Missing);
+    refused_removal(
+        |m| m.text_sha256 = "ab".to_owned(),
+        "text_sha256",
+        Rule::MalformedSha256,
+    );
+    refused_removal(|m| m.record_id.clear(), "record_id", Rule::EmptyId);
+    accepted(Directive {
+        directive_id: "d1".to_owned(),
+        kind: Some(directive::Kind::ProposeMemoryRemoval(
+            propose_memory_removal(),
+        )),
+    });
+}
+
+/// A memory store push with `memory_change` set to `change`.
+fn memory_store_push(change: Option<MemoryChange>) -> CredentialRequest {
+    CredentialRequest {
+        target: memory_store_target(),
+        fence: None,
+        ..push_with(|binding| binding.memory_change = change)
+    }
+}
+
+#[test]
+fn a_memory_change_is_checked_on_a_memory_store_push_and_refused_elsewhere() {
+    accepted(request(connect_request::Body::CredentialRequest(
+        memory_store_push(Some(memory_change())),
+    )));
+    accepted(request(connect_request::Body::CredentialRequest(
+        memory_store_push(None),
+    )));
+    refused_request(
+        memory_store_push(Some(MemoryChange {
+            text_sha256: "xyz".to_owned(),
+            ..memory_change()
+        })),
+        "binding.push.memory_change.text_sha256",
+        Rule::MalformedSha256,
+    );
+    refused_request(
+        memory_store_push(Some(MemoryChange {
+            kind: 0,
+            ..memory_change()
+        })),
+        "binding.push.memory_change.kind",
+        Rule::Unspecified,
+    );
+    refused_request(
+        memory_store_push(Some(MemoryChange {
+            path: String::new(),
+            ..memory_change()
+        })),
+        "binding.push.memory_change.path",
+        Rule::Missing,
+    );
+    refused_request(
+        push_with(|binding| binding.memory_change = Some(memory_change())),
+        "binding.push.memory_change",
+        Rule::Exclusive,
+    );
+    refused_request(
+        CredentialRequest {
+            target: location_target(LocationRole::Definitions.into()),
+            ..push_with(|binding| binding.memory_change = Some(memory_change()))
+        },
+        "binding.push.memory_change",
+        Rule::Exclusive,
+    );
+}
+
+#[test]
+fn a_memory_assessment_blob_is_put_without_a_fence() {
+    accepted(PutBlobRequest {
+        part: Some(put_blob_request::Part::Header(PutBlobHeader {
+            attempt_id: String::new(),
+            lease_epoch: 0,
+            purpose: BlobPurpose::MemoryAssessment.into(),
+            ..put_blob_header()
+        })),
+    });
 }

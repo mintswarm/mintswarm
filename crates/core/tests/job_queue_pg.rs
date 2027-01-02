@@ -2730,6 +2730,13 @@ const TOTALS_UP: &str =
     include_str!("../migrations/mintswarm/migrations/20261230183125_totals.up.sql");
 const TOTALS_DOWN: &str =
     include_str!("../migrations/mintswarm/migrations/20261230183125_totals.down.sql");
+/// The migration that lets `directives` store the memory removal directive.
+const MEMORY_REMOVAL_DIRECTIVE_UP: &str = include_str!(
+    "../migrations/mintswarm/migrations/20270102141250_propose_memory_removal_directive.up.sql"
+);
+const MEMORY_REMOVAL_DIRECTIVE_DOWN: &str = include_str!(
+    "../migrations/mintswarm/migrations/20270102141250_propose_memory_removal_directive.down.sql"
+);
 /// The migration that adds the item rules of permission requests.
 const ITEM_RULES_UP: &str =
     include_str!("../migrations/mintswarm/migrations/20261226113634_item_permission_rules.up.sql");
@@ -2924,6 +2931,12 @@ async fn the_plane_migration_reverts_and_applies_again() {
     queue.schema_ready().await.expect("the schema is ready");
     let before = catalog(&admin).await;
     assert!(!before.is_empty(), "the applier created the schema");
+    run_migration(
+        &admin,
+        MEMORY_REMOVAL_DIRECTIVE_DOWN,
+        "the memory removal directive's down migration",
+    )
+    .await;
     run_migration(&admin, TOTALS_DOWN, "the totals' down migration").await;
     run_migration(
         &admin,
@@ -3370,6 +3383,12 @@ async fn the_plane_migration_reverts_and_applies_again() {
     )
     .await;
     run_migration(&admin, TOTALS_UP, "the totals' up migration").await;
+    run_migration(
+        &admin,
+        MEMORY_REMOVAL_DIRECTIVE_UP,
+        "the memory removal directive's up migration",
+    )
+    .await;
     assert_eq!(catalog(&admin).await, before);
     queue.schema_ready().await.expect("the schema is ready");
 }

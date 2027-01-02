@@ -188,6 +188,7 @@ fn push_binding() -> credential_request::Binding {
         commit: COMMIT.to_owned(),
         expected_remote_head: None,
         changes_bundle_sha256: super::DIGEST.to_owned(),
+        memory_change: None,
     })
 }
 

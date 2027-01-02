@@ -2,7 +2,8 @@
 //! in-process fake runner that claimed its attempt with no heartbeat, a new feed yields every
 //! unsettled directive once, a directive issued through one link reaches a feed of another, the
 //! poll feeds a directive when no notification comes, a directive reads as delivered only once
-//! settled, and a receipt settles its directive once. Every test runs on a database of its own.
+//! settled, a receipt settles its directive once, and a memory removal directive is stored and fed
+//! back whole. Every test runs on a database of its own.
 
 use std::net::TcpListener;
 use std::sync::Arc;
@@ -16,8 +17,8 @@ use mintswarm_proto::job::queue::{JobQueue, NewJob, NewJobScope, NewWorkItem, Re
 use mintswarm_proto::job::v1::{Executor, JobKind, WorkItemKind};
 use mintswarm_proto::runner::v1::assignment::Work;
 use mintswarm_proto::runner::v1::{
-    Directive, DirectiveDisposition, DirectiveReceipt, Harness, Hello, ProbeResult, RunnerMode,
-    StepKind, directive, probe_result,
+    Directive, DirectiveDisposition, DirectiveReceipt, Harness, Hello, MemoryStoreTarget,
+    ProbeResult, RunnerMode, StepKind, directive, probe_result,
 };
 use serde_json::json;
 use tokio_postgres::{Client, Config, NoTls};
@@ -315,6 +316,41 @@ async fn a_cancel_reaches_the_fake_runner_that_claimed_the_attempt_without_a_hea
     assert_eq!(fed.kind, Some(kind));
     // No heartbeat renewed the lease.
     assert_eq!(lease_expiry(&admin, &job).await, expiry);
+}
+
+/// A `ProposeMemoryRemoval` directive, which carries no fence, is stored under its kind's name
+/// and fed back whole.
+#[tokio::test]
+async fn a_memory_removal_directive_is_stored_and_fed_whole() {
+    let (db, queue, admin) = setup().await;
+    let link = link_on(&db, &queue, POLL);
+    let kind = directive::Kind::ProposeMemoryRemoval(directive::ProposeMemoryRemoval {
+        store: Some(MemoryStoreTarget {}),
+        path: "stage/implement/leak.md".to_owned(),
+        text_sha256: "ab".repeat(32),
+        record_id: "0194c1a2-0000-7000-8000-000000000001".to_owned(),
+    });
+    let id = issue(&queue, kind.clone()).await;
+    let row = admin
+        .query_one(
+            "SELECT kind, attempt FROM mintswarm.directives WHERE directive_id = $1::text::uuid",
+            &[&id.0],
+        )
+        .await
+        .expect("the directive is stored");
+    assert_eq!(row.get::<_, String>(0), "propose_memory_removal");
+    assert_eq!(row.get::<_, Option<String>>(1), None);
+    let mut feed = feed(&link).await;
+    let fed = next_within(&mut feed, DEADLINE)
+        .await
+        .expect("the directive is fed");
+    assert_eq!(
+        fed,
+        Directive {
+            directive_id: id.0,
+            kind: Some(kind),
+        }
+    );
 }
 
 /// AC4: a feed opened after directives were issued yields every unsettled one, in issue order,

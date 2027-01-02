@@ -114,12 +114,20 @@ fn is_type(value: &Value, name: &str, schema: &Value) -> Option<bool> {
         "string" => value.is_string(),
         "boolean" => value.is_boolean(),
         "null" => value.is_null(),
-        "integer" => value.as_u64().is_some_and(|n| {
-            schema["minimum"].as_u64().is_none_or(|min| n >= min)
-                && schema["maximum"].as_u64().is_none_or(|max| n <= max)
+        "integer" => whole(value).is_some_and(|n| {
+            whole(&schema["minimum"]).is_none_or(|min| n >= min)
+                && whole(&schema["maximum"]).is_none_or(|max| n <= max)
         }),
         _ => return None,
     })
+}
+
+/// `value` as a whole number, signed or not; `None` for anything else.
+fn whole(value: &Value) -> Option<i128> {
+    value
+        .as_i64()
+        .map(i128::from)
+        .or_else(|| value.as_u64().map(i128::from))
 }
 
 /// Collects into `problems` where `value` breaks the `type` of `schema`; `false` when the rest

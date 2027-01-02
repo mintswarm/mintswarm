@@ -854,6 +854,7 @@ async fn for_binding_adds_workflows_write_to_a_push_only_when_it_changes_workflo
         commit: rev('a'),
         expected_remote_head: None,
         changes_bundle_sha256: "0".repeat(64),
+        memory_change: None,
     });
     let open = Binding::OpenPullRequest(OpenPullRequestBinding {
         head_branch: String::from("mintswarm/1389-token-mint"),

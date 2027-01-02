@@ -425,6 +425,7 @@ async fn push(
             commit: commit.0.clone(),
             expected_remote_head: None,
             changes_bundle_sha256: bundle_sha256,
+            memory_change: None,
         })))
         .await
         .map_err(SaveError::PushCredential)?;

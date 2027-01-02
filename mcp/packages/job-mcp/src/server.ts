@@ -67,6 +67,9 @@ export async function saveMemory(target: DaemonTarget, raw: unknown): Promise<Ca
       return failedResult(
         errorLine({ kind: "refused", reason: answer.value.reason, detail: answer.value.detail }),
       );
+    case "dropped":
+      // The wording is provisional until the assess step (#2730) settles it.
+      return failedResult(`dropped: ${answer.value.path}`);
     case undefined:
       return failedResult(
         errorLine({

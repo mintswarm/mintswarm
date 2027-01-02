@@ -1,6 +1,7 @@
 //! The generated `StageResult` schema: it uses only the keyword subset, a
 //! fully populated message and the stage-result fixtures fit it exactly, and
-//! the walker refuses the field kinds the subset cannot describe, and a
+//! the walker maps an `int32` to its whole range, refuses the field kinds the
+//! subset cannot describe, and a
 //! repeated field of a message with an external schema is a `$ref`. The data
 //! shapes' generator honours the `multiline`, `present` and `positive` options
 //! and 64-bit integers in serde naming, refuses each option on the wrong field
@@ -425,7 +426,6 @@ fn generate(name: &str) -> Result<Value, Error> {
 #[test]
 fn unsupported_kinds_are_refused() {
     let refused = [
-        ("WithInt32", "int32"),
         ("WithInt64", "int64"),
         ("WithUint64", "uint64"),
         ("WithFloat", "float"),
@@ -450,6 +450,11 @@ fn unsupported_kinds_are_refused() {
     assert_eq!(
         unsigned["properties"]["a"],
         serde_json::json!({ "type": "integer", "minimum": 0, "maximum": u32::MAX })
+    );
+    let signed = generate("WithInt32").expect("an int32 field maps");
+    assert_eq!(
+        signed["properties"]["a"],
+        serde_json::json!({ "type": "integer", "minimum": i32::MIN, "maximum": i32::MAX })
     );
     let optional = generate("WithOptional").expect("a proto3 optional field maps");
     assert_eq!(optional["properties"]["a"]["type"], "string");

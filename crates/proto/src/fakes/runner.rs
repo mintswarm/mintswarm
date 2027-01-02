@@ -864,6 +864,7 @@ impl Shared {
             Body::CredentialResponse(response) => inner.on_credential(&response),
             Body::HelloAck(_)
             | Body::HeadRecorded(_)
+            | Body::MemoryAssessmentRecorded(_)
             | Body::PermissionAcknowledgement(_)
             | Body::PermissionAnswered(_)
             | Body::QuestionSetAcknowledgement(_)

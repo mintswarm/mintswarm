@@ -1092,6 +1092,7 @@ impl<'t, T: ConformanceTarget> Runner<'t, T> {
                 commit: PUSH_COMMIT.to_owned(),
                 expected_remote_head: None,
                 changes_bundle_sha256: sha256_hex(RECORD),
+                memory_change: None,
             })),
         };
         let credential = self

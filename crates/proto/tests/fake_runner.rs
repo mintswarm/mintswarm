@@ -615,6 +615,7 @@ fn commit_rule(commit: &str) -> Result<(), ReceiveError> {
         commit: commit.to_owned(),
         expected_remote_head: None,
         changes_bundle_sha256: "ab".repeat(32),
+        memory_change: None,
     };
     let request = CredentialRequest {
         request_id: "request-1".to_owned(),

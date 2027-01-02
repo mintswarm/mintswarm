@@ -237,9 +237,11 @@ fn bind(
         }
     };
     let pin = call(socket, |mut client| async move {
+        // The work item's components reach the memory index once #2736 fills them.
         let request = BindStageRequest {
             job_id: job.to_owned(),
             step: step.to_owned(),
+            components: Vec::new(),
         };
         client
             .bind_stage(request)

@@ -126,12 +126,12 @@ pub fn message_rules(full_name: &str) -> Option<&'static MessageRules> {
 mod tests {
     use super::ArtefactKind;
 
-    /// The frontmatter's `artefact` values, `decision`, and the data-only `result`, `questions`,
+    /// The frontmatter's `artefact` values, `memory_assessment` among them, `decision`, and the data-only `result`, `questions`,
     /// `assumptions`, `access_request`, `gate_report`, `verdict`, `approval_record`,
     /// `approval_package`, `candidate`, `pr_ref`, `refusal`, `steer`, `review_result`,
     /// `floor_record`, `ticket_refs`, `plan_data`, `analysis_data`, `decomposition_data`,
     /// `glossary_changes`, `design_data` and `address_data`.
-    const NAMES: [&str; 34] = [
+    const NAMES: [&str; 35] = [
         "analysis",
         "design",
         "plan",
@@ -166,6 +166,7 @@ mod tests {
         "glossary_changes",
         "design_data",
         "address_data",
+        "memory_assessment",
     ];
 
     #[test]
@@ -195,6 +196,17 @@ mod tests {
         for kind in ArtefactKind::ALL {
             assert_ne!(kind.is_approvable(), kind.is_evidence(), "{kind:?}");
         }
+    }
+
+    #[test]
+    fn a_memory_assessment_is_evidence_with_its_data() {
+        let kind = ArtefactKind::MemoryAssessment;
+        assert!(kind.is_evidence());
+        assert!(kind.has_frontmatter());
+        assert_eq!(
+            kind.data_message(),
+            Some("mintswarm.runner.v1.MemoryAssessmentData")
+        );
     }
 
     #[test]

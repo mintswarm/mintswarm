@@ -190,6 +190,10 @@ enum BlobPurpose {
   // only under the job's current fence, and never put by a runner (#630
   // design §8).
   BLOB_PURPOSE_POLICY = 3;
+  // The memory assessment document a `MemoryAssessed` names by its
+  // `document_sha256`; put with no fence, since the assessment's attempt is
+  // local-only (#694 design §8).
+  BLOB_PURPOSE_MEMORY_ASSESSMENT = 4;
 }
 
 // The stored blob.

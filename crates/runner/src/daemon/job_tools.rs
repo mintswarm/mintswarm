@@ -1,8 +1,10 @@
 //! The job tools service: `JobToolsService` of `job_tools.proto`, served on the runner
 //! directory's `run/tools.sock` for the job MCP, the session MCP and `tool job-agent`.
 //!
-//! [`JobTools`] answers the nine methods; `DecidePermission` and `RequestPermission` answer
-//! `UNIMPLEMENTED` until the permission interception (#1870) builds them. `SaveMemory` and `Recall` read the binding from the
+//! [`JobTools`] answers the ten methods; `DecidePermission` and `RequestPermission` answer
+//! `UNIMPLEMENTED` until the permission interception (#1870) builds them, and `AssessMemory` until
+//! the memory assessment step (#2730) does. `BindStage` does not read its request's `components`
+//! yet; the memory index (#2736) will. `SaveMemory` and `Recall` read the binding from the
 //! metadata `x-mintswarm-job` and `x-mintswarm-step` ([`binding`]): each value must be visible
 //! ASCII and one path component under the [`RepoKey`] rules, and a call carries both keys or
 //! neither; anything else is `INVALID_ARGUMENT`. A bound call whose job has no record, an
@@ -39,12 +41,12 @@ use std::time::{Duration, SystemTime};
 
 use local::memory_scope::Scope as WireScope;
 use local::{
-    BindStageRequest, BindStageResponse, DecidePermissionRequest, DecidePermissionResponse,
-    EndJobRequest, EndJobResponse, MemoryAccepted, MemoryRefusalReason, MemoryRefused, MemoryScope,
-    PlaneConnectionState, ProjectFactsRequest, ProjectFactsResponse, RecallMatch, RecallRequest,
-    RecallResponse, ReportPushRequest, ReportPushResponse, RequestPermissionRequest,
-    RequestPermissionResponse, SaveMemoryRequest, SaveMemoryResponse, StatusRequest,
-    StatusResponse, save_memory_response,
+    AssessMemoryRequest, AssessMemoryResponse, BindStageRequest, BindStageResponse,
+    DecidePermissionRequest, DecidePermissionResponse, EndJobRequest, EndJobResponse,
+    MemoryAccepted, MemoryRefusalReason, MemoryRefused, MemoryScope, PlaneConnectionState,
+    ProjectFactsRequest, ProjectFactsResponse, RecallMatch, RecallRequest, RecallResponse,
+    ReportPushRequest, ReportPushResponse, RequestPermissionRequest, RequestPermissionResponse,
+    SaveMemoryRequest, SaveMemoryResponse, StatusRequest, StatusResponse, save_memory_response,
 };
 use mintswarm_domain::hosting::{GitHost, RemoteRepository};
 use mintswarm_domain::ids::{RepoKey, RevId};
@@ -509,6 +511,15 @@ impl JobToolsService for JobTools {
         _: Request<RequestPermissionRequest>,
     ) -> Result<Response<RequestPermissionResponse>, Status> {
         Err(Status::unimplemented("RequestPermission is not built yet"))
+    }
+
+    async fn assess_memory(
+        &self,
+        _: Request<AssessMemoryRequest>,
+    ) -> Result<Response<AssessMemoryResponse>, Status> {
+        Err(Status::unimplemented(
+            "AssessMemory is not built yet; #2730 builds it",
+        ))
     }
 }
 

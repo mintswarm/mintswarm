@@ -17,11 +17,11 @@ use mintswarm_proto::runner::local::v1::job_tools_service_server::{
     JobToolsService, JobToolsServiceServer,
 };
 use mintswarm_proto::runner::local::v1::{
-    BindStageRequest, BindStageResponse, DecidePermissionRequest, DecidePermissionResponse,
-    EndJobRequest, EndJobResponse, ProjectFactsRequest, ProjectFactsResponse, RecallRequest,
-    RecallResponse, ReportPushRequest, ReportPushResponse, RequestPermissionRequest,
-    RequestPermissionResponse, SaveMemoryRequest, SaveMemoryResponse, StatusRequest,
-    StatusResponse,
+    AssessMemoryRequest, AssessMemoryResponse, BindStageRequest, BindStageResponse,
+    DecidePermissionRequest, DecidePermissionResponse, EndJobRequest, EndJobResponse,
+    ProjectFactsRequest, ProjectFactsResponse, RecallRequest, RecallResponse, ReportPushRequest,
+    ReportPushResponse, RequestPermissionRequest, RequestPermissionResponse, SaveMemoryRequest,
+    SaveMemoryResponse, StatusRequest, StatusResponse,
 };
 use tempfile::TempDir;
 use tokio::net::UnixListener;
@@ -133,6 +133,12 @@ impl JobToolsService for Scripted {
         &self,
         _request: Request<RequestPermissionRequest>,
     ) -> Result<Response<RequestPermissionResponse>, Status> {
+        Err(Status::unimplemented("not scripted"))
+    }
+    async fn assess_memory(
+        &self,
+        _request: Request<AssessMemoryRequest>,
+    ) -> Result<Response<AssessMemoryResponse>, Status> {
         Err(Status::unimplemented("not scripted"))
     }
 }

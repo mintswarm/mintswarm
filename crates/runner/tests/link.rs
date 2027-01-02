@@ -428,6 +428,7 @@ fn push(fenced: bool) -> wire::CredentialRequest {
             commit: "a".repeat(40),
             expected_remote_head: Some("b".repeat(40)),
             changes_bundle_sha256: "3".repeat(64),
+            memory_change: None,
         })),
     }
 }

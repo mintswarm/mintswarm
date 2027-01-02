@@ -1,5 +1,6 @@
 //! The `mintswarm.runner.local.v1` code: `JobToolsService` has exactly the
-//! design's nine unary methods, its messages carry the design's fields, the
+//! design's ten unary methods, its messages carry the design's fields, a
+//! `BindStageRequest` without components decodes with none, the
 //! package imports nothing, the binding metadata is documented, and the tonic
 //! client and server are exported.
 //!
@@ -11,8 +12,9 @@
 use std::collections::BTreeSet;
 
 use mintswarm_proto::runner::local::v1::{
-    BindStageRequest, BindStageResponse, ComponentScope, DecidePermissionRequest,
-    DecidePermissionResponse, EndJobRequest, EndJobResponse, MemoryRefusalReason, MemoryRefused,
+    AssessMemoryRequest, AssessMemoryResponse, BindStageRequest, BindStageResponse, ComponentScope,
+    DecidePermissionRequest, DecidePermissionResponse, EndJobRequest, EndJobResponse,
+    MemoryAssessmentOutcome, MemoryChangeKind, MemoryDropped, MemoryRefusalReason, MemoryRefused,
     MemoryScope, PermissionDeny, PermissionReject, PlaneConnectionState, ProjectFactsRequest,
     ProjectFactsResponse, ProjectRepository, ProjectScope, RecallMatch, RecallRequest,
     RecallResponse, ReportPushRequest, ReportPushResponse, RequestPermissionRequest,
@@ -29,8 +31,8 @@ const PACKAGE: &str = "mintswarm.runner.local.v1";
 /// The package's file, by its name in the descriptor set.
 const JOB_TOOLS_PROTO: &str = "mintswarm/runner/local/v1/job_tools.proto";
 
-/// The service's nine methods.
-const METHODS: [&str; 9] = [
+/// The service's ten methods.
+const METHODS: [&str; 10] = [
     "SaveMemory",
     "Recall",
     "BindStage",
@@ -40,10 +42,11 @@ const METHODS: [&str; 9] = [
     "ReportPush",
     "DecidePermission",
     "RequestPermission",
+    "AssessMemory",
 ];
 
 #[test]
-fn service_has_exactly_nine_unary_methods() {
+fn service_has_exactly_ten_unary_methods() {
     let file = file(JOB_TOOLS_PROTO);
     assert_eq!(file.package_name(), PACKAGE);
     let services: Vec<_> = file.services().collect();
@@ -120,11 +123,38 @@ fn save_memory_request_and_answer() {
         names(&["name"])
     );
 
-    // The answer: accepted with a path, or refused with a reason and detail.
+    // The answer: accepted with a path, refused with a reason and detail, or
+    // dropped with a path.
     assert_oneof(
         &format!("{PACKAGE}.SaveMemoryResponse"),
         "outcome",
-        &["accepted", "refused"],
+        &["accepted", "refused", "dropped"],
+    );
+    assert_eq!(
+        field_names(&message(&format!("{PACKAGE}.MemoryDropped"))),
+        names(&["path"])
+    );
+    assert_message_kind(
+        &message(&format!("{PACKAGE}.SaveMemoryResponse")),
+        "dropped",
+        "MemoryDropped",
+    );
+    assert_eq!(
+        field(
+            &message(&format!("{PACKAGE}.SaveMemoryResponse")),
+            "dropped"
+        )
+        .number(),
+        3
+    );
+    let dropped = SaveMemoryResponse {
+        outcome: Some(save_memory_response::Outcome::Dropped(MemoryDropped {
+            path: "stage/implement/gates.md".to_owned(),
+        })),
+    };
+    assert_eq!(
+        SaveMemoryResponse::decode(dropped.encode_to_vec().as_slice()).expect("decodes"),
+        dropped
     );
     assert_eq!(
         field_names(&message(&format!("{PACKAGE}.MemoryAccepted"))),
@@ -235,14 +265,20 @@ fn recall_request_and_match() {
 
 #[test]
 fn other_methods_carry_the_design_fields() {
-    let BindStageRequest { job_id, step } = BindStageRequest::default();
-    let _: (String, String) = (job_id, step);
+    let BindStageRequest {
+        job_id,
+        step,
+        components,
+    } = BindStageRequest::default();
+    let _: (String, String, Vec<String>) = (job_id, step, components);
     let BindStageResponse { pin } = BindStageResponse::default();
     let _: String = pin;
-    assert_eq!(
-        field_names(&message(&format!("{PACKAGE}.BindStageRequest"))),
-        names(&["job_id", "step"])
-    );
+    let bind = message(&format!("{PACKAGE}.BindStageRequest"));
+    assert_eq!(field_names(&bind), names(&["job_id", "step", "components"]));
+    let components = field(&bind, "components");
+    assert!(components.is_list(), "components is repeated");
+    assert_eq!(components.kind(), Kind::String);
+    assert_eq!(components.number(), 3);
     assert_eq!(
         field_names(&message(&format!("{PACKAGE}.BindStageResponse"))),
         names(&["pin"])
@@ -425,6 +461,101 @@ fn request_permission_answers_or_suspends() {
 }
 
 #[test]
+fn a_bind_stage_request_without_components_decodes_with_none() {
+    // Field 1 `job_id` = "j1" and field 2 `step` = "s", as a runner built
+    // before `components` encodes them.
+    let bytes = [0x0a, 0x02, b'j', b'1', 0x12, 0x01, b's'];
+    let request = BindStageRequest::decode(bytes.as_slice()).expect("decodes");
+    assert_eq!(request.job_id, "j1");
+    assert_eq!(request.step, "s");
+    assert!(request.components.is_empty());
+    let request = BindStageRequest {
+        job_id: "j1".to_owned(),
+        step: "s".to_owned(),
+        components: vec!["api".to_owned(), "runner".to_owned()],
+    };
+    assert_eq!(
+        BindStageRequest::decode(request.encode_to_vec().as_slice()).expect("decodes"),
+        request
+    );
+}
+
+#[test]
+fn assess_memory_takes_a_change_and_answers_its_outcome() {
+    let request = message(&format!("{PACKAGE}.AssessMemoryRequest"));
+    assert_eq!(
+        field_names(&request),
+        names(&["kind", "path", "pull_request", "record_id"])
+    );
+    let Kind::Enum(kind) = field(&request, "kind").kind() else {
+        panic!("kind is an enum");
+    };
+    assert_eq!(kind.full_name(), format!("{PACKAGE}.MemoryChangeKind"));
+    assert_eq!(field(&request, "pull_request").kind(), Kind::Uint64);
+    for optional in ["pull_request", "record_id"] {
+        assert!(
+            field(&request, optional)
+                .field_descriptor_proto()
+                .proto3_optional(),
+            "{optional} is proto3 optional"
+        );
+    }
+    let response = message(&format!("{PACKAGE}.AssessMemoryResponse"));
+    assert_eq!(field_names(&response), names(&["outcome", "record_id"]));
+    let Kind::Enum(outcome) = field(&response, "outcome").kind() else {
+        panic!("outcome is an enum");
+    };
+    assert_eq!(
+        outcome.full_name(),
+        format!("{PACKAGE}.MemoryAssessmentOutcome")
+    );
+    let values = |name: &str| -> BTreeSet<String> {
+        pool()
+            .get_enum_by_name(&format!("{PACKAGE}.{name}"))
+            .unwrap_or_else(|| panic!("{name} is defined"))
+            .values()
+            .map(|value| value.name().to_owned())
+            .collect()
+    };
+    assert_eq!(
+        values("MemoryChangeKind"),
+        names(&[
+            "MEMORY_CHANGE_KIND_UNSPECIFIED",
+            "MEMORY_CHANGE_KIND_ADD",
+            "MEMORY_CHANGE_KIND_EDIT",
+            "MEMORY_CHANGE_KIND_REMOVE",
+        ])
+    );
+    assert_eq!(
+        values("MemoryAssessmentOutcome"),
+        names(&[
+            "MEMORY_ASSESSMENT_OUTCOME_UNSPECIFIED",
+            "MEMORY_ASSESSMENT_OUTCOME_PASS",
+            "MEMORY_ASSESSMENT_OUTCOME_DROP",
+        ])
+    );
+    let method = comment(&format!("{PACKAGE}.JobToolsService.AssessMemory"));
+    assert_says(&method, "`UNIMPLEMENTED`");
+    assert_says(&method, "`INVALID_ARGUMENT`");
+
+    let request = AssessMemoryRequest {
+        kind: MemoryChangeKind::Remove.into(),
+        path: "stage/implement/leak.md".to_owned(),
+        pull_request: None,
+        record_id: Some("r9".to_owned()),
+    };
+    let back = AssessMemoryRequest::decode(request.encode_to_vec().as_slice()).expect("decodes");
+    assert_eq!(back, request);
+    assert_eq!(back.kind(), MemoryChangeKind::Remove);
+    let answer = AssessMemoryResponse {
+        outcome: MemoryAssessmentOutcome::Drop.into(),
+        record_id: "r9".to_owned(),
+    };
+    let back = AssessMemoryResponse::decode(answer.encode_to_vec().as_slice()).expect("decodes");
+    assert_eq!(back.outcome(), MemoryAssessmentOutcome::Drop);
+}
+
+#[test]
 fn binding_metadata_is_documented() {
     let service = comment(&format!("{PACKAGE}.JobToolsService"));
     for phrase in [
@@ -432,7 +563,7 @@ fn binding_metadata_is_documented() {
         "`x-mintswarm-step",
         "`RepoKey`",
         "applies to `SaveMemory`, `Recall`, `DecidePermission` and `RequestPermission`",
-        "`BindStage`, `EndJob`, `ProjectFacts`, `Status` and `ReportPush` ignore it",
+        "`BindStage`, `EndJob`, `ProjectFacts`, `Status`, `ReportPush` and `AssessMemory` ignore it",
         "`DecidePermission` and `RequestPermission` refuse an unbound call with `INVALID_ARGUMENT`",
         "Planned (#1870)",
         "the bound attempt's `StageJob`",
@@ -484,7 +615,7 @@ fn client_and_server_are_exported() {
     let _ = server.max_decoding_message_size(1024 * 1024);
 }
 
-/// A server that answers nothing. It implements exactly the nine unary RPCs, so
+/// A server that answers nothing. It implements exactly the ten unary RPCs, so
 /// a missing or extra RPC, or a streaming one, fails to compile.
 struct Unimplemented;
 
@@ -551,6 +682,13 @@ impl job_tools_service_server::JobToolsService for Unimplemented {
         _: tonic::Request<RequestPermissionRequest>,
     ) -> Result<tonic::Response<RequestPermissionResponse>, tonic::Status> {
         Err(tonic::Status::unimplemented("request_permission"))
+    }
+
+    async fn assess_memory(
+        &self,
+        _: tonic::Request<AssessMemoryRequest>,
+    ) -> Result<tonic::Response<AssessMemoryResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("assess_memory"))
     }
 }
 

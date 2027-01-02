@@ -116,7 +116,7 @@ pub const EXPECTED_RULE: &str = "The frontmatter header is the stage result. Its
 
 ```yaml
 status: complete          # complete | needs_input | failed
-artefact: analysis        # the kind of the document you return, one value of the closed ArtefactKind set: analysis | design | plan | decomposition | assessment | handoff | address | gates | review | landing | decision | merge_triage | external_triage
+artefact: analysis        # the kind of the document you return, one value of the closed ArtefactKind set: analysis | design | plan | decomposition | assessment | handoff | address | gates | review | landing | decision | merge_triage | external_triage | memory_assessment
 questions: []             # the open questions and assumptions (see Questions); [] when none
 reason: \"\"                # failed: why, in one sentence
 ```";
