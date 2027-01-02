@@ -101,7 +101,7 @@ impl Step {
         use Outcome::{
             Differ, Invalid, Malformed, MalformedAnswer, NoKey, NoRedirect, NotFound,
             NotInsertable, NotServed, OtherApp, Refused, Spent, Stopped, Taken, Unavailable,
-            Unreachable, WriteFailed,
+            Uncompared, Unreachable, WriteFailed,
         };
         match self {
             Self::Manifest => &[Invalid, Stopped],
@@ -120,7 +120,7 @@ impl Step {
                 OtherApp,
                 Stopped,
             ],
-            Self::Permissions => &[Differ, Stopped],
+            Self::Permissions => &[Differ, Uncompared, Stopped],
             Self::BotUser => &[NotFound, Stopped],
             Self::AppKey => &[
                 Refused,
@@ -181,6 +181,8 @@ pub enum Outcome {
     OtherApp,
     /// The App's permissions or events differ from the manifest's.
     Differ,
+    /// GitHub's answer lists the App's permissions or events in a shape that cannot be compared.
+    Uncompared,
     /// The App's bot user cannot be read.
     NotFound,
     /// The recovery has no key.
@@ -190,7 +192,7 @@ pub enum Outcome {
 }
 
 /// Every outcome.
-pub const OUTCOMES: [Outcome; 17] = [
+pub const OUTCOMES: [Outcome; 18] = [
     Outcome::Invalid,
     Outcome::Unavailable,
     Outcome::WriteFailed,
@@ -205,6 +207,7 @@ pub const OUTCOMES: [Outcome; 17] = [
     Outcome::MalformedAnswer,
     Outcome::OtherApp,
     Outcome::Differ,
+    Outcome::Uncompared,
     Outcome::NotFound,
     Outcome::NoKey,
     Outcome::Stopped,
@@ -228,6 +231,7 @@ impl Outcome {
             Self::MalformedAnswer => "malformed-answer",
             Self::OtherApp => "other-app",
             Self::Differ => "differ",
+            Self::Uncompared => "uncompared",
             Self::NotFound => "not-found",
             Self::NoKey => "no-key",
             Self::Stopped => "stopped",
@@ -466,7 +470,8 @@ impl Report {
         }
         let needs = match (step, state) {
             (Step::Manifest, State::Failed(Outcome::Invalid))
-            | (Step::Permissions, State::Failed(Outcome::Differ)) => {
+            | (Step::Permissions, State::Failed(Outcome::Differ))
+            | (Step::Conversion | Step::AppKey, State::Failed(Outcome::OtherApp)) => {
                 facts.fields.is_empty().then_some("--field")
             }
             (
@@ -765,7 +770,7 @@ impl Report {
                     "a public App holds the name {} (GET /apps/{} answered 200)",
                     f.name, f.name
                 ),
-                "choose another base name and run again",
+                "choose another App name (the base name, or the manifest's name) and run again",
             ),
             (Step::Page, Outcome::NotServed) => before_page(
                 format!("the page cannot be served{}", f.detail()),
@@ -796,7 +801,13 @@ impl Report {
                     .to_owned(),
                 github: format!("the redirect shows GitHub created {}", f.name),
                 here: nothing_stored.to_owned(),
-                next: f.recover_or_delete(),
+                // A tool that still serves the page keeps waiting for a valid code.
+                next: match &f.page_url {
+                    Some(_) => "paste the address of GitHub's redirect again, exactly as the \
+                                browser shows it; the command keeps waiting for a valid code"
+                        .to_owned(),
+                    None => f.recover_or_delete(),
+                },
             },
             (Step::Code, _) => Failure {
                 reason: "stopped before the code was sent, so it is not spent".to_owned(),
@@ -848,6 +859,18 @@ impl Report {
                 here: "its credentials are stored".to_owned(),
                 next: format!(
                     "correct them on {app}'s settings page, {}",
+                    f.settings_url()
+                ),
+            },
+            (Step::Permissions, Outcome::Uncompared) => Failure {
+                reason: format!(
+                    "GitHub's answer lists {app}'s permissions or events in a shape that cannot \
+                     be compared with the manifest"
+                ),
+                github: format!("{app} exists, at {}", f.settings_url()),
+                here: "its credentials are stored".to_owned(),
+                next: format!(
+                    "compare them on {app}'s settings page, {}",
                     f.settings_url()
                 ),
             },

@@ -113,6 +113,8 @@ fn a_foreign_state_or_a_missing_fact_is_refused() {
     for (step, outcome, fact) in [
         (Step::Manifest, Outcome::Invalid, "--field"),
         (Step::Permissions, Outcome::Differ, "--field"),
+        (Step::Conversion, Outcome::OtherApp, "--field"),
+        (Step::AppKey, Outcome::OtherApp, "--field"),
         (Step::Conversion, Outcome::Refused, "--status"),
         (Step::AppKey, Outcome::Refused, "--status"),
         (Step::WebhookSecret, Outcome::Refused, "--status"),
@@ -164,7 +166,37 @@ fn a_failure_before_the_page_says_nothing_was_created() {
         name[0].contains("GET /apps/mintswarm-acme answered 200"),
         "{name:?}"
     );
-    assert!(name[3].contains("another base name"), "{name:?}");
+    assert_eq!(
+        name[3],
+        "next: choose another App name (the base name, or the manifest's name) and run again"
+    );
+}
+
+#[test]
+fn a_malformed_code_says_to_paste_again_while_the_page_is_served() {
+    let mut waiting = Facts::new(NAME);
+    waiting.page_url = Some("http://127.0.0.1:8765/".to_owned());
+    let pasting = lines(Step::Code, Outcome::Malformed, waiting);
+    assert_eq!(
+        pasting[3],
+        "next: paste the address of GitHub's redirect again, exactly as the browser shows it; \
+         the command keeps waiting for a valid code"
+    );
+    let exited = lines(Step::Code, Outcome::Malformed, Facts::new(NAME));
+    assert!(exited[3].starts_with("next: delete it at "), "{exited:?}");
+}
+
+#[test]
+fn permissions_that_cannot_be_compared_say_where_to_compare_them() {
+    let mut facts = Facts::new(NAME);
+    facts.id = Some(1_424_242);
+    let lines = lines(Step::Permissions, Outcome::Uncompared, facts);
+    assert!(
+        lines[0].contains("cannot be compared with the manifest"),
+        "{lines:?}"
+    );
+    assert_eq!(lines[2], "here: its credentials are stored");
+    assert!(lines[3].starts_with("next: compare them on "), "{lines:?}");
 }
 
 #[test]
