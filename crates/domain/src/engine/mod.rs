@@ -81,5 +81,5 @@ pub use state::{
 };
 pub use step::{EscalationAnswer, Finished, Planned, StepError, step};
 pub use subject::{EventWait, Subject, SubjectPr};
-pub use timeout::{PlaneTime, due};
+pub use timeout::{PlaneTime, armed, due, next_due};
 pub use view::{ResultView, RunView, ViewError};

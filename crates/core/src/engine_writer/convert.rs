@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use mintswarm_domain::engine::Bound;
+use mintswarm_domain::engine::{Bound, armed, next_due};
 use mintswarm_domain::engine::{
     Cause, Closing, CounterKey, Counters, EnteredBy, Frame, FrameState, FrameStatus, Hold,
     InteractionKind, LiveJob, LiveWork, Owner, PlaneTime, RecordedResult, ReportedFact, Resource,
@@ -98,6 +98,14 @@ pub(crate) fn stored_resource(resource: &ResourceId) -> Result<runs::ResourceId,
 }
 
 // ── Places, frames and revisions ─────────────────────────────────────────────────────────────
+
+/// `at` in plane time: its whole seconds since the Unix epoch, 0 before it.
+pub(crate) fn plane_time(at: SystemTime) -> PlaneTime {
+    PlaneTime(
+        at.duration_since(UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs()),
+    )
+}
 
 /// A call place as the opaque JSON the run's tables keep.
 pub(crate) fn place_value(place: &CallPlace) -> Value {
@@ -586,25 +594,13 @@ impl CallPayload {
     }
 
     /// When the next timeout step of a human call with this payload falls, counted from
-    /// `unblocked`, when its job became unblocked: the earliest time among its unfired steps,
-    /// each the step's duration after the whole seconds of `unblocked`, as the engine's due rule
-    /// counts it. `None` for a call that is late, has timed out or is an assessment, and for one
-    /// with no unfired step.
+    /// `unblocked`, when its job became unblocked, by the engine's own rule ([`armed`] and
+    /// [`next_due`]) over the whole seconds of `unblocked`. `None` for a call that is late, has
+    /// timed out or is an assessment, and for one with no unfired step.
     pub(crate) fn next_timeout(&self, unblocked: SystemTime) -> Option<SystemTime> {
-        if self.late || self.timed_out || self.assessment {
-            return None;
-        }
-        let from = PlaneTime(
-            unblocked
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |since| since.as_secs()),
-        );
-        self.timeouts
-            .iter()
-            .filter(|clock| !clock.fired)
-            .map(|clock| from.after(clock.after).0)
-            .min()
-            .map(|seconds| UNIX_EPOCH + std::time::Duration::from_secs(seconds))
+        let clocks = armed(&self.timeouts, self.late, self.assessment, self.timed_out)?;
+        let at = next_due(clocks, plane_time(unblocked))?;
+        Some(UNIX_EPOCH + std::time::Duration::from_secs(at.0))
     }
 }
 

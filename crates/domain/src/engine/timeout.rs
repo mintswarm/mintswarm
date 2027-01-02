@@ -57,9 +57,45 @@ pub fn due(
     let Some(unblocked) = unblocked else {
         return Ok(None);
     };
-    Ok(clocks
+    Ok(unfired(clocks, unblocked)
+        .find(|(_, at)| *at <= now)
+        .map(|(index, _)| index))
+}
+
+/// The clocks of a waiting call whose flags are `late`, `assessment` and `timed_out` while a
+/// step of it may fall due by these alone: `None` for a call that is late, has timed out or is
+/// an assessment, and for one with no steps. [`due`] also waits while a live job blocks the call
+/// or a timeout chain of it runs, which only the run state says.
+pub fn armed(
+    clocks: &[TimeoutClock],
+    late: bool,
+    assessment: bool,
+    timed_out: bool,
+) -> Option<&[TimeoutClock]> {
+    if late || assessment || timed_out || clocks.is_empty() {
+        return None;
+    }
+    Some(clocks)
+}
+
+/// When the next of `clocks` falls due, counted from `unblocked` as [`due`] counts it: the
+/// earliest time among the unfired steps, whatever order they are declared in; `None` when every
+/// step has fired.
+pub fn next_due(clocks: &[TimeoutClock], unblocked: PlaneTime) -> Option<PlaneTime> {
+    unfired(clocks, unblocked).map(|(_, at)| at).min()
+}
+
+/// Each unfired step of `clocks` by its index, with the time it falls due counted from
+/// `unblocked`.
+fn unfired(
+    clocks: &[TimeoutClock],
+    unblocked: PlaneTime,
+) -> impl Iterator<Item = (usize, PlaneTime)> + '_ {
+    clocks
         .iter()
-        .position(|clock| !clock.fired && unblocked.after(clock.after) <= now))
+        .enumerate()
+        .filter(|(_, clock)| !clock.fired)
+        .map(move |(index, clock)| (index, unblocked.after(clock.after)))
 }
 
 /// The clocks of the waiting call `job` while a step of it may fall due, as [`due`] says but for
@@ -84,9 +120,9 @@ pub(super) fn waiting<'s>(
     else {
         return Err(StepError::UnknownJob(job.clone()));
     };
-    if *late || *assessment || *timed_out || timeouts.is_empty() {
+    let Some(timeouts) = armed(timeouts, *late, *assessment, *timed_out) else {
         return Ok(None);
-    }
+    };
     let blocked = state.jobs.iter().any(|other| other.blocks.contains(job));
     if blocked || chain_runs(state, frame, place) {
         return Ok(None);

@@ -74,8 +74,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use mintswarm_domain::engine::{
-    EntryError, EscalationAnswer, Finished as StepInput, JobEnd, JobResult, LiveWork, PlaneTime,
-    Planned, StepError, due, step,
+    EntryError, EscalationAnswer, Finished as StepInput, JobEnd, JobResult, LiveWork, Planned,
+    StepError, due, step,
 };
 use mintswarm_domain::ids::{Fence, InteractionId, IssueNumber, JobId, ProjectId, ResourceId};
 use mintswarm_domain::interaction::{AnswerRefusal, InteractionEnding};
@@ -92,7 +92,7 @@ use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 use serde_json::Value;
 
 use self::apply::{Applied, Authority, EndOf, Target, apply};
-use self::convert::{CallPayload, ConvertError, is_call};
+use self::convert::{CallPayload, ConvertError, is_call, plane_time};
 use self::load::{Loaded, load_in};
 use self::resolve::{Context, Finished, Refusal, resolve};
 use crate::blob::BlobStore;
@@ -876,17 +876,11 @@ impl<B: BlobStore> EngineWriter<B> {
                     .get(&job)
                     .ok_or_else(|| WriterError::UnknownJob(job.clone()))?;
                 let now = PgJobQueue::clock_in(tx).await?;
-                let seconds = |at: std::time::SystemTime| {
-                    PlaneTime(
-                        at.duration_since(std::time::UNIX_EPOCH)
-                            .map_or(0, |since| since.as_secs()),
-                    )
-                };
                 let due = due(
                     &loaded.state,
                     &job,
-                    Some(seconds(stored.open_since)),
-                    seconds(now),
+                    Some(plane_time(stored.open_since)),
+                    plane_time(now),
                 )
                 .map_err(WriterError::Engine)?;
                 if due != Some(step) {
