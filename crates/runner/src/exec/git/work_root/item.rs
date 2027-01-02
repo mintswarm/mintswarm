@@ -16,7 +16,7 @@ use mintswarm_domain::tracker::IssueType;
 use super::super::snapshot::remove_tree;
 use super::super::{GitError, GitStore, Snapshots};
 use super::clone::clone_file;
-use super::{CloneMode, WorkName, WorkRoot};
+use super::{CloneMode, DefinitionsSource, WorkName, WorkRoot};
 
 /// Why an item's components give no set of repositories.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -133,14 +133,19 @@ impl WorkRoot {
     /// Create the work root `name` under `runner_dir` for an item of `kind` with `components`,
     /// with a tree under `repos/<repo-key>/` for each repository [`item_repos`] gives through
     /// `config`, cloned from that repository's entry in `sources` as
-    /// [`WorkRoot::clone_tree`] clones one, and no other tree. Sources for other repositories are
+    /// [`WorkRoot::clone_tree`] clones one, and no other tree, and with `definitions/` written
+    /// from `definitions` as [`WorkRoot::create`] writes it. Sources for other repositories are
     /// ignored.
     ///
-    /// A repository with no source is refused before anything is made. Every tree is filled in
-    /// the root's temporary sibling, and the root is renamed into place only when all are full,
-    /// so no root is ever seen under its final name half filled. A failed clone or rename removes
-    /// the temporary; when that removal fails too, [`ItemRootError::NotRemoved`] names the path
-    /// left.
+    /// A repository with no source is refused before anything is made, and a refused
+    /// `definitions/` before any tree is cloned. Every tree is filled in the root's temporary
+    /// sibling, and the root is renamed into place only when all are full, so no root is ever
+    /// seen under its final name half filled. A failed clone or rename removes the temporary;
+    /// when that removal fails too, [`ItemRootError::NotRemoved`] names the path left.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument is one input of the root"
+    )]
     pub fn create_for_item(
         runner_dir: &Path,
         name: &WorkName,
@@ -148,10 +153,19 @@ impl WorkRoot {
         components: &[String],
         config: &ProjectConfig,
         sources: &BTreeMap<RepoKey, RepoSource<'_>>,
+        definitions: &DefinitionsSource<'_>,
         mode: CloneMode,
     ) -> Result<WorkRoot, ItemRootError> {
         WorkRoot::create_for_item_with(
-            runner_dir, name, kind, components, config, sources, mode, clone_file,
+            runner_dir,
+            name,
+            kind,
+            components,
+            config,
+            sources,
+            definitions,
+            mode,
+            clone_file,
         )
     }
 
@@ -168,6 +182,7 @@ impl WorkRoot {
         components: &[String],
         config: &ProjectConfig,
         sources: &BTreeMap<RepoKey, RepoSource<'_>>,
+        definitions: &DefinitionsSource<'_>,
         mode: CloneMode,
         clone: F,
     ) -> Result<WorkRoot, ItemRootError>
@@ -182,7 +197,7 @@ impl WorkRoot {
                 .ok_or_else(|| ItemRootError::NoSource(repo.clone()))?;
             chosen.push((repo, source));
         }
-        let staged = WorkRoot::stage(runner_dir, name, &repos)?;
+        let staged = WorkRoot::stage(runner_dir, name, &repos, definitions)?;
         let filled = chosen
             .into_iter()
             .try_for_each(|(repo, source)| {

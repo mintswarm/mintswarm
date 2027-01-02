@@ -20,6 +20,8 @@ Runs `tool decomposition-floor` and `preconditions.py decomposition` on the deco
 
 A job without `inputs/artefacts/analysis.result.json` fails beside the missing-decomposition check, before the floor runs and before anything is published.
 
+**The review line:** the package shows the review line from `outputs/review-line.json` of the job, which the session writes when the decomposition's review rounds end (Session procedure, step 23, "The review line"), bound by its `sha256` to the laid-out decomposition. Right after the analysis record's check, `package.py review JOB decomposition` checks it: when it is missing, malformed or of another decomposition, the script fails naming the file, before it saves the assessment, runs the floor or publishes anything, so with no package, no record and no child. Write the file from the published rounds, then run the skill again.
+
 **Safety verdicts:** the judge lists `weakens-safeguard`, with a verdict, when a child asks for a weakening that neither the parent issue nor a maintainer decision asks for (`.mintswarm/pipelines/agents/assess-decomposition.md`). It lists no other waived trigger, and a listed one is checked all the same (`.mintswarm/dogfood/github/README.md`, "Returned verdicts"):
 
 - `unsafe-verdict`: the judge gives an unsafe safety verdict, or an earlier return is still open. The message gives the return's number. Run the decompose stage on `inputs/return-decomposition.md`, save its revision with `msw-save-output decomposition`, then run the decomposition review rounds from round 1, the decomposition floor and the assessment again.

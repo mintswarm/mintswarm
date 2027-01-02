@@ -88,7 +88,7 @@ Every subcommand writes each warning and error its code raises to stderr as one 
 - The `file` key store gives one warning at each read of a key.
 - A 5xx answer over HTTP JSON also gives a line whose target starts with `tower_http`, beside the warning that says what failed.
 - `serve` gives one warning at start, when a provider of kind `github` or `oidc` is configured and `installation.public_origin` is `http` on a host that is not a loopback address: it names `installation.public_origin` and says web sign-in needs `https`, since browsers drop the edge's `Secure` cookies there.
-- `serve` gives one warning at start, after its `listening on` and `serving the API on` lines, when `installation.public_origin` is a loopback address and an App role has no `installation.webhook_url`: it names the roles and points to [forwarding GitHub webhooks to a local plane](../../docs/architecture/authentication.md#forwarding-github-webhooks-to-a-local-plane).
+- `serve` gives one warning at start, after its `listening on` and `serving the API on` lines, when `installation.public_origin` is a loopback address and an App role has no `installation.webhook_url`: it names the roles and points to [forwarding GitHub webhooks to a local plane](../../docs/architecture/authentication.md#forwarding-github-webhooks-to-a-local-plane). It reflects only whether `installation.webhook_url` is set, not whether the App's hook was updated; [`setup apps webhook --check`](#setting-and-checking-an-apps-webhook-with-setup-apps-webhook) says that.
 
 ### The settings
 
@@ -186,7 +186,7 @@ apps:                           # optional: the installation's GitHub Apps by ro
     id: 103
     client_id: Iv23liAcme       # optional, sign-in only: the App's OAuth client id, which a github provider's device flow needs
     client_secret: envoy-client # optional, sign-in only: the SecretStore entry holding its client secret
-    private_key: envoy-key      # optional here: kept only for the App's own hook configuration (#663); nothing in serve reads it
+    private_key: envoy-key      # optional here: kept only for the App's own hook configuration (see setup apps webhook below); nothing in serve reads it
 secret_store:                   # required: the settings serve opens the SecretStore with, at start
   key:                          # required unless MINTSWARM_SECRET_STORE_KEY gives the key: the key-store entry holding the store's key
     store: file                 # required: keychain, secret-service, pass, systemd-creds or file
@@ -462,6 +462,27 @@ It creates the installation's sign-in App, named `--base-name` (the sign-in App 
 5. **Device Flow.** It prints the steps that tick **Expire user authorization tokens** and **Enable Device Flow** on the App's settings page, and on each Enter makes a device-code request with the App's client id until one succeeds.
 
 It exits 0 once Device Flow is confirmed, 2 for a refusal before anything is created and 1 after. End of input during the walk-through exits 1 with the App stored; running `setup apps` again with `apps.sign-in` and its `client_id` set creates nothing and runs only the Device Flow check. Under [compose](#running-it-with-compose), the `setup` service runs it with `--page-listen 0.0.0.0:8765` published on the host's `127.0.0.1:8765`, the settings directory mounted read-write, and the database and SecretStore key of `serve`.
+
+## Setting and checking an App's webhook with `setup apps webhook`
+
+```sh
+mintswarm-server setup apps webhook --config mintswarm.yaml [--role bee|keeper|sign-in] [--check]
+```
+
+It sets or changes an existing App's own webhook, its URL and its secret, without recreating the App: the other way to do the last step of [forwarding webhooks to a local plane](../../docs/architecture/authentication.md#forwarding-github-webhooks-to-a-local-plane), beside the by-hand update in the App's settings. It acts on the App `--role` names, or on every role with an `apps` entry, and prints a line for each role it skips. Each App's call is signed with that App's own JWT, from the key its `private_key` names in the SecretStore. The whole file must load, with the same overrides as `serve`, `MINTSWARM_SECRET_STORE_KEY` among them. The file is only read.
+
+- **The refusals.** Before it contacts GitHub at all, it refuses, with exit 2: settings that do not load, a loopback `installation.webhook_url` among them, named by its key; a role without a webhook URL, naming its `installation.webhook_url` key (`envoy` for the sign-in App); a role without `webhook_secret`, naming `apps.<role>.webhook_secret`, for a write; `--role sign-in` when `apps.sign-in` has no `private_key` (without `--role` that App is skipped); and a store entry with no version, an empty one, or a key that does not sign an App JWT, naming its settings key. The store is read in a transaction that is rolled back, and no migration runs.
+- **The write.** It sends `PATCH /app/hook/config` with the role's webhook URL and the webhook secret stored for the App, which `setup apps` generated when GitHub sent none. GitHub's API cannot mark a webhook active, so it then prints the one manual step: tick **Active** under **Webhook** in the App's settings on GitHub.
+- **The check.** With `--check` it only reads `GET /app/hook/config`, and prints, per App, whether the hook's URL matches, differs from or is not set against `installation.webhook_url`. It says that GitHub does not report whether the hook is active, and that the secret is masked, so it is not compared. It writes nothing to GitHub, the SecretStore or the settings. `serve`'s start-up warning says only whether `installation.webhook_url` is set, not whether the App's hook was updated; this check says that.
+
+No line holds a URL, a secret, a key or a JWT. A GitHub failure names the endpoint and its status, and the run goes on to the next App. It exits 0 when every App was set, or matches under `--check`, 2 for a refusal before GitHub, and 1 for a GitHub failure or a hook that does not match. Under [compose](#running-it-with-compose), run it on the `setup` service with its entrypoint replaced:
+
+```sh
+docker compose -f docker/compose.yaml run --rm --entrypoint mintswarm-server setup \
+  setup apps webhook --config /home/msw/.config/mintswarm/mintswarm.yaml --check
+```
+
+[Setting an App's webhook](../../docs/architecture/authentication.md#setting-an-apps-webhook-setup-apps-webhook) gives the order and R22's finding on the hook-config endpoints.
 
 ## Choosing the ownership policy with `setup ownership`
 

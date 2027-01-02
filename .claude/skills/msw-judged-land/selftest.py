@@ -509,6 +509,25 @@ def digest_of(path) -> str:
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
+# The review file's accepted findings in a valid file, in the shape the session writes it.
+REVIEW_URL = "https://github.com/o/r/issues/1/artifacts/9"
+
+
+def bind_review(job: Path, kind: str, **values) -> dict:
+    """Writes a valid outputs/review-line.json into `job`, bound to the sha256 of its laid-out
+    inputs/artefacts/<kind>.md as it stands, `values` over its keys; returns what it wrote."""
+    review = {
+        "sha256": digest_of(job / "inputs" / "artefacts" / f"{kind}.md"),
+        "rounds": 2,
+        "verdict": "pass",
+        "findings": {"blocker": 0, "major": 1, "minor": 2, "nit": 1},
+        "answers": {"fixed": 2, "disputed": 1, "left": 0},
+        "accepted": [{"round": 2, "url": REVIEW_URL, "findings": [{"id": "F3", "severity": "minor"}]}],
+    } | values
+    write(job / "outputs", "review-line.json", review)
+    return review
+
+
 def verdict(result: str, *subjects: str) -> dict:
     return {"subjects": list(subjects), "result": result, "reason": f"The change is {result}."}
 
@@ -4441,6 +4460,7 @@ def plan_job(tmp: Path) -> tuple:
     (job / "inputs" / "artefacts").mkdir()
     text = plan_text()
     (job / "inputs" / "artefacts" / "plan.md").write_text(text)
+    bind_review(job, "plan")
     (job / "inputs" / "artefacts" / "analysis.md").write_text("# Analysis\n")
     write(job / "inputs" / "artefacts", "analysis.result.json", {"status": "complete"})
     (job / "outputs" / "assessment.md").write_text(ASSESSMENT)
@@ -4464,6 +4484,7 @@ def test_plan_package_facts(tmp: Path):
     repo, job, stub, assessment = plan_job(tmp)
     rows = related_rows(("#3", "overlaps"))
     (job / "inputs" / "artefacts" / "plan.md").write_text(plan_text(related=rows))
+    bind_review(job, "plan")
     script = repo / ".claude" / "skills" / "msw-plan-package" / "plan-package.sh"
     note, empty = write(tmp, "note.md", "\n- **Size:** S.\n"), write(tmp, "empty.md", "")
     for name, argument, remark in (("a remark", note, "- **Size:** S.\n\n"), ("an empty remark file", empty, ""), ("no remark file", "", "")):  # fmt: skip
@@ -4584,6 +4605,7 @@ def human_job(tmp: Path) -> tuple:
     (job / "inputs" / "artefacts" / "plan.md").write_text(
         plan_text(related=related_rows(("#3", "overlaps"))) + "\nOne line.\n\n" + tldr_section("Maintainer: pick one.")
     )
+    bind_review(job, "plan")
     for name in ("assessment.md", "floor-run1.json"):
         (job / "outputs" / name).unlink()
     return repo, job, stub
@@ -4684,6 +4706,7 @@ class DataCase:
         head = json.loads(plan_text().split("\n")[1]) | frontmatter
         plan = self.job / "inputs" / "artefacts" / "plan.md"
         plan.write_text(f"---\n{json.dumps(head)}\n---\n# Plan: x\n\nOne line.\n\n{body}")
+        bind_review(self.job, "plan")
         values = {"urls": {}, "mode_line": "m", "commands": "c", "size": None, "remark": {"text": "", "file": ""}}
         argv = [sys.executable, "-I", str(self.package), "plan", str(self.job), self.base, write(self.tmp, "v.json", values)]  # fmt: skip
         return subprocess.run(argv, capture_output=True, text=True, env=dict(HERMETIC, MSW_RUST_BIN=show_binary(self.tmp)))  # fmt: skip
@@ -5083,6 +5106,35 @@ def first_line(text: str) -> str:
     return [line for line in text.split("\n") if line.strip()][1]
 
 
+# The review line of each package's example data.
+REVIEW_LINES = {
+    "plan": "**Review:** 2 rounds, last verdict `pass`. Findings: 0 blocker, 1 major, 2 minor, 1 nit; 2 fixed, "
+    "1 disputed, 0 left. Accepted: F3 (minor) in [round 2](https://github.com/o/r/issues/7/artifacts/6).",
+    "design": "**Review:** 1 round, last verdict `pass`. Findings: 0 blocker, 0 major, 0 minor, 0 nit; 0 fixed, "
+    "0 disputed, 0 left. No finding was accepted.",
+    "decomposition": "**Review:** 3 rounds, last verdict `changes_required`, accepted at the cap. Findings: 0 blocker, "
+    "3 major, 1 minor, 2 nit; 3 fixed, 0 disputed, 1 left. Accepted: F2 (nit) in "
+    "[round 2](https://github.com/o/r/issues/7/artifacts/5); F1 (major), F4 (nit) in "
+    "[round 3](https://github.com/o/r/issues/7/artifacts/6).",
+}
+
+
+def review_line_checks(tmp: Path, kind: str):
+    """The KIND package over its example shows the review line, visible, right above the artefact's
+    link; a cap accept with no accepted finding says both."""
+    data = example(kind)
+    link = f"[Read the {kind}]({data['urls'][kind]})"
+    seen = folds(render_package(tmp, kind, data).stdout)[0]
+    check(f"the {kind} package shows the review line, its counts and accepted rounds, right above the {kind} link",
+          f"\n\n{REVIEW_LINES[kind]}\n\n{link}\n" in seen and seen.count("**Review:**") == 1, seen)  # fmt: skip
+    capped = data | {"review": data["review"] | {"verdict": "changes_required", "accepted": []}}
+    done = render_package(tmp, kind, capped)
+    seen = folds(done.stdout)[0]
+    check(f"the {kind} package's review line says a cap accept with no accepted finding",
+          done.returncode == 0 and "last verdict `changes_required`, accepted at the cap. Findings:" in seen
+          and f" left. No finding was accepted.\n\n{link}\n" in seen, seen + done.stderr[-300:])  # fmt: skip
+
+
 def test_plan_template(tmp: Path):
     """The plan package template over its example and over variants of it: what is visible, in which
     order, and what each block holds."""
@@ -5120,6 +5172,7 @@ def test_plan_template(tmp: Path):
         check(f"the plan package folds its {title} block", ok and not any(p.strip() in seen for p in parts if len(p) > 12),
               str(found))  # fmt: skip
     check("the plan package ends with the Commands", done.stdout.endswith(data["commands"] + "\n"), done.stdout[-200:])
+    review_line_checks(tmp, "plan")
     done = render_package(tmp, "plan", data | {"decision": None})
     line = first_line(done.stdout)
     check("the plan package without a Maintainer bullet asks to approve, change or reject",
@@ -5306,6 +5359,7 @@ def test_other_templates(tmp: Path):
     check(
         "the design package ends with the Commands", done.stdout.endswith(data["commands"] + "\n"), done.stdout[-200:]
     )
+    review_line_checks(tmp, "design")
     bare = data | {"decision": None, "questions": [], "revision": [], "related": []}
     seen, blocks = folds(render_package(tmp, "design", bare).stdout)
     check("a design package without questions says so before the decisions",
@@ -5341,6 +5395,7 @@ def test_other_templates(tmp: Path):
     check("the decomposition package gives a child's components, issue, siblings and waits on its line",
           "- **store** (implementation; store; waits for #41): A table for drafts\n" in seen
           and "- **editor** (design; already #39; after store, clean-up): How the editor shows a draft\n" in seen, seen)  # fmt: skip
+    review_line_checks(tmp, "decomposition")
     hit = {"verdict": "hit", "hits": [{"rule": "coverage", "reasons": ["criterion 2 has no child"]}]}
     for name, result, words in (
         ("hit", hit, ["floor: hit", "coverage", "criterion 2 has no child"]),
@@ -5456,6 +5511,7 @@ def test_other_packages_real(tmp: Path):
     plan.write_text(
         plan_text(questions=[question], related=related) + "\nOne line.\n\n" + tldr_section("Maintainer: x.")
     )
+    bind_review(job, "plan")
     seed(sub / "journal", "plan", "plan")
     env = {"MINTSWARM_JOURNAL": str(sub / "journal"), "MSW_RUST_BIN": show_binary(sub)}
     script = f'bash "{repo}/.claude/skills/msw-plan-package/plan-package.sh" 1 x "" ""'
@@ -5470,6 +5526,125 @@ def package_head(kind: str, kinds: tuple) -> str:
     entries = "".join(f"{k} {STUB_SHA} 9\n" for k in kinds)
     label = kind.capitalize()
     return f"<!-- mintswarm: {kind} approval package -->\n{label} sha256: {STUB_SHA}\n<!-- mintswarm: bindings\n{entries}-->\n\n## "
+
+
+def test_review_data(tmp: Path):
+    """`package.py plan`, `design` and `decomposition` carry the review file through, a finding id through
+    `plain`; `package.py review` takes a good file and refuses, naming review-line.json and the key, one
+    that is missing, malformed or of another revision."""
+    mention = [{"round": 1, "url": REVIEW_URL, "findings": [{"id": "@F1", "severity": "nit"}]}]
+    case = DataCase(tmp / "plan")
+    case.run()
+    written = bind_review(case.job, "plan", accepted=mention)
+    argv = [sys.executable, "-I", str(case.package)]
+    plan = [*argv, "plan", str(case.job), case.base]
+    values = {"urls": {}, "mode_line": "m", "commands": "c", "size": None, "remark": {"text": "", "file": ""}}
+    done = subprocess.run([*plan, write(tmp, "v.json", values)], capture_output=True, text=True,
+                          env=dict(HERMETIC, MSW_RUST_BIN=show_binary(tmp)))  # fmt: skip
+    want = {key: written[key] for key in ("rounds", "verdict", "findings", "answers")}
+    want["accepted"] = [{"round": 1, "url": REVIEW_URL, "findings": [{"id": f"@{SPACED}F1", "severity": "nit"}]}]
+    check("package.py plan carries the review file, a mention in a finding id broken",
+          done.returncode == 0 and json.loads(done.stdout)["review"] == want, done.stdout[-300:] + done.stderr[-300:])  # fmt: skip
+    for kind in ("design", "decomposition"):
+        sub = tmp / kind
+        sub.mkdir()
+        repo, job, _, env = post_job(sub, kind)
+        bind_review(job, kind, accepted=mention)
+        script = [sys.executable, "-I", str(repo / ".claude/skills/msw-plan-package/package.py"), kind, str(job)]
+        if kind == "design":
+            script += [BASE, write(sub, "v.json", {"urls": {}, "commands": "c"}), write(sub, "d.json", DESIGN_FILE)]
+        else:
+            script += [
+                write(sub, "v.json", {"urls": {}, "commands": "c", "judged": False, "remark": {"text": "", "file": ""}})
+            ]
+        done = subprocess.run(script, capture_output=True, text=True, env=HERMETIC | env)
+        check(f"package.py {kind} carries the review file, a mention in a finding id broken",
+              done.returncode == 0 and json.loads(done.stdout)["review"] == want, done.stdout[-300:] + done.stderr[-300:])  # fmt: skip
+    review = [*argv, "review", str(case.job), "plan"]
+    bind_review(case.job, "plan")
+    done = subprocess.run(review, capture_output=True, text=True, env=HERMETIC)
+    check("package.py review takes a good review file", done.returncode == 0 and done.stderr == "", done.stderr)
+    group = {"round": 2, "url": REVIEW_URL, "findings": [{"id": "F3", "severity": "minor"}]}
+    for name, over, named in (
+        ("an unknown key", {"extra": 1}, "extra"),
+        ("a boolean count", {"rounds": True}, "rounds"),
+        ("a negative count", {"answers": {"fixed": -1, "disputed": 0, "left": 0}}, "answers.fixed"),
+        ("a count missing", {"findings": {"blocker": 0, "major": 0, "minor": 0}}, "nit"),
+        ("an unknown verdict", {"verdict": "approved"}, "verdict"),
+        ("a non-GitHub URL", {"accepted": [group | {"url": "https://example.invalid/a"}]}, "accepted[0].url"),
+        ("an accepted round past rounds", {"accepted": [group | {"round": 3}]}, "accepted[0].round"),
+        ("an unknown severity", {"accepted": [group | {"findings": [{"id": "F3", "severity": "huge"}]}]}, "severity"),
+        ("a sha256 of another revision", {"sha256": "0" * 64}, "sha256"),
+    ):
+        bind_review(case.job, "plan", **over)
+        done = subprocess.run(review, capture_output=True, text=True, env=HERMETIC)
+        check(f"package.py review refuses {name}, naming the file and the key",
+              done.returncode == 2 and "review-line.json" in done.stderr and named in done.stderr, done.stderr)  # fmt: skip
+    (case.job / "outputs" / "review-line.json").unlink()
+    done = subprocess.run(review, capture_output=True, text=True, env=HERMETIC)
+    check("package.py review refuses a missing review file, naming it",
+          done.returncode == 2 and "review-line.json" in done.stderr and "missing" in done.stderr, done.stderr)  # fmt: skip
+    done = subprocess.run([*plan, write(tmp, "v.json", values)], capture_output=True, text=True,
+                          env=dict(HERMETIC, MSW_RUST_BIN=show_binary(tmp)))  # fmt: skip
+    check("package.py plan refuses a missing review file too", done.returncode == 2 and "review-line.json" in done.stderr,
+          done.stderr)  # fmt: skip
+
+
+def test_review_file_checked_first(tmp: Path):
+    """plan-package.sh under `human` and `shadow`, package-post.sh for a design and a decomposition and
+    judged-decomposition.sh each stop on a review file that is missing, stale or malformed, naming it,
+    before anything is published, posted, assigned or recorded."""
+    design = write(tmp, "design.json", DESIGN_FILE)
+    runs = []
+    for mode in ("human", "shadow"):
+        sub = tmp / f"plan-{mode}"
+        sub.mkdir()
+        if mode == "human":
+            repo, job, stub = human_job(sub)
+            argument = '""'
+        else:
+            repo, job, stub, argument = plan_job(sub)
+            approval_mode(repo, job, mode)
+            argument = f'"{argument}"'
+        script = f'bash "{repo}/.claude/skills/msw-plan-package/plan-package.sh" 1 x {argument} ""'
+        runs.append((f"plan-package under {mode}", "plan", job, stub, sub, script, {"MSW_RUST_BIN": show_binary(sub)}))
+    for kind, argument in (("design", design), ("decomposition", "")):
+        sub = tmp / f"post-{kind}"
+        sub.mkdir()
+        repo, job, stub, env = post_job(sub, kind)
+        script = f'bash "{repo}/.claude/skills/msw-package-request/package-post.sh" 1 x {kind} "{argument}"'
+        runs.append((f"package-post for a {kind}", kind, job, stub, sub, script, env))
+    sub = tmp / "judged-decomposition"
+    sub.mkdir()
+    repo, job, stub, env = post_job(sub, "decomposition")
+    assessment = write(sub, "judged.md", ASSESSMENT)
+    script = f'bash "{repo}/.claude/skills/msw-judged-decomposition/judged-decomposition.sh" 1 x "{assessment}"'
+    runs.append(("judged-decomposition", "decomposition", job, stub, sub, script, env))
+    written = ("publish", "plan-publish", "comment", "record", "state", "pipeline-state", "file-tickets", "server")
+    for name, kind, job, stub, sub, script, env in runs:
+        path = job / "outputs" / "review-line.json"
+
+        def outputs() -> dict:
+            return {p.name: p.read_bytes() for p in (job / "outputs").iterdir() if p.is_file() and p != path}
+
+        kept = outputs()
+        for fault in ("missing", "stale", "malformed"):
+            bind_review(job, kind, **({"sha256": "0" * 64} if fault == "stale" else {}))
+            if fault == "missing":
+                path.unlink()
+            elif fault == "malformed":
+                bind_review(job, kind, rounds=0)
+            done, log = stub_run(script, stub, sub, **env)
+            told = [line for line in log.splitlines() if line.startswith(written)]
+            ok = (
+                done.returncode == 2
+                and "review-line.json" in done.stderr
+                and not told
+                and unposted(stub, log, "awaiting approval")
+            )
+            ok = ok and outputs() == kept
+            check(f"{name} on a review file that is {fault} names it and publishes, posts and records nothing",
+                  ok, shown(done, log))  # fmt: skip
 
 
 def test_plan_package_needs_the_analysis_record(tmp: Path):
@@ -5528,6 +5703,7 @@ def test_experimental_exemption(tmp: Path):
     def judged(text: str, judgement_: dict, verdicts=(), hits=("first-of-kind",)) -> tuple:
         write(job / "inputs", "vcs.json", {"base": base})
         (artefacts / "plan.md").write_text(text)
+        bind_review(job, "plan")
         rec = json.loads((stub / "decision.json").read_text())
         rec["subject"] = {"plan": {"sha256": hashlib.sha256(text.encode()).hexdigest()}, "base": {"commit": base}}
         rec["layers"] = {"floor": exempt_floor(*hits), "judgement": judgement_}
@@ -5666,6 +5842,7 @@ def test_judged_decomposition_facts(tmp: Path):
         repo, job, stub = stubbed(sub)
         (job / "inputs" / "artefacts").mkdir()
         (job / "inputs" / "artefacts" / "decomposition.md").write_text(decomposition_text(related=[]))
+        bind_review(job, "decomposition")
         write(job / "inputs" / "artefacts", "analysis.result.json", {"status": "complete"})
         (job / "inputs" / "issue.md").write_text("# x\n")
         assessment = write(sub, "assessment.md", ASSESSMENT)
@@ -5735,6 +5912,7 @@ def test_judged_decomposition_related_stop(tmp: Path):
     (job / "inputs" / "artefacts").mkdir()
     text = decomposition_text(related=related_rows(("#12", "duplicate")))
     (job / "inputs" / "artefacts" / "decomposition.md").write_text(text)
+    bind_review(job, "decomposition")
     write(job / "inputs" / "artefacts", "analysis.result.json", {"status": "complete"})
     (job / "inputs" / "issue.md").write_text("# x\n")
     assessment = write(tmp, "assessment.md", ASSESSMENT)
@@ -5785,6 +5963,7 @@ def post_job(tmp: Path, kind: str, **frontmatter) -> tuple:
         head = json.loads(decomposition_text(related=[]).split("\n")[1]) | frontmatter
         text = f"---\n{json.dumps(head)}\n---\n# Decomposition: x\n\nOne line.\n"
     (artefacts / f"{kind}.md").write_text(text)
+    bind_review(job, kind)
     for name in (kind, "analysis"):
         write(artefacts, f"{name}.result.json", {"status": "complete"})
     if kind == "decomposition":
@@ -5948,6 +6127,7 @@ def test_package_post_refusals(tmp: Path):
 
     def revise(n: int):
         (artefacts / "decomposition.md").write_text(decomposition_text(related=[]) + f"\nRevision {n}.\n")
+        bind_review(job, "decomposition")
 
     def refuses(name: str, code: str):
         done, log = post()
@@ -5993,6 +6173,7 @@ def test_package_post_refusals(tmp: Path):
     done, log = post()
     check("package-post posts the revision with its new assessment", done.returncode == 0, shown(done, log))
     (artefacts / "decomposition.md").write_text(first)
+    bind_review(job, "decomposition")
     done, log = judged(old)
     check("judged-decomposition takes the old assessment again once its own decomposition is laid out",
           refused(done) == "low-confidence", shown(done, log))  # fmt: skip
@@ -6494,7 +6675,9 @@ class PlanCase:
 
     def save(self, n: int) -> tuple:
         document = write(self.tmp, "plan-document.md", self.plan + f"\nRevision {n}.\n")
-        return self.run(f'msw-save-output/save-output.sh plan 1 x "{document}"')
+        saved = self.run(f'msw-save-output/save-output.sh plan 1 x "{document}"')
+        bind_review(self.job, "plan")
+        return saved
 
     def assessment(self, body: str, *verdicts) -> str:
         text = judged_document("assessment", list(verdicts), self.confidence, self.triggers, body)
@@ -6983,7 +7166,9 @@ def test_decomposition_returns(tmp: Path):
     def save(n: int) -> tuple:
         document = write(tmp, "decomposition.md", decomposition_text(related=[]) + f"\nRevision {n}.\n")
         command = f'bash "{skills}/msw-save-output/save-output.sh" decomposition 1 x "{document}"'
-        return stub_run(command, stub, tmp, **env)
+        saved = stub_run(command, stub, tmp, **env)
+        bind_review(job, "decomposition")
+        return saved
 
     def judged(body: str, *verdicts) -> tuple:
         text = judged_document("assessment", list(verdicts), triggers=(trigger,), body=body)
@@ -8361,6 +8546,8 @@ def main() -> int:
             test_pr_package_refusals,
             test_plan_package_human,
             test_package_data,
+            test_review_data,
+            test_review_file_checked_first,
             test_plan_package_needs_the_analysis_record,
             test_judged_plan_facts,
             test_experimental_exemption,
