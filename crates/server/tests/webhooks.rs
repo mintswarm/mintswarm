@@ -1065,6 +1065,13 @@ async fn every_role_path_accepts_a_signed_delivery() {
 }
 
 #[test]
+fn no_app_level_event_is_in_the_keepers_list() {
+    for event in APP_LEVEL {
+        assert!(!KEEPER_SUBSCRIBED.contains(&event), "{event}");
+    }
+}
+
+#[test]
 fn app_level_events_are_expected_from_every_role() {
     for app in App::ALL {
         for event in APP_LEVEL {
