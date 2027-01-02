@@ -254,6 +254,12 @@ pub struct ChildTicket {
     /// The child as the planner reads it: its issue, its kind and its blocked-by links, a
     /// sibling by its index among [`Filed::children`].
     pub child: FiledChild,
+    /// The issue's type: the rendered one for a filed child, and the one the round read for a
+    /// found or existing child, `None` when it maps to none.
+    pub issue_type: Option<IssueType>,
+    /// The issue's labels: the rendered ones for a filed child, and the ones the round read for
+    /// a found or existing child.
+    pub labels: Vec<String>,
 }
 
 /// Which link a round added.
@@ -308,6 +314,8 @@ struct Ticket {
     number: IssueNumber,
     url: String,
     state: TicketState,
+    issue_type: Option<IssueType>,
+    labels: Vec<String>,
 }
 
 /// Runs one round of the built-in for `input` on `tracker`, as the module doc says. `pause` waits
@@ -507,6 +515,8 @@ where
                 number: issue.number,
                 url: issue.url,
                 state: TicketState::Existing,
+                issue_type: issue.issue_type,
+                labels: issue.labels,
             }));
             continue;
         }
@@ -522,6 +532,8 @@ where
                     number: issue.number.clone(),
                     url: issue.url.clone(),
                     state: TicketState::Found,
+                    issue_type: issue.issue_type,
+                    labels: issue.labels.clone(),
                 }));
             }
             several => {
@@ -617,6 +629,8 @@ where
                     number: issue.number,
                     url: issue.url,
                     state: TicketState::Filed,
+                    issue_type: Some(child.issue_type),
+                    labels: child.labels.clone(),
                 });
             }
         }
@@ -729,6 +743,8 @@ fn report<E>(
                 },
                 blocked_by,
             },
+            issue_type: ticket.issue_type,
+            labels: ticket.labels.clone(),
         });
     }
     Filed {

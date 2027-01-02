@@ -1,8 +1,8 @@
 //! A stateful fake GitHub over a local bare repository, for tests that run several processes
 //! against GitHub in an order no script can fix. It serves the REST calls of the memory chain and
-//! the setup step, the commit and tree reads a changes bundle's object source makes, the device
-//! flow on its web base, and git smart HTTP over TLS, each on its own loopback listener, on a
-//! runtime thread of its own.
+//! the setup step, the commit and tree reads a changes bundle's object source makes, each App's
+//! own hook configuration, the device flow on its web base, and git smart HTTP over TLS, each on
+//! its own loopback listener, on a runtime thread of its own.
 //!
 //! Branches live only in the bare repository, read and written with `git`, so the git host and
 //! the git data API see one truth. Installation tokens are minted only for a JWT signed by a key
@@ -63,6 +63,31 @@ pub struct FakeInstallation {
     pub permissions: BTreeMap<String, String>,
 }
 
+/// An App's own webhook configuration, as `GET` and `PATCH /app/hook/config` serve it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FakeHook {
+    /// The URL GitHub would post the App's webhooks to, empty when none is set.
+    pub url: String,
+    /// The payload's media type, `json` or `form`.
+    pub content_type: String,
+    /// `"0"` or `"1"`.
+    pub insecure_ssl: String,
+    /// The webhook secret, `None` when none is set; the API answers it masked.
+    pub secret: Option<String>,
+}
+
+impl Default for FakeHook {
+    /// A hook never configured: no URL, `json`, `"0"` and no secret.
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            content_type: "json".to_owned(),
+            insecure_ssl: "0".to_owned(),
+            secret: None,
+        }
+    }
+}
+
 /// A pull request opened through the fake's API.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FakePull {
@@ -85,9 +110,18 @@ pub struct FakeGitHubBuilder {
     owner: String,
     repo: String,
     apps: Vec<FakeApp>,
+    hooks: HashMap<u64, FakeHook>,
 }
 
 impl FakeGitHubBuilder {
+    /// Seeds the hook configuration of the App `app_id`, which otherwise starts as
+    /// [`FakeHook::default`].
+    #[must_use]
+    pub fn hook(mut self, app_id: u64, hook: FakeHook) -> Self {
+        self.hooks.insert(app_id, hook);
+        self
+    }
+
     /// Registers `app`.
     #[must_use]
     pub fn app(mut self, app: FakeApp) -> Self {
@@ -155,7 +189,10 @@ impl FakeGitHubBuilder {
             project_root,
             certs,
             git: shared_git,
-            state: Mutex::new(State::default()),
+            state: Mutex::new(State {
+                hooks: self.hooks,
+                ..State::default()
+            }),
         });
 
         let (stop, stopped) = oneshot::channel::<()>();
@@ -233,6 +270,7 @@ impl FakeGitHub {
             owner: owner.to_owned(),
             repo: repo.to_owned(),
             apps: Vec::new(),
+            hooks: HashMap::new(),
         }
     }
 
@@ -308,6 +346,17 @@ impl FakeGitHub {
     /// How many requests the API answered 201 for a commit, a ref, a ruleset or a pull request.
     pub fn writes(&self) -> usize {
         self.shared.state().writes
+    }
+
+    /// The hook configuration of the App `app_id`: the seeded or last written one, or `None`
+    /// when it was neither seeded nor written.
+    pub fn hook(&self, app_id: u64) -> Option<FakeHook> {
+        self.shared.state().hooks.get(&app_id).cloned()
+    }
+
+    /// The method and path of every request the REST API received, in order.
+    pub fn api_requests(&self) -> Vec<(String, String)> {
+        self.shared.state().api_requests.clone()
     }
 
     /// How many git HTTP requests reached the git host's handler.
@@ -389,6 +438,10 @@ struct State {
     devices: HashMap<String, web::Device>,
     rulesets: Vec<StoredRuleset>,
     pulls: Vec<FakePull>,
+    /// Each App's hook configuration, by App id, once seeded or written.
+    hooks: HashMap<u64, FakeHook>,
+    /// The method and path of every REST request, in order.
+    api_requests: Vec<(String, String)>,
     /// The counter behind every generated token and code.
     serial: u64,
     minted: usize,

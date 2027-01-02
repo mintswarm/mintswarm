@@ -1430,17 +1430,6 @@ fn every_keeper_command_without_record_options_is_refused_before_github() {
         ],
         vec![
             "tool",
-            "file-tickets",
-            "--setup",
-            "setup.yaml",
-            "--base",
-            sha,
-            "--record-url",
-            record,
-            "7",
-        ],
-        vec![
-            "tool",
             "land",
             "--setup",
             "setup.yaml",
@@ -1498,6 +1487,49 @@ fn every_keeper_command_without_record_options_is_refused_before_github() {
         assert!(output.stdout.is_empty(), "{what}");
         assert!(
             stderr.ends_with(&format!(": {wanted}\n")),
+            "{what}: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn file_tickets_without_config_or_with_project_setup_is_refused_before_github() {
+    let dir = tempfile::TempDir::new().expect("a temporary directory");
+    std::fs::write(dir.path().join("setup.yaml"), WIDGETS_SETUP).expect("the file is written");
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    let record = "https://github.com/acme/widgets/issues/7#issuecomment-1";
+    let command = [
+        "tool",
+        "file-tickets",
+        "--repo",
+        "acme/widgets",
+        "--setup",
+        "setup.yaml",
+        "--base",
+        sha,
+        "--record-url",
+        record,
+        "7",
+    ];
+    for extra in [&[][..], &["--project-setup", "setup.yaml"][..]] {
+        let what = extra.join(" ");
+        // No keeper config is under this HOME, so no token could be minted for a request.
+        let output = in_dir(dir.path())
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", dir.path())
+            .args(command)
+            .args(extra)
+            .output()
+            .expect("the command runs");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(code(output.status), Some(USAGE), "{what}: {stderr}");
+        assert!(output.stdout.is_empty(), "{what}");
+        assert!(
+            stderr.ends_with(
+                ": tool file-tickets takes --config, the plane's settings, whose database \
+                 stores its facts, and not --project-setup\n"
+            ),
             "{what}: {stderr}"
         );
     }

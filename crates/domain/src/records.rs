@@ -262,6 +262,39 @@ impl Mode {
     }
 }
 
+/// The memory pipeline's approval mode, as `approval.memory.mode` names it, which takes only
+/// these two: memories are assessed and recorded while served to no agent, or judged and served.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MemoryMode {
+    /// The assessment and the decision run and are recorded, and no memory is served.
+    Shadow,
+    /// The assessment and the decision decide, and the memories they approve are served.
+    Judged,
+}
+
+impl MemoryMode {
+    /// Every memory mode, in the order the config's error lists them.
+    pub const ALL: [MemoryMode; 2] = [MemoryMode::Shadow, MemoryMode::Judged];
+
+    /// The mode's name, as the config and the records write it.
+    pub const fn name(self) -> &'static str {
+        match self {
+            MemoryMode::Shadow => "shadow",
+            MemoryMode::Judged => "judged",
+        }
+    }
+}
+
+impl From<MemoryMode> for Mode {
+    fn from(mode: MemoryMode) -> Self {
+        match mode {
+            MemoryMode::Shadow => Mode::Shadow,
+            MemoryMode::Judged => Mode::Judged,
+        }
+    }
+}
+
 /// The plan floor's verdict, `plan-approval/floor.py`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

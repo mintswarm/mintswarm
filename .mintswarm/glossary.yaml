@@ -559,9 +559,10 @@ terms:
     definition: >-
       A job the control plane runs for its own upkeep rather than as a stage or step of a work
       item: an evaluation, an effect, an interpretation, a sweep, a sweep commit, a reconcile, a
-      pull request reconcile, a replan, or a plane-wide prune or GitHub status poll. An
-      evaluate, sweep, sweep commit, reconcile, pull request reconcile or replan job may carry a
-      project instead of a work item, and a plane-wide one has neither.
+      pull request reconcile, a replan, a priority read, a deadline job, or a plane-wide prune
+      or GitHub status poll. An evaluate, effect, sweep, sweep commit, reconcile, pull request
+      reconcile, replan, priority read or deadline job may carry a project instead of a work
+      item, and a plane-wide one has neither.
     kind: "project"
     see: ["job", "replan", "sweep"]
     refs: ["crates/proto/src/job/kind.rs"]
@@ -579,11 +580,12 @@ terms:
 
   - term: "plane time"
     definition: >-
-      The control plane's Postgres now(), the one clock for leases, retry backoff and the open
-      list, which runners receive as HeartbeatAck.plane_time.
+      The control plane's Postgres now(), the one clock for leases, retry backoff, the open list
+      and deadlines, which runners receive as HeartbeatAck.plane_time and the attention reads
+      serve as plane_time.
     kind: "project"
     see: ["lease", "job queue"]
-    refs: ["docs/architecture/runner-protocol.md"]
+    refs: ["docs/architecture/runner-protocol.md", "docs/architecture/control-api.md"]
 
   - term: "canonical form"
     aliases: ["canonical bytes"]
@@ -1021,12 +1023,14 @@ terms:
 
   - term: "memory output check"
     definition: >-
-      The runner's check of a memory before it is written to the memory store: its format, the
-      shape and path of its scope, and a scan for secrets. A memory that fails it is refused
-      with the reason format, scope or secret.
+      The check of a memory change before it is written to the memory store and again before it
+      merges: the format, the shape and path of its scope, and a scan for secrets and private
+      details. The runner runs it before the bee pushes, and the plane before the keeper merges
+      or the envoy opens a change. A memory that fails it is refused with the reason format,
+      scope or secret.
     kind: "project"
-    see: ["memory", "memory store"]
-    refs: ["crates/runner/src/memory/check.rs"]
+    see: ["memory", "memory store", "memory change"]
+    refs: ["docs/architecture/job-tools.md#the-memory-layout"]
 
   - term: "credential target"
     definition: >-
@@ -1344,8 +1348,10 @@ terms:
   - term: "approval knob"
     definition: >-
       A named entry under approval in the factory settings that holds exactly an approval mode
-      and a confidence threshold, which built-in call sites read through
-      $setting.approval.<knob> and the keeper's judged landing reads as approval.landing.
+      and a confidence threshold. Built-in call sites read a knob through
+      $setting.approval.<knob>, the keeper's judged landing reads approval.landing, and the
+      runner reads approval.memory itself, whose mode is only shadow or judged and which reads
+      as judged at 25 when absent.
     kind: "project"
     see: ["approval mode", "factory settings"]
     refs: ["docs/architecture/pipelines.md#load-time-parameters"]
@@ -3548,9 +3554,9 @@ terms:
   - term: "login provider"
     aliases: ["provider definition"]
     definition: >-
-      A way of signing in to the control plane, such as github, oidc or token, with its
-      admission rule and session limits, defined under providers in mintswarm.yaml or in the
-      installation document.
+      A way of signing in to the control plane, such as github, oidc, token or proxy, with its
+      admission rule and session limits, defined under providers in mintswarm.yaml or, except
+      for proxy, in the installation document.
     kind: "project"
     see: ["login admission", "session limits", "bootstrap operator", "installation document"]
     refs: ["docs/architecture/authentication.md"]
@@ -5491,3 +5497,67 @@ terms:
     kind: "project"
     see: ["keeper"]
     refs: ["CONTRIBUTING.md#releases", ".github/workflows/release.yml"]
+
+  - term: "App hook config"
+    definition: >-
+      A GitHub App's own webhook configuration, its URL, content type, secret and TLS check,
+      which GitHub serves and changes at /app/hook/config for a request signed with that App's
+      JWT.
+    kind: "domain"
+    see: ["webhook secret", "App role"]
+    refs: ["docs/architecture/authentication.md#forwarding-github-webhooks-to-a-local-plane"]
+
+  - term: "memory change"
+    definition: >-
+      One change proposed to the memory store, touching one path: an add of a new memory file,
+      an edit that gives an existing path a new text, or a remove that deletes an existing path.
+    kind: "project"
+    see: ["memory", "memory store", "memory change branch", "memory change subject"]
+    refs: ["https://github.com/mintswarm/mintswarm/issues/694"]
+
+  - term: "memory change subject"
+    aliases: ["text_sha256"]
+    definition: >-
+      The sha256 of the text a memory change is about: the new text for an add or an edit, and
+      the removed file's text at the base for a remove. With the change's kind and path, it keys
+      the plane's memory assessment records, the memory push guard and the keeper's rule.
+    kind: "project"
+    see: ["memory change"]
+    not: ["subject digest"]
+    refs: ["https://github.com/mintswarm/mintswarm/issues/694"]
+
+  - term: "deadline job"
+    definition: >-
+      The project service job of kind JOB_KIND_INTERACTION_DEADLINE that ends a question set at
+      its stored deadline by taking its recommendations, planned with its not_before at that
+      deadline.
+    kind: "project"
+    see: ["service job", "auto-acceptance", "question set"]
+    refs: ["docs/architecture/job-queue.md"]
+
+  - term: "trusted proxy address"
+    definition: >-
+      An IP address or range from which a proxy login provider accepts its identity header; the
+      header from any other peer is ignored and counts as absent.
+    kind: "domain"
+    see: ["login provider"]
+    refs: ["docs/architecture/authentication.md"]
+
+  - term: "App spec"
+    definition: >-
+      The manifest settings of one App role: its description, permissions, subscribed events and
+      whether it takes user authorisation, from which setup apps builds that role's App
+      manifest.
+    kind: "project"
+    see: ["App role", "manifest flow"]
+    refs: ["crates/config/src/app_manifest.rs"]
+    symbols: ["AppSpec"]
+
+  - term: "native harness memory"
+    definition: >-
+      A harness's own memory of lessons across sessions, kept outside the memory store, such as
+      Claude Code's auto memory or Codex's memories.
+    kind: "project"
+    see: ["harness"]
+    not: ["memory"]
+    refs: ["docs/architecture/harness-adapters.md#the-claude-code-launch"]

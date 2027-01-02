@@ -18,7 +18,7 @@
 #   --again, which refuses already-posted when it does. It never posts twice in one run.
 #   --edit URL, for qa-record only, posts nothing: it edits the keeper's Q&A record at URL on NUMBER in
 #   place, as the keeper, into the render, which adds the decision notes of the data file's `notes`
-#   (Session procedure, step 24). message.py edit refuses not-editable, with nothing written, unless that
+#   (Session procedure, step 25). message.py edit refuses not-editable, with nothing written, unless that
 #   comment is the keeper's, opens with the steer marker and differs from the render only by the added
 #   note lines; an equal text writes nothing and prints URL. A failed or unconfirmed edit exits 2: run the
 #   same command again, which finds the equal text when the edit landed.

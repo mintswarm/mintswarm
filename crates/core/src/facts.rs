@@ -397,6 +397,15 @@ impl PgFacts {
     pub async fn item(&self, key: &ItemKey) -> Result<Vec<Fact>, PgFactsError> {
         let object = self.pool.get().await.map_err(PgFactsError::Pool)?;
         let client = LimitedClient::new(object, self.bounds.statement_limit());
+        Self::item_in(&client, key).await
+    }
+
+    /// [`PgFacts::item`] on `client`, such as the connection of a locked transaction of the job
+    /// queue: it takes no lock, and sees what that transaction sees.
+    pub(crate) async fn item_in(
+        client: &LimitedClient,
+        key: &ItemKey,
+    ) -> Result<Vec<Fact>, PgFactsError> {
         let rows = client.query(ITEM, &[&key.to_string()]).await?;
         let mut facts = Vec::with_capacity(rows.len());
         for row in &rows {

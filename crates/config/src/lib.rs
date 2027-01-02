@@ -75,7 +75,10 @@ mod yaml;
 use std::fmt;
 
 pub use activity::{ActivityMatch, ActivityRule, load_activity_rules};
-pub use app_manifest::{AppSpec, SIGN_IN_EVENTS, SIGN_IN_SPEC, manifest};
+pub use app_manifest::{
+    AppSpec, MAX_APP_NAME, MIN_LOOPBACK_PORT, SIGN_IN_EVENTS, SIGN_IN_SPEC,
+    check_loopback_manifest, check_manifest, loopback_redirect_port, manifest,
+};
 pub use app_roles::{
     UnresolvedRole, missing_repository_settings, role_installation, unresolved_roles,
 };
@@ -135,10 +138,10 @@ pub use record::DEFAULT_MEMORY_BRANCH;
 pub use runner::{DEFAULT_WALL_CLOCK, RunnerConfig, Stage, load_runner_config};
 pub use schema::{
     ApprovalKnob, Component, Crates, DEFAULT_AFFINITY_GRACE, DEFAULT_DEADMISSION_GRACE,
-    DependencyReview, Formatter, GatesSummary, LIB_PACKAGES, Landing, MIN_CONFIDENCE, Mode,
-    PACKAGES, PlanApproval, RepoConfig, ReviewCaps, ReviewClear, RunGate, check_ingest,
-    check_landing, check_plan_approval, check_report, check_review, load_repo_config,
-    load_repo_config_with_roles,
+    DependencyReview, Formatter, GatesSummary, LIB_PACKAGES, Landing, MEMORY_KNOB, MIN_CONFIDENCE,
+    MemoryKnob, MemoryMode, Mode, PACKAGES, PlanApproval, RepoConfig, ReviewCaps, ReviewClear,
+    RunGate, check_ingest, check_landing, check_plan_approval, check_report, check_review,
+    load_repo_config, load_repo_config_with_roles,
 };
 pub use setup::{SetupTrackers, load_project_setup, read_setup_trackers};
 pub use shlex::{SplitError, is_shell_punctuation, shell_words, shlex_split};

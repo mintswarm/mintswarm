@@ -30,7 +30,7 @@ use mintswarm_domain::facts::catalogue::Provenance;
 use mintswarm_domain::facts::{Fact, Item, LogFact, kinds};
 use mintswarm_domain::hosting::Host;
 use mintswarm_domain::ids::{IssueNumber, ProjectId};
-use mintswarm_domain::item_dag::{self as domain_dag, Depth, ItemKey, NodeKind};
+use mintswarm_domain::item_dag::{self as domain_dag, Depth, ItemKey, ItemRow, NodeKind};
 use mintswarm_domain::queue::RetryDecision;
 use mintswarm_domain::tracker::IssueType;
 use mintswarm_proto::job::queue::{AttemptFailure, Job, JobScope};
@@ -41,7 +41,7 @@ use crate::facts::plane::{plane_fact, plane_item_at};
 use crate::item_dag::ItemDag;
 use crate::queue::FailedAttempt;
 use crate::totals::Operational;
-use crate::watch::{AdmissionLookup, ProjectAdmission};
+use crate::watch::{AdmissionLookup, AdmissionSettings, ProjectAdmission};
 
 /// The `error` class of every rate limit, with or without the host's wait.
 pub const RATE_LIMITED_CLASS: &str = "rate_limited";
@@ -111,29 +111,41 @@ impl<D: ItemDag + 'static> FactItems for DagItems<D> {
                     return None;
                 }
             };
-            let row = stored.item.row;
-            if row.depth != Depth::Full {
-                return None;
-            }
-            let kind = match row.kind? {
-                NodeKind::Design => IssueType::Design,
-                NodeKind::Plan => IssueType::Plan,
-                NodeKind::Implementation => IssueType::Implementation,
-                NodeKind::Goal | NodeKind::Idea => return None,
-            };
-            let components = settings.components_of(&row.labels);
-            match plane_item_at(Host::Github, key.repository(), issue, kind, components) {
-                Ok(item) => Some(item),
-                Err(error) => {
-                    tracing::warn!(
-                        job = %job.id.0,
-                        error = %error,
-                        "the job's item has no fact key; it writes no failure facts"
-                    );
-                    None
-                }
-            }
+            node_item(key.repository(), issue, &stored.item.row, &settings)
         })
+    }
+}
+
+/// The fact item of issue `issue` in `repository`, `owner/name`, from its node row `row`, with
+/// the components `settings` read from its labels. A stub row, a row with no kind, a goal and
+/// an idea give none, and so does a key that cannot be made, with a warning.
+pub(crate) fn node_item(
+    repository: &str,
+    issue: IssueNumber,
+    row: &ItemRow,
+    settings: &AdmissionSettings,
+) -> Option<Item> {
+    if row.depth != Depth::Full {
+        return None;
+    }
+    let kind = match row.kind? {
+        NodeKind::Design => IssueType::Design,
+        NodeKind::Plan => IssueType::Plan,
+        NodeKind::Implementation => IssueType::Implementation,
+        NodeKind::Goal | NodeKind::Idea => return None,
+    };
+    let components = settings.components_of(&row.labels);
+    match plane_item_at(Host::Github, repository, issue.clone(), kind, components) {
+        Ok(item) => Some(item),
+        Err(error) => {
+            tracing::warn!(
+                repository,
+                issue = issue.0,
+                error = %error,
+                "the item has no fact key; no fact is written on it"
+            );
+            None
+        }
     }
 }
 

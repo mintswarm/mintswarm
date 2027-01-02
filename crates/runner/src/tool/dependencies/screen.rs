@@ -5,10 +5,11 @@
 //! ```text
 //! mintswarm-runner tool screen plan --plan PATH --root DIR --out FILE
 //! mintswarm-runner tool screen review --dir DIR
+//! mintswarm-runner tool screen packages --record FILE
 //! ```
 //!
-//! The arguments after `plan` or `review` follow [`plan_args`]: each flag once, as `--flag
-//! value`. Any other first word is refused with the usage of both forms. Every request goes
+//! The arguments after `plan`, `review` or `packages` follow [`plan_args`]: each flag once, as
+//! `--flag value`. Any other first word is refused with the usage of every form. Every request goes
 //! through the [`Transport`] it is given, which the binary builds by [`live_transport`]: over
 //! `crates.io`, `index.crates.io`, `registry.npmjs.org` and `api.osv.dev` for `plan`, and over
 //! `api.osv.dev` alone for `review`, which makes no registry request. The typosquat list is the
@@ -43,6 +44,19 @@
 //! single packages, and 2 on bad arguments, a `--root` that is not a directory, an unreadable
 //! plan, a frontmatter that is not usable or holds no footprint, a typosquat list that cannot be
 //! used or a record that cannot be written.
+//!
+//! ## packages
+//!
+//! It reads a plan-mode record, as `plan` writes it, the way the plan floor's dependency-screen
+//! rule reads it ([`parse_screen`]), and prints one JSON object on one line, for the plan
+//! approval package's Package rows: `{"status": "usable", "packages": [...]}`, each package
+//! object as the record holds it, or `{"status": "unusable-record", "reason": "..."}` for a
+//! record that is not UTF-8, not strict JSON or not one the rule reads (another `tool`,
+//! `version` or `mode`, a package without a string `name`, `manifest` or `reason`, a status
+//! other than `screened` or `unscreened`, or disqualifiers that are not unique known values),
+//! both exiting 0. A record that is missing or unreadable exits 2, as bad arguments do, so a
+//! caller tells a failed run apart from a record the rule refuses. It makes no request and
+//! writes nothing.
 //!
 //! ## review
 //!
@@ -81,7 +95,10 @@ use std::io::Write;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use mintswarm_domain::records::Json;
 use mintswarm_rules::exit::{Outcome, Unusable, Verdict};
+use mintswarm_rules::json::{Style, dumps};
+use mintswarm_rules::plan_floor::rules::parse_screen;
 
 use self::plan::{PlanArgs, plan};
 use self::review::{Reviewed, review};
@@ -102,6 +119,9 @@ pub const PLAN_USAGE: &str =
 /// The usage line of the review mode, given with its argument refusals.
 pub const REVIEW_USAGE: &str = "usage: mintswarm-runner tool screen review --dir DIR";
 
+/// The usage line of the packages mode, given with its argument refusals.
+pub const PACKAGES_USAGE: &str = "usage: mintswarm-runner tool screen packages --record FILE";
+
 const PLAN_SPEC: Spec = Spec {
     required: &["--plan", "--root", "--out"],
     optional: &[],
@@ -113,6 +133,13 @@ const REVIEW_SPEC: Spec = Spec {
     required: &["--dir"],
     optional: &[],
     usage: REVIEW_USAGE,
+    issue: false,
+};
+
+const PACKAGES_SPEC: Spec = Spec {
+    required: &["--record"],
+    optional: &[],
+    usage: PACKAGES_USAGE,
     issue: false,
 };
 
@@ -131,7 +158,7 @@ pub fn today() -> u64 {
 
 /// The live transport of the mode `argv` names, `argv` being the arguments after `screen`:
 /// narrowed to `crates.io`, `index.crates.io`, `registry.npmjs.org` and `api.osv.dev` for
-/// `plan`, and to `api.osv.dev` for anything else. When it cannot be built, a transport whose
+/// `plan`, and to `api.osv.dev` for anything else; `packages` never uses it. When it cannot be built, a transport whose
 /// every request fails with that setup error, so every package asked about is recorded
 /// unscreened.
 pub fn live_transport(argv: &[OsString]) -> Box<dyn Transport> {
@@ -148,9 +175,39 @@ pub fn live_transport(argv: &[OsString]) -> Box<dyn Transport> {
     }
 }
 
-/// The usage of both forms, given when the mode is missing or unknown.
+/// The usage of every form, given when the mode is missing or unknown.
 fn usage() -> Unusable {
-    Unusable::new(format!("{PLAN_USAGE}; {REVIEW_USAGE}"))
+    Unusable::new(format!("{PLAN_USAGE}; {REVIEW_USAGE}; {PACKAGES_USAGE}"))
+}
+
+/// The plan-mode screen record at `path` as one JSON object on one line: its `packages` when the
+/// plan floor reads it, else the `unusable-record` status and the reason; an unreadable file is
+/// the error.
+fn packages(path: &Path, shown: &str) -> Result<String, Unusable> {
+    let bytes = std::fs::read(path).map_err(|error| Unusable::new(format!("{shown}: {error}")))?;
+    let status = |name: &str, key: &str, value: Json| {
+        let object = vec![
+            ("status".to_owned(), Json::String(name.to_owned())),
+            (key.to_owned(), value),
+        ];
+        dumps(&Json::Object(object), Style::LINE)
+    };
+    let refused = |why: &str| status("unusable-record", "reason", Json::String(why.to_owned()));
+    let Ok(text) = String::from_utf8(bytes) else {
+        return Ok(refused("it is not UTF-8"));
+    };
+    let Ok(record) = mintswarm_rules::json::read(&text) else {
+        return Ok(refused("the screen record is not strict JSON"));
+    };
+    let packages = match parse_screen(&record) {
+        Ok(packages) => packages,
+        Err(why) => return Ok(refused(why)),
+    };
+    let objects = packages
+        .iter()
+        .map(|package| Json::Object(package.fields.to_vec()))
+        .collect();
+    Ok(status("usable", "packages", Json::Array(objects)))
 }
 
 /// Run the tool with `argv`, the arguments after `screen`, in `cwd`, asking the registries and
@@ -196,6 +253,11 @@ fn execute(
             out: args.required("--out"),
         };
         return plan(&given, cwd, transport, names, today);
+    }
+    if command.as_os_str() == "packages" {
+        let args = plan_args::parse(rest, &PACKAGES_SPEC)?;
+        let given = args.required("--record");
+        return packages(&cwd.join(given), given);
     }
     if command.as_os_str() != "review" {
         return Err(usage());
