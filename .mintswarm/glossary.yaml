@@ -5500,3 +5500,22 @@ terms:
     kind: "domain"
     see: ["webhook secret", "App role"]
     refs: ["docs/architecture/authentication.md#forwarding-github-webhooks-to-a-local-plane"]
+
+  - term: "memory change"
+    definition: >-
+      One change proposed to the memory store, touching one path: an add of a new memory file,
+      an edit that gives an existing path a new text, or a remove that deletes an existing path.
+    kind: "project"
+    see: ["memory", "memory store", "memory change branch", "memory change subject"]
+    refs: ["https://github.com/mintswarm/mintswarm/issues/694"]
+
+  - term: "memory change subject"
+    aliases: ["text_sha256"]
+    definition: >-
+      The sha256 of the text a memory change is about: the new text for an add or an edit, and
+      the removed file's text at the base for a remove. With the change's kind and path, it keys
+      the plane's memory assessment records, the memory push guard and the keeper's rule.
+    kind: "project"
+    see: ["memory change"]
+    not: ["subject digest"]
+    refs: ["https://github.com/mintswarm/mintswarm/issues/694"]
