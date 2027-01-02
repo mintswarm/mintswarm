@@ -19,7 +19,8 @@ use mintswarm_proto::otlp::{self, Origin};
 use serde_json::json;
 
 use super::plane::{
-    PLANE_SERVICE_NAME, PlaneFactError, plane_fact, plane_item, plane_item_for_job, plane_origin,
+    PLANE_SERVICE_NAME, PlaneFactError, one_shot_origin, plane_fact, plane_item,
+    plane_item_for_job, plane_origin,
 };
 
 /// The time every fact of the tests carries, in Unix nanoseconds.
@@ -160,6 +161,21 @@ fn the_origin_is_the_planes() {
     let origin = origin();
     assert_eq!(origin.service_name, PLANE_SERVICE_NAME);
     assert_eq!(origin.host_name, "plane-host");
+}
+
+#[test]
+fn each_one_shot_origin_is_a_writer_instance_of_its_own() {
+    let first = one_shot_origin("tool-host");
+    let second = one_shot_origin("tool-host");
+    let plane = origin();
+    for made in [&first, &second] {
+        assert_eq!(made.service_name, plane.service_name);
+        assert_eq!(made.service_version, plane.service_version);
+        assert_eq!(made.host_name, "tool-host");
+        let id = uuid::Uuid::parse_str(&made.instance_id).expect("a UUID");
+        assert_eq!(id.get_version_num(), 7, "{id}");
+    }
+    assert_ne!(first.instance_id, second.instance_id);
 }
 
 #[test]

@@ -114,9 +114,11 @@ It checks, with no network and no credential:
   failing, through the real `msw_land` and `finish.sh`, the
   job's address and review artefact numbers passed to it) and
   `judged-decomposition.sh`, whose stubbed `mintswarm-server tool file-tickets` call is checked
-  for its arguments, each `fact` line it prints recorded with `tool fact append`, a `partial`
-  exit 3 run again for three rounds in all, and any other exit or a third partial leaving the
-  issue escalated; its package and that of `plan-package.sh` open with the digest line and, from the third line, the
+  for its arguments, `--config` the plane settings among them, with no `link_changed` recorded by
+  the script, a `partial` exit 3 or 5 run again for three rounds in all, exit 5 ending
+  `fact-not-recorded` after a clean round, an exit 4 taken as filed and
+  ending `fact-not-recorded`, any other exit or a third partial leaving the issue escalated, and a
+  missing plane settings file failing before anything is published; its package and that of `plan-package.sh` open with the digest line and, from the third line, the
   binding list built from the stubbed publish helper's binding lines (plan, analysis and
   decision; decomposition and analysis); `judged-decomposition.sh` on a decomposition with a
   duplicate row refuses `related-stop`, posting nothing and recording no fact; and both scripts
@@ -1851,9 +1853,10 @@ msw_stub_save() {
     printf '{"outputs": [{"path": "%s"}]}\n' "$2" >"${2%.md}.result.json"
 }
 # msw_stub_tickets [--head REF] tool file-tickets ARGS...: mintswarm-server's tool, the server
-# binary built at REF: logs `file-tickets ARGS`, prints a ticket line, a fact line on issue 1 and
-# the outcome line of round N (counted in $MSW_STUB/tickets-rounds), and exits with the Nth word of
-# $MSW_STUB_TICKETS (0 when unset or past its end): 3 prints `outcome: partial`.
+# binary built at REF: logs `file-tickets ARGS`, prints a ticket line and the outcome line of round
+# N (counted in $MSW_STUB/tickets-rounds), and no fact line, since the tool stores its facts
+# itself, and exits with the Nth word of $MSW_STUB_TICKETS (0 when unset or past its end): 3
+# and 5 print `outcome: partial`, and 4, a fact not recorded, `outcome: done`.
 msw_stub_tickets() {
     local n code
     if [ "${1:-}" = --head ]; then shift 2; fi
@@ -1865,8 +1868,7 @@ msw_stub_tickets() {
     read -r -a codes <<<"${MSW_STUB_TICKETS:-0}"
     code="${codes[$((n - 1))]:-0}"
     printf 'ticket a #1%s https://example.invalid/issues/1%s filed\n' "$n" "$n"
-    printf 'fact 1 {"kind":"link_changed","round":%s}\n' "$n"
-    if [ "$code" = 3 ]; then echo "outcome: partial"; else echo "outcome: done"; fi
+    if [ "$code" = 3 ] || [ "$code" = 5 ]; then echo "outcome: partial"; else echo "outcome: done"; fi
     return "$code"
 }
 # msw_stub_template template render ARGS...: tool template render. With $MSW_STUB_REAL, that
@@ -5818,16 +5820,23 @@ def test_judged_record_templates_real(tmp: Path):
 
 
 def test_judged_decomposition_facts(tmp: Path):
-    """judged-decomposition.sh files through `mintswarm-server tool file-tickets`, records each `fact`
-    line, runs a partial round again up to three rounds, and escalates any other exit."""
+    """judged-decomposition.sh files through `mintswarm-server tool file-tickets` with `--config` the
+    plane settings, records no `link_changed` fact, which the tool stores itself, runs a partial round
+    again up to three rounds, exit 5 too, which ends the run fact-not-recorded, takes exit 4 as filed with
+    a fact not recorded, escalates any other exit,
+    and fails before anything is published when the plane settings file does not exist."""
     cases = (
-        ("0", 1, 0, None, "filed"),
-        ("3 0", 2, 0, None, "partial, then done"),
-        ("3 3 3", 3, 2, None, "three partial rounds"),
-        ("1", 1, 2, None, "a parent refused"),
-        ("0", 1, 1, "fact-not-recorded", "filed, a link not recorded"),
-    )
-    for n, (codes, rounds, code, refusal, name) in enumerate(cases):
+        ("0", 1, 0, None, {}, "filed"),
+        ("3 0", 2, 0, None, {}, "partial, then done"),
+        ("3 3 3", 3, 2, None, {}, "three partial rounds"),
+        ("1", 1, 2, None, {}, "a parent refused"),
+        ("0", 1, 1, "fact-not-recorded", {"MSW_STUB_FACT_FAIL": "1"}, "filed, the request fact not recorded"),
+        ("4", 1, 1, "fact-not-recorded", {}, "filed, a link fact not recorded by the tool"),
+        ("5 0", 2, 1, "fact-not-recorded", {}, "partial with a link fact lost, then done"),
+        ("5 5 5", 3, 2, None, {}, "three partial rounds with link facts lost"),
+        ("0", 0, 2, None, {"MSW_PLANE_SETTINGS": "/nonexistent/mintswarm.yaml"}, "no plane settings"),
+    )  # fmt: skip
+    for n, (codes, rounds, code, refusal, extra, name) in enumerate(cases):
         sub = tmp / f"case-{n}"
         sub.mkdir()
         repo, job, stub = stubbed(sub)
@@ -5838,23 +5847,20 @@ def test_judged_decomposition_facts(tmp: Path):
         (job / "inputs" / "issue.md").write_text("# x\n")
         assessment = write(sub, "assessment.md", ASSESSMENT)
         script = repo / ".claude" / "skills" / "msw-judged-decomposition" / "judged-decomposition.sh"
-        env = {"MSW_STUB_TICKETS": codes, "MSW_RUST_BIN": show_binary(sub)}
-        if refusal:
-            env["MSW_STUB_FACT_FAIL"] = "1"
+        env = {"MSW_STUB_TICKETS": codes, "MSW_RUST_BIN": show_binary(sub), **extra}
         done, log = stub_run(f'bash "{script}" 1 x "{assessment}"', stub, sub, **env)
         calls = facts(stub)
         base = git(repo, "rev-parse", "HEAD").strip()
         setup = str(repo.resolve() / ".mintswarm" / "dogfood" / "project-setup.yaml")
-        tool = f"file-tickets 1 --repo example/repo --setup {setup} --project-setup {setup} --base {base} "
+        tool = f"file-tickets 1 --repo example/repo --setup {setup} --config {stub / 'plane.yaml'} --base {base} "
         tool += "--record-url https://example.invalid/record --artefact 9"
         ran = [line for line in log.splitlines() if line.startswith("file-tickets ")]
-        appends = [
-            ["append", "--repo", "example/repo", "--base", base, "--issue", "1", "--json",
-             f'{{"kind":"link_changed","round":{r}}}']
-            for r in range(1, rounds + 1)
-        ]  # fmt: skip
-        ok = ran == [tool] * rounds and calls[:rounds] == appends and done.returncode == code
-        if code == 0 or refusal:
+        ok = ran == [tool] * rounds and done.returncode == code
+        ok = ok and not any(call and call[0] == "append" for call in calls)
+        if rounds == 0:
+            missing = "no plane settings at /nonexistent/mintswarm.yaml" in done.stderr
+            ok = ok and missing and calls == [] and (stub / "comments.md").read_text() == ""
+        elif code == 0 or refusal:
             item = [
                 "--repo",
                 "example/repo",
@@ -5865,7 +5871,7 @@ def test_judged_decomposition_facts(tmp: Path):
                 "--stage",
                 "decompose",
             ]
-            want = appends + [
+            want = [
                 ["request"] + item + ["--url", "https://example.invalid/comment", "--time", "2026-12-03T10:00:00Z"],
                 ["decision"] + item + ["--url", "https://example.invalid/record", "--request-url",
                                        "https://example.invalid/comment", "--time", "2026-12-03T11:00:00Z",
@@ -5893,7 +5899,7 @@ def test_judged_decomposition_facts(tmp: Path):
             ok = ok and f"as-keeper msw-state.py verdict set 1 decomp likely-safe --base {base}\n" in log
             ok = ok and f"server release --repo example/repo --project-setup {setup} 1 decomposition\n" in log
         else:
-            ok = ok and calls == appends and "state 1 escalated" in log and "implementing" not in log
+            ok = ok and calls == [] and "state 1 escalated" in log and "implementing" not in log
         if refusal:
             ok = ok and refused(done) == refusal
         check(f"judged-decomposition {name}", ok,
