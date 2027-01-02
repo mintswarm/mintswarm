@@ -46,7 +46,7 @@ use mintswarm_server::setup_memories;
 use mintswarm_server::setup_ownership;
 use mintswarm_server::state_sync;
 use mintswarm_server::token;
-use mintswarm_server::tool::{close_issue, file_tickets, settle_threads};
+use mintswarm_server::tool::{close_issue, file_tickets, settle_threads, tag_release};
 use mintswarm_server::webhooks::{
     self, DEFAULT_IN_FLIGHT, DEFAULT_QUEUED, DEFAULT_READ_TIMEOUT, DEFAULT_SECRET_ENV, DeliveryLog,
     Limits, PATH, Receiver, SecretSource, Stopped,
@@ -406,6 +406,44 @@ enum ToolAction {
     /// reaching GitHub or answered by it, 2 for a bad argument, keeper or bee config, or a refusal
     /// before GitHub is reached
     SettleThreads(SettleThreadsArgs),
+    /// Tag release TAG (vX.Y.Z or vX.Y.Z-PRE) as the keeper, with the config MSW_KEEPER_CONFIG
+    /// names, on the keeper's Q&A record at --record-url, a keeper steer comment of --repo that
+    /// records the maintainer's request: the annotated tag, its message the tag's name, on
+    /// --commit, a commit of the work branch --setup gives for --repo whose root Cargo.toml has
+    /// the workspace version TAG names. A tag that exists is refused. Only once every check holds
+    /// are the tag object and its ref created, which starts the release workflow, and a keyed
+    /// keeper note citing the record, the tag object and the commit posted on --issue; `tagged:
+    /// TAG on SHA`, `tag: OBJECT` and `comment: URL` are printed. Exit 0 when tagged, 1 for a
+    /// refusal (one `refused:` line), a failure reaching GitHub or a note that failed after the
+    /// tag was made, 2 for a bad argument, setup or keeper config, or a refusal before GitHub is
+    /// reached
+    TagRelease(TagReleaseArgs),
+}
+
+/// The `tool tag-release` options.
+#[derive(Debug, Args)]
+struct TagReleaseArgs {
+    /// The tag to create, vX.Y.Z or vX.Y.Z-PRE
+    #[arg(value_name = "TAG")]
+    tag: String,
+    /// The commit to tag, a full commit id of the work branch
+    #[arg(long, value_name = "SHA")]
+    commit: String,
+    /// The issue the keyed result note is posted on, such as the release's version issue
+    #[arg(long, value_name = "N", value_parser = RangedU64ValueParser::<u64>::new().range(1..))]
+    issue: u64,
+    /// The repository to tag
+    #[arg(long, value_name = "OWNER/NAME")]
+    repo: String,
+    /// The project setup file the repository's work branch is read from
+    #[arg(long, value_name = "FILE")]
+    setup: PathBuf,
+    /// The keeper's Q&A record of the maintainer's request,
+    /// https://github.com/OWNER/NAME/issues/M#issuecomment-ID or …/pull/M#issuecomment-ID
+    #[arg(long, value_name = "URL")]
+    record_url: String,
+    #[command(flatten)]
+    records: RecordArgs,
 }
 
 /// The `tool close-issue` options.
@@ -1695,6 +1733,9 @@ fn main() -> ExitCode {
         Command::Tool(ToolArgs {
             action: ToolAction::SettleThreads(args),
         }) => run_settle_threads(args),
+        Command::Tool(ToolArgs {
+            action: ToolAction::TagRelease(args),
+        }) => run_tag_release(args),
     }
 }
 
@@ -1793,6 +1834,38 @@ fn run_close_issue(args: CloseIssueArgs) -> ExitCode {
         tools: Tools::default(),
     };
     let code = runtime.block_on(close_issue::run(
+        &request,
+        &source,
+        |name| std::env::var_os(name),
+        KeyStoreEnv::from_process(),
+        &mut std::io::stdout().lock(),
+        &mut std::io::stderr(),
+    ));
+    ExitCode::from(code)
+}
+
+/// Runs `tool tag-release` against GitHub's API with the process's environment: exit 0, 1 or 2
+/// as the subcommand's help says.
+fn run_tag_release(args: TagReleaseArgs) -> ExitCode {
+    let Ok(runtime) = runtime() else {
+        eprintln!("mintswarm-server tool tag-release: cannot start the runtime");
+        return ExitCode::from(tag_release::REFUSED);
+    };
+    let request = tag_release::Request {
+        tag: args.tag,
+        commit: args.commit,
+        issue: args.issue,
+        repo: args.repo,
+        setup: args.setup,
+        record_url: args.record_url,
+        records: args.records,
+    };
+    let source = MintSource {
+        api_base: GITHUB_API.to_owned(),
+        retry: RetryPolicy::default(),
+        tools: Tools::default(),
+    };
+    let code = runtime.block_on(tag_release::run(
         &request,
         &source,
         |name| std::env::var_os(name),

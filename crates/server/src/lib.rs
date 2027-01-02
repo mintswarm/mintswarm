@@ -51,8 +51,9 @@
 //! runs the plane's jobs and built-ins for one subject, as the keeper
 //! where they write: `tool file-tickets` files an approved decomposition's children, `tool
 //! land`, through [`land`], lands a pull request through the keeper's land operation, `tool
-//! close-issue` closes an issue a merged pull request delivered or another issue replaced, and
-//! `tool settle-threads` resolves a pull request's settled review threads before approval is asked.
+//! close-issue` closes an issue a merged pull request delivered or another issue replaced, `tool
+//! settle-threads` resolves a pull request's settled review threads before approval is asked, and
+//! `tool tag-release` tags a release on a commit of the work branch.
 //! Every subcommand writes the warnings raised while it runs to stderr, through
 //! [`mintswarm_domain::process_log`]. [`build_commit`] checks the build commit the binary was
 //! built from, which [`BUILD_COMMIT`] holds and [`VERSION`], the version output, shows.

@@ -211,8 +211,9 @@ impl Permissions {
 /// token client in the control plane: the reads, the record and comment writes, the issue
 /// fields and statuses, the merge, pull request and review writes, the check runs, the labels,
 /// the settings-branch write of #630's settings-change flow, the team member read of the
-/// review request jobs, and the project probe's repository, label and issue-type reads.
-const PLANE_CLIENTS: [fn() -> Permissions; 15] = [
+/// review request jobs, the project probe's repository, label and issue-type reads, and the
+/// keeper's release tag write.
+const PLANE_CLIENTS: [fn() -> Permissions; 16] = [
     crate::reads::GitHubReads::permissions,
     crate::reads::GitHubReads::team_permissions,
     crate::reads::GitHubReads::project_permissions,
@@ -228,6 +229,7 @@ const PLANE_CLIENTS: [fn() -> Permissions; 15] = [
     crate::check_runs::CheckRunWrites::permissions,
     crate::labels::LabelWrites::permissions,
     crate::admin::SettingsWrites::permissions,
+    crate::git_data::GitDataWrites::permissions,
 ];
 
 /// The plane permission set: the union of the permissions of every client the plane's

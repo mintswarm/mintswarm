@@ -25,7 +25,6 @@ use std::ffi::OsString;
 use std::io::Write;
 use std::path::PathBuf;
 
-use mintswarm_config::load_project_setup;
 use mintswarm_core::keeper::close_issue::{
     CloseError, Closing, Outcome, Request as CloseRequest, close_issue, record_comment,
 };
@@ -33,14 +32,13 @@ use mintswarm_core::keeper::land::KeeperTrackerError;
 use mintswarm_core::mint::MintSource;
 use mintswarm_core::tracker::github::GitHubTrackerError;
 use mintswarm_domain::ids::{IssueNumber, PrNumber};
-use mintswarm_domain::project::ProjectRecordError;
 use mintswarm_domain::tracker::CloseReason;
-use mintswarm_domain::vcs::BranchName;
 use mintswarm_github::{KeyStoreEnv, KeyStoreError};
 
 use crate::land::token_before_request;
 use crate::records::{HandleError, RecordArgs, RecordError};
 use crate::token::{error_line, split_repo};
+use crate::tool::{WorkBranchError, work_branch};
 
 /// The exit code of a bad argument, an unusable setup or a refusal before GitHub is reached.
 pub const REFUSED: u8 = 2;
@@ -83,26 +81,8 @@ enum CommandError {
          https://github.com/{repo}/pull/M#issuecomment-ID, not '{url}'"
     )]
     RecordUrl { repo: String, url: String },
-    #[error("cannot read the project setup {}", path.display())]
-    ReadSetup {
-        path: PathBuf,
-        #[source]
-        source: std::io::Error,
-    },
-    #[error("the project setup {}", path.display())]
-    LoadSetup {
-        path: PathBuf,
-        #[source]
-        source: mintswarm_config::Error,
-    },
-    #[error("the project setup {}", path.display())]
-    Record {
-        path: PathBuf,
-        #[source]
-        source: ProjectRecordError,
-    },
-    #[error("the project setup {} names no repository {repo}", path.display())]
-    NoRepository { path: PathBuf, repo: String },
+    #[error(transparent)]
+    WorkBranch(#[from] WorkBranchError),
     #[error(transparent)]
     Records(#[from] RecordError),
     #[error(transparent)]
@@ -204,7 +184,7 @@ async fn act(
             url: request.record_url.clone(),
         }
     })?;
-    let work_branch = work_branch(request)?;
+    let work_branch = work_branch(&request.setup, &request.repo)?;
     let keeper = request
         .records
         .keeper_issue_tracker(owner, name, source, lookup, key_env)
@@ -220,34 +200,6 @@ async fn act(
         keeper: &keeper.keeper,
     };
     Ok(close_issue(&keeper.tracker, &close).await?)
-}
-
-/// The work branch of `--repo` in the setup file, the repository compared ignoring ASCII case.
-fn work_branch(request: &Request) -> Result<BranchName, CommandError> {
-    let path = &request.setup;
-    let text = std::fs::read_to_string(path).map_err(|source| CommandError::ReadSetup {
-        path: path.clone(),
-        source,
-    })?;
-    let record = load_project_setup(&text)
-        .map_err(|source| CommandError::LoadSetup {
-            path: path.clone(),
-            source,
-        })?
-        .into_record()
-        .map_err(|source| CommandError::Record {
-            path: path.clone(),
-            source,
-        })?;
-    record
-        .repositories()
-        .iter()
-        .find(|repository| repository.repository.eq_ignore_ascii_case(&request.repo))
-        .map(|repository| repository.setup.work_branch.clone())
-        .ok_or_else(|| CommandError::NoRepository {
-            path: path.clone(),
-            repo: request.repo.clone(),
-        })
 }
 
 #[cfg(test)]

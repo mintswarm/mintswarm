@@ -1,7 +1,9 @@
 //! Reading a branch's ref and creating an orphan branch against a scripted local server: an
 //! absent branch as `None`, the commit on the empty tree with no parents and its ref, an
 //! ambiguous ref create answered by reading the ref back, refusals as error classes, names
-//! checked before any request, and the token's permissions.
+//! checked before any request, and the token's permissions. Reading a release tag, absent,
+//! lightweight or annotated and peeled to its commit, and creating an annotated one: the tag
+//! object with no tagger, then its ref, a lost answer on the ref settled by reading it back.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
 
@@ -11,6 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mintswarm_domain::ids::RevId;
+use mintswarm_domain::release::{ReleaseTag, TaggedCommit};
 use mintswarm_domain::vcs::BranchName;
 use mintswarm_github::{
     Clock, ContentLimiter, EMPTY_TREE, GitDataError, GitDataWrites, Permissions, PullWriteError,
@@ -261,4 +264,162 @@ async fn an_invalid_branch_sends_nothing() {
         .await;
     assert_eq!(created, Err(GitDataError::InvalidBranch));
     assert!(responder.requests().is_empty());
+}
+
+const TAG: &str = "v0.1.0-rc.3";
+const TAG_OBJECT: &str = "7777777777777777777777777777777777777777";
+
+fn tag() -> ReleaseTag {
+    ReleaseTag::parse(TAG).unwrap()
+}
+
+/// GitHub's reply to a tag ref read or create, pointing `refs/tags/{TAG}` at the `kind` object
+/// `sha`.
+fn tag_ref_reply(kind: &str, sha: &str) -> String {
+    serde_json::json!({
+        "ref": format!("refs/tags/{TAG}"),
+        "node_id": "REF_kwDOAAAB9bFyZWZzL3RhZ3M",
+        "url": format!("https://api.github.com/repos/acme/widgets/git/refs/tags/{TAG}"),
+        "object": {
+            "type": kind,
+            "sha": sha,
+            "url": format!("https://api.github.com/repos/acme/widgets/git/{kind}s/{sha}"),
+        },
+    })
+    .to_string()
+}
+
+/// GitHub's reply to a tag object read or create: the annotated tag on the `kind` object `sha`.
+fn tag_object_reply(kind: &str, sha: &str) -> String {
+    serde_json::json!({
+        "node_id": "TAG_kwDOAAAB9doAKDc3Nzc",
+        "sha": TAG_OBJECT,
+        "url": format!("https://api.github.com/repos/acme/widgets/git/tags/{TAG_OBJECT}"),
+        "tag": TAG,
+        "message": TAG,
+        "tagger": { "name": "keeper[bot]", "email": "1+keeper[bot]@users.noreply.github.com", "date": "2027-01-02T10:00:00Z" },
+        "object": {
+            "type": kind,
+            "sha": sha,
+            "url": format!("https://api.github.com/repos/acme/widgets/git/{kind}s/{sha}"),
+        },
+        "verification": { "verified": false, "reason": "unsigned", "signature": null, "payload": null },
+    })
+    .to_string()
+}
+
+#[tokio::test]
+async fn reads_an_absent_a_lightweight_and_an_annotated_tag() {
+    let responder = Responder::start().await;
+    responder.reply(404, NOT_FOUND);
+    responder.reply(200, tag_ref_reply("commit", COMMIT));
+    responder.reply(200, tag_ref_reply("tag", TAG_OBJECT));
+    responder.reply(200, tag_object_reply("commit", COMMIT));
+    let reads = client(&responder);
+    assert_eq!(reads.read_tag(&token(), &tag()).await, Ok(None));
+    assert_eq!(
+        reads.read_tag(&token(), &tag()).await,
+        Ok(Some(TaggedCommit {
+            commit: RevId(COMMIT.to_owned()),
+            tag_object: None,
+        }))
+    );
+    assert_eq!(
+        reads.read_tag(&token(), &tag()).await,
+        Ok(Some(TaggedCommit {
+            commit: RevId(COMMIT.to_owned()),
+            tag_object: Some(RevId(TAG_OBJECT.to_owned())),
+        }))
+    );
+    let requests = responder.requests();
+    assert_eq!(requests.len(), 4);
+    for request in &requests[..3] {
+        assert_eq!(request.method, "GET");
+        assert_eq!(
+            request.path,
+            format!("/repos/acme/widgets/git/ref/tags/{TAG}")
+        );
+    }
+    assert_eq!(
+        requests[3].path,
+        format!("/repos/acme/widgets/git/tags/{TAG_OBJECT}")
+    );
+}
+
+#[tokio::test]
+async fn a_tag_of_another_shape_is_unexpected() {
+    let responder = Responder::start().await;
+    responder.reply(200, tag_ref_reply("tree", COMMIT));
+    responder.reply(200, tag_ref_reply("tag", TAG_OBJECT));
+    responder.reply(200, tag_object_reply("tag", OTHER));
+    let reads = client(&responder);
+    for _ in 0..2 {
+        let read = reads.read_tag(&token(), &tag()).await;
+        assert!(
+            matches!(read, Err(GitDataError::Read(ReadError::Unexpected { .. }))),
+            "{read:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn creates_the_tag_object_with_no_tagger_then_its_ref() {
+    let responder = Responder::start().await;
+    responder.reply(201, tag_object_reply("commit", COMMIT));
+    responder.reply(201, tag_ref_reply("tag", TAG_OBJECT));
+    let created = client(&responder)
+        .create_annotated_tag(&token(), &tag(), &RevId(COMMIT.to_owned()), TAG)
+        .await;
+    assert_eq!(created, Ok(RevId(TAG_OBJECT.to_owned())));
+    let requests = responder.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].method, "POST");
+    assert_eq!(requests[0].path, "/repos/acme/widgets/git/tags");
+    assert_eq!(
+        body(&requests[0]),
+        serde_json::json!({"tag": TAG, "message": TAG, "object": COMMIT, "type": "commit"})
+    );
+    assert_eq!(requests[1].method, "POST");
+    assert_eq!(requests[1].path, "/repos/acme/widgets/git/refs");
+    assert_eq!(
+        body(&requests[1]),
+        serde_json::json!({"ref": format!("refs/tags/{TAG}"), "sha": TAG_OBJECT})
+    );
+}
+
+#[tokio::test]
+async fn a_502_on_the_tag_ref_is_found_landed_by_reading_the_ref_back() {
+    let responder = Responder::start().await;
+    responder.reply(201, tag_object_reply("commit", COMMIT));
+    responder.reply(502, r#"{"message":"Bad Gateway"}"#);
+    responder.reply(200, tag_ref_reply("tag", TAG_OBJECT));
+    let created = client(&responder)
+        .create_annotated_tag(&token(), &tag(), &RevId(COMMIT.to_owned()), TAG)
+        .await;
+    assert_eq!(created, Ok(RevId(TAG_OBJECT.to_owned())));
+    let requests = responder.requests();
+    assert_eq!(count(&requests, "POST"), 2);
+    assert_eq!(requests[2].method, "GET");
+    assert_eq!(
+        requests[2].path,
+        format!("/repos/acme/widgets/git/ref/tags/{TAG}")
+    );
+}
+
+#[tokio::test]
+async fn an_existing_tag_ref_is_unprocessable() {
+    let responder = Responder::start().await;
+    responder.reply(201, tag_object_reply("commit", COMMIT));
+    responder.reply(422, REF_EXISTS);
+    let created = client(&responder)
+        .create_annotated_tag(&token(), &tag(), &RevId(COMMIT.to_owned()), TAG)
+        .await;
+    assert!(
+        matches!(
+            created,
+            Err(GitDataError::Write(PullWriteError::Unprocessable { .. }))
+        ),
+        "{created:?}"
+    );
+    assert_eq!(responder.requests().len(), 2);
 }
