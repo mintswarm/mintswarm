@@ -121,6 +121,8 @@
 //! pipeline name rule, holds exactly `mode`, one of the four approval modes, and `threshold`, an
 //! integer from 0 to 100, which a `check_verdict` call site's `$setting.<path>` names, and which
 //! [`RepoConfig::approval_knob`] gives typed; the keeper's judged landing reads `approval.landing`.
+//! The knob named `memory`, `approval.memory`, takes only `shadow` or `judged` as its mode, and
+//! [`RepoConfig::memory_knob`] gives it typed, judged at 25 when absent.
 //!
 //! Five section checks are public on their own, [`check_ingest`], [`check_plan_approval`],
 //! [`check_landing`], [`check_review`] and [`check_report`]. Each takes the whole config value
@@ -136,7 +138,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-pub use mintswarm_domain::records::{Mode, ReviewCaps, ReviewClear};
+pub use mintswarm_domain::records::{MemoryMode, Mode, ReviewCaps, ReviewClear};
 
 use mintswarm_domain::component_label::{ComponentLabels, Error as ComponentLabelError};
 use mintswarm_domain::field::{
@@ -223,6 +225,27 @@ pub struct ApprovalKnob {
     pub threshold: u64,
 }
 
+/// The knob name the memory pipeline's `approval.memory` has, whose mode is a [`MemoryMode`].
+pub const MEMORY_KNOB: &str = "memory";
+
+/// `approval.memory`, the memory pipeline's knob, which the runner reads itself: a memory mode
+/// and a confidence threshold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryKnob {
+    /// `mode`, `shadow` or `judged`.
+    pub mode: MemoryMode,
+    /// `threshold`, from 0 to 100.
+    pub threshold: u64,
+}
+
+impl MemoryKnob {
+    /// The knob an absent `approval.memory` reads as, design §15's default: judged at 25.
+    pub const DEFAULT: MemoryKnob = MemoryKnob {
+        mode: MemoryMode::Judged,
+        threshold: 25,
+    };
+}
+
 /// One `pipeline.gates.format` entry: a formatter and the paths it formats.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Formatter {
@@ -302,6 +325,7 @@ pub struct RepoConfig {
     tenets: Settings,
     components: BTreeMap<String, Component>,
     approval: BTreeMap<String, ApprovalKnob>,
+    memory: MemoryKnob,
 }
 
 /// One entry of `components`: the paths it owns and the profile its tenets are selected by.
@@ -515,7 +539,7 @@ impl RepoConfig {
         let activity_rules = check_metrics(top.get("metrics"), &root.key("metrics"))?;
         let cla = check_contributions(top.get("contributions"), &root.key("contributions"))?;
         let tenets = check_tenets(top.get("tenets"), &root.key("tenets"))?;
-        let approval = check_approval(top.get("approval"), &root.key("approval"))?;
+        let (approval, memory) = check_approval(top.get("approval"), &root.key("approval"))?;
 
         Ok(RepoConfig {
             value,
@@ -545,6 +569,7 @@ impl RepoConfig {
             tenets,
             components,
             approval,
+            memory: memory.unwrap_or(MemoryKnob::DEFAULT),
         })
     }
 
@@ -600,6 +625,12 @@ impl RepoConfig {
     /// The knob `approval.<name>`; `None` when `approval` does not name it.
     pub fn approval_knob(&self, name: &str) -> Option<ApprovalKnob> {
         self.approval.get(name).copied()
+    }
+
+    /// `approval.memory`, which the runner reads at a settings commit; an absent knob reads as
+    /// [`MemoryKnob::DEFAULT`], `{ mode: judged, threshold: 25 }`.
+    pub fn memory_knob(&self) -> MemoryKnob {
+        self.memory
     }
 
     /// `pipeline.review.dependencies`, `off` when absent.
@@ -1915,15 +1946,33 @@ fn mode(value: Option<&Value>, path: &Path) -> Result<Mode, Error> {
     ))
 }
 
+/// A memory mode, one of [`MemoryMode::ALL`]'s names.
+fn memory_mode(value: Option<&Value>, path: &Path) -> Result<MemoryMode, Error> {
+    let name = value.and_then(Value::as_str);
+    if let Some(mode) =
+        name.and_then(|name| MemoryMode::ALL.into_iter().find(|mode| mode.name() == name))
+    {
+        return Ok(mode);
+    }
+    let names = MemoryMode::ALL.map(MemoryMode::name).join(", ");
+    let found = value.map_or_else(|| "absent".to_owned(), Value::to_string);
+    Err(Error::schema(
+        path,
+        format!("must be one of {names}, not {found}"),
+    ))
+}
+
 /// `approval`, absent or null reading as empty: each knob, named by the pipeline name rule,
-/// holds exactly `mode`, an approval mode, and `threshold`, an integer from 0 to 100.
+/// holds exactly `mode`, an approval mode, and `threshold`, an integer from 0 to 100; the knob
+/// [`MEMORY_KNOB`]'s mode is a memory mode, and it is returned typed as well.
 fn check_approval(
     value: Option<&Value>,
     path: &Path,
-) -> Result<BTreeMap<String, ApprovalKnob>, Error> {
+) -> Result<(BTreeMap<String, ApprovalKnob>, Option<MemoryKnob>), Error> {
     let mut checked = BTreeMap::new();
+    let mut memory = None;
     let knobs = match value {
-        None | Some(Value::Null) => return Ok(checked),
+        None | Some(Value::Null) => return Ok((checked, memory)),
         Some(value) => mapping(value, path)?,
     };
     for (knob, entry) in knobs {
@@ -1933,15 +1982,27 @@ fn check_approval(
         }
         let entry = mapping(entry, &knob_path)?;
         known(entry, &knob_path, &["mode", "threshold"])?;
-        let mode = mode(entry.get("mode"), &knob_path.key("mode"))?;
+        let mode_path = knob_path.key("mode");
+        let memory_mode = if knob == MEMORY_KNOB {
+            Some(memory_mode(entry.get("mode"), &mode_path)?)
+        } else {
+            None
+        };
+        let mode = match memory_mode {
+            Some(memory_mode) => Mode::from(memory_mode),
+            None => mode(entry.get("mode"), &mode_path)?,
+        };
         let threshold_path = knob_path.key("threshold");
         let threshold = entry
             .get("threshold")
             .ok_or_else(|| Error::schema(&threshold_path, "is missing"))?;
         let threshold = bounded(threshold, &threshold_path, 0, Some(100))?;
         checked.insert(knob.clone(), ApprovalKnob { mode, threshold });
+        if let Some(mode) = memory_mode {
+            memory = Some(MemoryKnob { mode, threshold });
+        }
     }
-    Ok(checked)
+    Ok((checked, memory))
 }
 
 /// A list of distinct non-empty strings, absent or null reading as empty.

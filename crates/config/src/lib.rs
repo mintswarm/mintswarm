@@ -135,10 +135,10 @@ pub use record::DEFAULT_MEMORY_BRANCH;
 pub use runner::{DEFAULT_WALL_CLOCK, RunnerConfig, Stage, load_runner_config};
 pub use schema::{
     ApprovalKnob, Component, Crates, DEFAULT_AFFINITY_GRACE, DEFAULT_DEADMISSION_GRACE,
-    DependencyReview, Formatter, GatesSummary, LIB_PACKAGES, Landing, MIN_CONFIDENCE, Mode,
-    PACKAGES, PlanApproval, RepoConfig, ReviewCaps, ReviewClear, RunGate, check_ingest,
-    check_landing, check_plan_approval, check_report, check_review, load_repo_config,
-    load_repo_config_with_roles,
+    DependencyReview, Formatter, GatesSummary, LIB_PACKAGES, Landing, MEMORY_KNOB, MIN_CONFIDENCE,
+    MemoryKnob, MemoryMode, Mode, PACKAGES, PlanApproval, RepoConfig, ReviewCaps, ReviewClear,
+    RunGate, check_ingest, check_landing, check_plan_approval, check_report, check_review,
+    load_repo_config, load_repo_config_with_roles,
 };
 pub use setup::{SetupTrackers, load_project_setup, read_setup_trackers};
 pub use shlex::{SplitError, is_shell_punctuation, shell_words, shlex_split};
