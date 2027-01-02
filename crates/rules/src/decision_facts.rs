@@ -24,7 +24,11 @@
 //! - **Latest** is the greatest fact time, the later fact in the order given winning a tie
 //!   ([`latest`]).
 //!
-//! Every fact is `live`, from the source the caller gives ([`provenance`]).
+//! Every fact [`decision`] builds is `live`, from the source the caller gives ([`provenance`]).
+//! [`decision_with`] builds the same facts with the provenance of a [`DecisionOrigin`]: the fact
+//! backfill's is `reconstructed`, and when the trail does not show who decided, the actor's id
+//! is left out and the gap [`ACTOR_UNKNOWN`] follows the run and request gaps. Neither changes a
+//! fact or span id.
 
 use mintswarm_domain::facts::catalogue::{
     self, Actor, ActorKind, Decision, DecisionKind, DecisionVerdict, DecisionWhere, Judge,
@@ -38,6 +42,9 @@ pub const RUN_UNRECORDED: &str = "run_unrecorded";
 
 /// The gap of a decision whose request was not recorded.
 pub const REQUEST_UNRECORDED: &str = "request_unrecorded";
+
+/// The gap of a decision whose actor the record it was read from does not show.
+pub const ACTOR_UNKNOWN: &str = "decision_actor_unknown";
 
 /// The prefix of a placeholder run's `local` part.
 pub const PLACEHOLDER_PREFIX: &str = "unrecorded-";
@@ -72,8 +79,31 @@ impl std::error::Error for DecisionError {}
 
 /// The provenance of every decision fact: `live`, from `source`, with `gaps` when there are any.
 pub fn provenance(source: ProvenanceSource, gaps: Vec<String>) -> Provenance {
-    Provenance {
+    provenance_of(ProvenanceKind::Live, source, gaps)
+}
+
+/// Where a decision's facts come from: their provenance kind, and whether the actor is known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DecisionOrigin {
+    /// `live` for a writer at the time of the decision, `reconstructed` for the backfill.
+    pub kind: ProvenanceKind,
+    /// Whether the record shows who decided; when it does not, the actor's id is left out and
+    /// the decision carries the gap [`ACTOR_UNKNOWN`].
+    pub actor_known: bool,
+}
+
+impl DecisionOrigin {
+    /// A live writer's, which knows its actor: what [`decision`] builds with.
+    pub const LIVE: DecisionOrigin = DecisionOrigin {
         kind: ProvenanceKind::Live,
+        actor_known: true,
+    };
+}
+
+/// The provenance of kind `kind`, from `source`, with `gaps` when there are any.
+fn provenance_of(kind: ProvenanceKind, source: ProvenanceSource, gaps: Vec<String>) -> Provenance {
+    Provenance {
+        kind,
         source,
         gaps: (!gaps.is_empty()).then_some(gaps),
     }
@@ -299,6 +329,21 @@ pub struct DecisionInput<'a> {
 /// [`DecisionError::BeforeRequest`] when the decision's time is before its request's, and
 /// [`DecisionError::NoItem`] when there is no request, no item is given and `facts` is empty.
 pub fn decision(facts: &[Fact], input: &DecisionInput<'_>) -> Result<Vec<Fact>, DecisionError> {
+    decision_with(facts, input, &DecisionOrigin::LIVE)
+}
+
+/// [`decision`] with the provenance of `origin`: every fact is of `origin.kind` from
+/// `input.source`, and with an unknown actor the `decision_taken` has no actor id and the gap
+/// [`ACTOR_UNKNOWN`] after the run and request gaps. The fact and span ids are [`decision`]'s.
+///
+/// # Errors
+///
+/// As [`decision`].
+pub fn decision_with(
+    facts: &[Fact],
+    input: &DecisionInput<'_>,
+    origin: &DecisionOrigin,
+) -> Result<Vec<Fact>, DecisionError> {
     let request = requested(facts, input.kind, input.request_url);
     if let Some(request) = &request
         && input.time < request.time
@@ -308,7 +353,7 @@ pub fn decision(facts: &[Fact], input: &DecisionInput<'_>) -> Result<Vec<Fact>, 
         });
     }
     let confidence_fact = confidence_fact(facts, input.kind);
-    let (item, run, gaps, required) = match &request {
+    let (item, run, mut gaps, required) = match &request {
         Some(request) => (
             input.item.cloned().unwrap_or_else(|| request.item.clone()),
             request.run.clone(),
@@ -322,15 +367,18 @@ pub fn decision(facts: &[Fact], input: &DecisionInput<'_>) -> Result<Vec<Fact>, 
             (item, run, gaps, true)
         }
     };
+    if !origin.actor_known {
+        gaps.push(ACTOR_UNKNOWN.to_owned());
+    }
     let taken = Fact::DecisionTaken(LogFact {
         item: item.clone(),
         time: input.time,
         concerns: Some(run),
         attributes: kinds::DecisionTaken {
-            provenance: provenance(input.source, gaps),
+            provenance: provenance_of(origin.kind, input.source, gaps),
             actor: Actor {
                 kind: input.actor_kind,
-                id: Some(input.actor.clone()),
+                id: origin.actor_known.then(|| input.actor.clone()),
             },
             decision: Decision {
                 kind: input.kind,
@@ -361,7 +409,7 @@ pub fn decision(facts: &[Fact], input: &DecisionInput<'_>) -> Result<Vec<Fact>, 
             },
             links: Vec::new(),
             attributes: kinds::Wait {
-                provenance: provenance(input.source, Vec::new()),
+                provenance: provenance_of(origin.kind, input.source, Vec::new()),
                 wait: catalogue::Wait {
                     kind: WaitKind::Human,
                 },

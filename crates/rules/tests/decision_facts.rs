@@ -5,14 +5,14 @@
 
 use mintswarm_domain::facts::catalogue::{
     ActorKind, Band, Decision, DecisionKind, DecisionVerdict, DecisionWhere, Harness, Judge,
-    ProvenanceSource, Run, Stage, Trigger, WaitKind,
+    ProvenanceKind, ProvenanceSource, Run, Stage, Trigger, WaitKind,
 };
 use mintswarm_domain::facts::ids::SpanKind;
 use mintswarm_domain::facts::{Fact, Item, LogFact, SpanRef, kinds};
 use mintswarm_domain::tracker::IssueType;
 use mintswarm_rules::decision_facts::{
-    self, DecisionError, DecisionInput, REQUEST_UNRECORDED, RUN_UNRECORDED, RequestInput,
-    placeholder, provenance,
+    self, ACTOR_UNKNOWN, DecisionError, DecisionInput, DecisionOrigin, REQUEST_UNRECORDED,
+    RUN_UNRECORDED, RequestInput, placeholder, provenance,
 };
 
 const SECOND: u64 = 1_000_000_000;
@@ -348,5 +348,98 @@ fn a_request_attaches_to_the_latest_started_run_and_opens_its_wait() {
     assert_eq!(
         decision_facts::request(&[], &request_input(ProvenanceSource::Tool, None)),
         Err(DecisionError::NoItem)
+    );
+}
+
+/// A reconstructed origin, with the actor known or not.
+fn reconstructed(actor_known: bool) -> DecisionOrigin {
+    DecisionOrigin {
+        kind: ProvenanceKind::Reconstructed,
+        actor_known,
+    }
+}
+
+#[test]
+fn a_reconstructed_decision_shares_the_live_ids_and_differs_only_in_provenance_and_actor() {
+    let facts = [
+        started(Stage::Landing, "landing-1", T0),
+        request("landing-1", T0 + SECOND),
+    ];
+    let at = T0 + 2 * SECOND;
+    let live = decision_facts::decision(&facts, &input(ProvenanceSource::Plane, None, at)).unwrap();
+    let backfilled = decision_facts::decision_with(
+        &facts,
+        &input(ProvenanceSource::Github, None, at),
+        &reconstructed(false),
+    )
+    .unwrap();
+    assert_eq!(live.len(), 2, "the decision and its wait span");
+    assert_eq!(ids(&live), ids(&backfilled));
+    for fact in &backfilled {
+        let provenance = match fact {
+            Fact::DecisionTaken(log) => &log.attributes.provenance,
+            Fact::Wait(span) => &span.attributes.provenance,
+            other => panic!("unexpected fact {other:?}"),
+        };
+        assert_eq!(provenance.kind, ProvenanceKind::Reconstructed);
+        assert_eq!(provenance.source, ProvenanceSource::Github);
+    }
+    let (live, backfilled) = (taken(&live), taken(&backfilled));
+    assert_eq!(live.attributes.actor.id.as_deref(), Some("zmij"));
+    assert_eq!(backfilled.attributes.actor.id, None);
+    assert_eq!(backfilled.attributes.actor.kind, ActorKind::Human);
+    assert_eq!(
+        backfilled.attributes.provenance.gaps,
+        Some(vec![ACTOR_UNKNOWN.to_owned()])
+    );
+    let mut same = backfilled.clone();
+    same.attributes.provenance = live.attributes.provenance.clone();
+    same.attributes.actor = live.attributes.actor.clone();
+    assert_eq!(&same, live);
+}
+
+#[test]
+fn an_unknown_actor_follows_the_run_and_request_gaps() {
+    let at = T0 + SECOND;
+    let facts = [scored("landing-1", Judge::Landing, T0)];
+    let built = decision_facts::decision_with(
+        &facts,
+        &input(ProvenanceSource::Github, None, at),
+        &reconstructed(false),
+    )
+    .unwrap();
+    assert_eq!(
+        taken(&built).attributes.provenance.gaps,
+        Some(vec![
+            REQUEST_UNRECORDED.to_owned(),
+            RUN_UNRECORDED.to_owned(),
+            ACTOR_UNKNOWN.to_owned(),
+        ])
+    );
+    let known = decision_facts::decision_with(
+        &facts,
+        &input(ProvenanceSource::Github, None, at),
+        &reconstructed(true),
+    )
+    .unwrap();
+    let known = taken(&known);
+    assert_eq!(known.attributes.actor.id.as_deref(), Some("zmij"));
+    assert_eq!(
+        known.attributes.provenance.gaps,
+        Some(vec![
+            REQUEST_UNRECORDED.to_owned(),
+            RUN_UNRECORDED.to_owned()
+        ])
+    );
+}
+
+#[test]
+fn the_live_origin_is_what_decision_builds() {
+    let facts = [started(Stage::Review, "review-1", T0)];
+    let at = T0 + SECOND;
+    let input = input(ProvenanceSource::Tool, None, at);
+    assert_eq!(
+        decision_facts::decision(&facts, &input).unwrap(),
+        decision_facts::decision_with(&facts, &input, &DecisionOrigin::LIVE).unwrap()
     );
 }
