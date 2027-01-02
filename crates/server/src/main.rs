@@ -224,6 +224,13 @@ enum HostSetupAction {
     /// the report on stdout, 2 for an unknown step or state, a state the step does not have, or
     /// a missing fact the outcome needs
     AppReport(SetupAppReportArgs),
+    /// Print, one per line, the fields a manifest invalid or permissions differ report lists,
+    /// from the checks setup apps runs, for a tool that is not Rust: manifest MANIFEST gives the
+    /// fields a loopback manifest is refused for, and differences MANIFEST the permissions and
+    /// events that differ from the manifest's, reading the App record's permissions and events
+    /// as JSON on stdin. Exit 0 with the fields, none when it passes, 3 when the record lists them
+    /// in another shape, 2 for a manifest or record that is not JSON of the expected shape
+    AppFields(SetupAppFieldsArgs),
     /// Choose the installation's ownership policy: show the rules of the config repository's
     /// default branch, and of a separate settings branch, read from their rulesets as the keeper
     /// (classic branch protection is not read), or ask for them where they cannot be read; ask
@@ -314,6 +321,24 @@ struct SetupAppReportArgs {
     /// Our own words for the cause of a local failure
     #[arg(long, value_name = "TEXT")]
     detail: Option<String>,
+}
+
+/// The `setup app-fields` arguments.
+#[derive(Debug, Args)]
+struct SetupAppFieldsArgs {
+    /// manifest or differences
+    kind: AppFieldsKind,
+    /// The manifest file
+    manifest: PathBuf,
+}
+
+/// Which fields `setup app-fields` prints.
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum AppFieldsKind {
+    /// The fields the manifest is refused for
+    Manifest,
+    /// The permissions and events that differ from the manifest's
+    Differences,
 }
 
 /// The `secret` options.
@@ -1703,6 +1728,9 @@ fn main() -> ExitCode {
             action: HostSetupAction::AppReport(args),
         }) => run_setup_app_report(args),
         Command::Setup(HostSetupArgs {
+            action: HostSetupAction::AppFields(args),
+        }) => run_setup_app_fields(args),
+        Command::Setup(HostSetupArgs {
             action: HostSetupAction::Ownership(args),
         }) => run_setup_ownership(args),
         Command::Migrate(args) => run_migrate(args),
@@ -2095,6 +2123,36 @@ fn run_setup_app_report(args: SetupAppReportArgs) -> ExitCode {
     };
     ExitCode::from(setup_apps::report::run(
         &request,
+        &mut std::io::stdout(),
+        &mut std::io::stderr(),
+    ))
+}
+
+/// Runs `setup app-fields`: the manifest from its file and, for differences, the App record
+/// from stdin.
+fn run_setup_app_fields(args: SetupAppFieldsArgs) -> ExitCode {
+    let Ok(manifest) = std::fs::read_to_string(&args.manifest) else {
+        eprintln!(
+            "mintswarm-server setup app-fields: cannot read {}",
+            args.manifest.display()
+        );
+        return ExitCode::from(setup_apps::REFUSED);
+    };
+    let (kind, record) = match args.kind {
+        AppFieldsKind::Manifest => (setup_apps::report::FieldsKind::Manifest, String::new()),
+        AppFieldsKind::Differences => {
+            let mut record = String::new();
+            if std::io::Read::read_to_string(&mut std::io::stdin(), &mut record).is_err() {
+                eprintln!("mintswarm-server setup app-fields: cannot read the App record on stdin");
+                return ExitCode::from(setup_apps::REFUSED);
+            }
+            (setup_apps::report::FieldsKind::Differences, record)
+        }
+    };
+    ExitCode::from(setup_apps::report::fields(
+        kind,
+        &manifest,
+        &record,
         &mut std::io::stdout(),
         &mut std::io::stderr(),
     ))

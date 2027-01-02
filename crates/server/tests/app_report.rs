@@ -2,9 +2,11 @@
 //! it has, stdout is exactly the model's render of the same report, the one source `setup apps`
 //! prints from too; an unknown step or state, a state foreign to the step, a missing fact the
 //! outcome needs and a missing `--name` exit 2 with nothing on stdout; and the subcommand reads no
-//! stdin.
+//! stdin. `setup app-fields` prints the fields of the Rust checks: the loopback manifest's
+//! refusals and the differences of an App record on stdin, exiting 3 when they cannot be
+//! compared.
 
-use std::io::Read as _;
+use std::io::{Read as _, Write as _};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
@@ -155,12 +157,14 @@ fn the_web_address_defaults_to_github() {
 #[test]
 fn a_bad_id_a_foreign_state_or_a_missing_fact_exits_2() {
     let name = ["--name".to_owned(), NAME.to_owned()];
-    let cases: [(&[&str], &str); 5] = [
+    let cases: [(&[&str], &str); 7] = [
         (&["nope", "done"], "no step"),
         (&["conversion", "nope"], "no state"),
         (&["form", "spent"], "has no state spent"),
         (&["conversion", "refused"], "needs --status"),
         (&["bot-user", "not-found"], "needs --rerun"),
+        (&["conversion", "other-app"], "needs --field"),
+        (&["app-key", "other-app"], "needs --field"),
     ];
     for (words, said) in cases {
         let mut args: Vec<String> = words.iter().map(|word| (*word).to_owned()).collect();
@@ -179,4 +183,90 @@ fn a_bad_id_a_foreign_state_or_a_missing_fact_exits_2() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+/// Runs `setup app-fields KIND MANIFEST` with `record` on stdin.
+fn app_fields(kind: &str, manifest: &serde_json::Value, record: &str) -> Output {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let path = dir.path().join("manifest.json");
+    std::fs::write(&path, manifest.to_string()).expect("the manifest writes");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_mintswarm-server"))
+        .args(["setup", "app-fields", kind])
+        .arg(&path)
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("cannot run mintswarm-server");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(record.as_bytes())
+        .expect("the record writes");
+    child
+        .wait_with_output()
+        .expect("the child can be waited on")
+}
+
+fn loopback_manifest() -> serde_json::Value {
+    serde_json::json!({
+        "name": "mintswarm-dev-keeper",
+        "url": "https://github.com/mintswarm/mintswarm",
+        "redirect_url": "http://127.0.0.1:8765/",
+        "public": false,
+        "default_permissions": {"contents": "write", "metadata": "read"},
+        "default_events": ["push"],
+    })
+}
+
+#[test]
+fn app_fields_manifest_prints_the_rust_check_s_refusals() {
+    let good = app_fields("manifest", &loopback_manifest(), "");
+    assert_eq!(good.status.code(), Some(0));
+    assert!(good.stdout.is_empty());
+    let mut bad = loopback_manifest();
+    bad["name"] = serde_json::json!("x".repeat(35));
+    bad["redirect_url"] = serde_json::json!("http://127.0.0.1:80/");
+    bad["public"] = serde_json::json!(true);
+    let output = app_fields("manifest", &bad, "");
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        format!(
+            "{}\n",
+            mintswarm_config::check_loopback_manifest(&bad).join("\n")
+        )
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "name: longer than 34 characters\n\
+         redirect_url: not http://127.0.0.1:PORT/ with PORT from 1024 to 65535\n\
+         public: not false\n"
+    );
+}
+
+#[test]
+fn app_fields_differences_prints_the_model_s_differences_or_exits_3() {
+    let record = r#"{"permissions": {"contents": "read", "metadata": "read"}, "events": []}"#;
+    let output = app_fields("differences", &loopback_manifest(), record);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "permission:contents=read\nevent:push=none\n"
+    );
+    let same = r#"{"permissions": {"contents": "write", "metadata": "read"}, "events": ["push"]}"#;
+    let output = app_fields("differences", &loopback_manifest(), same);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stdout.is_empty());
+    let output = app_fields(
+        "differences",
+        &loopback_manifest(),
+        r#"{"permissions": "all"}"#,
+    );
+    assert_eq!(output.status.code(), Some(3));
+    assert!(output.stdout.is_empty());
+    let output = app_fields("differences", &serde_json::json!([]), "{}");
+    assert_eq!(output.status.code(), Some(2));
 }

@@ -1048,12 +1048,18 @@ async fn a_malformed_code_is_reported_and_the_run_keeps_waiting() {
     })
     .await;
     assert_eq!(ran.code, 0, "{}", ran.stderr);
+    // The page is still served, so the report says to paste the redirect again, not to delete.
+    let mut waiting = facts(&github.base);
+    waiting.page_url = Some("http://127.0.0.1/".to_owned());
     assert!(
-        ran.stderr.contains(&failure_lines(
-            Step::Code,
-            Outcome::Malformed,
-            facts(&github.base)
-        )),
+        ran.stderr
+            .contains(&failure_lines(Step::Code, Outcome::Malformed, waiting)),
+        "{}",
+        ran.stderr
+    );
+    assert!(
+        ran.stderr
+            .contains("next: paste the address of GitHub's redirect again"),
         "{}",
         ran.stderr
     );
@@ -1133,6 +1139,35 @@ async fn differing_permissions_are_reported_and_the_run_goes_on() {
     assert!(
         ran.stderr
             .contains("next: correct them on mintswarm-acme (id 1424242)'s settings page"),
+        "{}",
+        ran.stderr
+    );
+    assert_sign_in(&path);
+}
+
+#[tokio::test]
+async fn grants_that_cannot_be_compared_keep_the_app_and_are_reported() {
+    let db = migrated().await;
+    let github = Responder::start().await;
+    let mut conversion: serde_json::Value = serde_json::from_str(CONVERSION).expect("the fixture");
+    conversion["permissions"] = serde_json::json!("all");
+    github.reply(404, APPS_SLUG_404);
+    github.reply(201, conversion.to_string());
+    github.reply(200, DEVICE_CODE);
+    let (dir, path) = settings(&connection_string(db.config()), &github.base, "");
+    let ran = run_with(&path, |stdout, _, sender| {
+        let dir = dir.path().to_path_buf();
+        async move {
+            loopback(stdout, sender, dir).await;
+        }
+    })
+    .await;
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert!(
+        ran.stderr.contains(
+            "permissions: failed: GitHub's answer lists mintswarm-acme (id 1424242)'s \
+             permissions or events in a shape that cannot be compared with the manifest"
+        ),
         "{}",
         ran.stderr
     );

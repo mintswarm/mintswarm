@@ -82,8 +82,8 @@ use mintswarm_domain::auth::SecretRef;
 use mintswarm_domain::project::AppRole;
 use mintswarm_github::app_creation::{Facts, Outcome, Report, State, Step, differences};
 use mintswarm_github::{
-    AppPermissions, ConversionError, KeyStoreEnv, KeyStoreError, ManifestCode, PublicApp,
-    SecretBytes, Tools, UserTokenClient, UserTokenError, convert_manifest, public_app, valid_slug,
+    ConversionError, Grants, KeyStoreEnv, KeyStoreError, ManifestCode, PublicApp, SecretBytes,
+    Tools, UserTokenClient, UserTokenError, convert_manifest, public_app, valid_slug,
 };
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -638,10 +638,9 @@ pub(crate) struct Stored {
     /// The entries to write, each with its value: all three at creation, the changed ones in a
     /// recovery.
     pub(crate) values: Vec<(SecretRef, SecretBytes)>,
-    /// The permissions GitHub gave the App.
-    pub(crate) permissions: AppPermissions,
-    /// The events GitHub gave the App.
-    pub(crate) events: Vec<String>,
+    /// The permissions and events GitHub gave the App, `None` when its answer listed them in a
+    /// shape that cannot be compared.
+    pub(crate) grants: Option<Grants>,
 }
 
 /// Steps 2 to 8 of the module doc, for a new App.
@@ -745,8 +744,7 @@ async fn create<L>(out: &mut Out<'_>, text: &str, host: HostEnv<'_, L>, lines: &
             ),
             (entries.webhook_secret, webhook_secret),
         ],
-        permissions: converted.permissions.clone(),
-        events: converted.events.clone(),
+        grants: converted.grants.clone(),
     };
     drop(converted);
     finish(out, &store, stored, lines).await
@@ -817,7 +815,8 @@ async fn page_and_code(out: &mut Out<'_>, lines: &mut Lines) -> Result<ManifestC
     out.show(Step::Form, State::Waiting, &shown);
     out.show(Step::Redirect, State::Waiting, &facts);
     out.at(Step::Redirect, &facts, FAILED);
-    let code = code_phase(listener, state, port, page, lines, out.stderr, &facts).await;
+    // The page is still served, so a malformed code's report says to paste the redirect again.
+    let code = code_phase(listener, state, port, page, lines, out.stderr, &shown).await;
     drop(page_file);
     let Some(code) = code else {
         let facts = with_detail(&facts, "the page listener stopped");
@@ -898,18 +897,27 @@ pub(crate) async fn finish(
     }
     out.show(Step::Settings, State::Done, &facts);
     out.at(Step::Permissions, &facts, FAILED);
-    let differ = differences(
-        SIGN_IN_SPEC.default_permissions,
-        SIGN_IN_SPEC.events,
-        &stored.permissions,
-        &stored.events,
-    );
-    if differ.is_empty() {
-        out.show(Step::Permissions, State::Done, &facts);
-    } else {
-        let mut facts = facts.clone();
-        facts.fields = differ;
-        out.show(Step::Permissions, State::Failed(Outcome::Differ), &facts);
+    match &stored.grants {
+        None => out.show(
+            Step::Permissions,
+            State::Failed(Outcome::Uncompared),
+            &facts,
+        ),
+        Some(grants) => {
+            let differ = differences(
+                SIGN_IN_SPEC.default_permissions,
+                SIGN_IN_SPEC.events,
+                &grants.permissions,
+                &grants.events,
+            );
+            if differ.is_empty() {
+                out.show(Step::Permissions, State::Done, &facts);
+            } else {
+                let mut facts = facts.clone();
+                facts.fields = differ;
+                out.show(Step::Permissions, State::Failed(Outcome::Differ), &facts);
+            }
+        }
     }
     let app = Created {
         slug: stored.slug,

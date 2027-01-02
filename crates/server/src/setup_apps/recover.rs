@@ -28,7 +28,7 @@ use mintswarm_core::ext::{PgTx, SecretStore};
 use mintswarm_domain::auth::SecretRef;
 use mintswarm_domain::project::AppRole;
 use mintswarm_github::app_creation::{Outcome, State, Step};
-use mintswarm_github::{AppCallError, SecretBytes, authenticated_app, set_webhook_secret};
+use mintswarm_github::{AppCallError, Grants, SecretBytes, authenticated_app, set_webhook_secret};
 
 use super::{
     Entries, FAILED, HostEnv, Lines, Out, REFUSED, Recovery, Store, Stored, finish, open_store,
@@ -195,8 +195,10 @@ pub(super) async fn run<L>(
         id: app.id,
         client_id: app.client_id,
         values,
-        permissions: app.permissions,
-        events: app.events,
+        grants: Some(Grants {
+            permissions: app.permissions,
+            events: app.events,
+        }),
     };
     finish(out, &store, stored, lines).await
 }
