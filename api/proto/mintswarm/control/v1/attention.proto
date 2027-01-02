@@ -205,6 +205,9 @@ message ListAttentionResponse {
   WaitingForRunner waiting_for_runner = 2;
   // The token of the next page; empty on the last page.
   string next_page_token = 3;
+  // The plane time the page was read at, against which a client counts down
+  // to each entry's `deadline_at`.
+  google.protobuf.Timestamp plane_time = 4;
 }
 
 // The project's runner jobs that its open `capacity` jobs block.
@@ -281,6 +284,9 @@ message GetItemAttentionResponse {
   repeated AttentionRun runs = 2;
   // Its entries, oldest first.
   repeated AttentionEntry entries = 3;
+  // The plane time the item was read at, against which a client counts down
+  // to each entry's `deadline_at`.
+  google.protobuf.Timestamp plane_time = 4;
 }
 
 // A live run of a work item.
@@ -343,6 +349,23 @@ message AttentionEntry {
   // The GitHub page where the person answers it when the Control API cannot;
   // empty for none. Served empty until #1966.
   string github_url = 17;
+  // When its deadline falls: for a human call with a declared timeout, the time
+  // of its next timeout step. Unset for an entry without a deadline.
+  google.protobuf.Timestamp deadline_at = 18;
+  // What happens at `deadline_at`; `UNSPECIFIED` for an entry without a
+  // deadline.
+  DeadlineEffect deadline_effect = 19;
+}
+
+// What happens when an attention entry's deadline falls.
+enum DeadlineEffect {
+  // Not set: the entry has no deadline.
+  DEADLINE_EFFECT_UNSPECIFIED = 0;
+  // The question set's recommendations are taken as its answers. Planned: no
+  // entry serves it until `auto-accept` (#1972).
+  DEADLINE_EFFECT_ACCEPT_RECOMMENDATIONS = 1;
+  // A timeout step of the pipeline runs.
+  DEADLINE_EFFECT_PIPELINE_TIMEOUT = 2;
 }
 
 // One outcome an attention entry offers.

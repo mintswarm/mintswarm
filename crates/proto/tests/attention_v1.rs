@@ -9,10 +9,10 @@
 use mintswarm_proto::control::v1::{
     AnswerHold, AnswerPermissionRequest, AnswerRequest, AnswerResponse, AttentionCount,
     AttentionEntry, AttentionGroup, AttentionOutcome, AttentionPull, AttentionRow, AttentionView,
-    ItemDraft, ListAttentionRequest, NoticeDetail, PullEscalationDetail, PullRef, Reply,
-    ReplyAnswer, ReplyEntry, ReplyInvestigate, RespondRequest, ReviewRequestDetail,
-    attention_entry, attention_row, attention_service_client, attention_service_server,
-    reply_entry,
+    DeadlineEffect, GetItemAttentionResponse, ItemDraft, ListAttentionRequest,
+    ListAttentionResponse, NoticeDetail, PullEscalationDetail, PullRef, Reply, ReplyAnswer,
+    ReplyEntry, ReplyInvestigate, RespondRequest, ReviewRequestDetail, attention_entry,
+    attention_row, attention_service_client, attention_service_server, reply_entry,
 };
 use mintswarm_proto::job::v1::{InteractionKind, PermissionDecision};
 use mintswarm_proto::json;
@@ -161,6 +161,7 @@ fn the_enums_read_unspecified_as_zero() {
         ("AttentionGroup", "ATTENTION_GROUP_UNSPECIFIED"),
         ("SetOutcome", "SET_OUTCOME_UNSPECIFIED"),
         ("AnswerSource", "ANSWER_SOURCE_UNSPECIFIED"),
+        ("DeadlineEffect", "DEADLINE_EFFECT_UNSPECIFIED"),
     ] {
         let enumeration = pool()
             .get_enum_by_name(&format!("{PACKAGE}.{name}"))
@@ -345,6 +346,47 @@ fn an_item_entry_carries_its_reference_outcomes_and_github_link() {
         value["githubUrl"],
         "https://github.com/acme/tracker/issues/7"
     );
+}
+
+#[test]
+fn an_entry_deadline_and_the_plane_time_round_trip_through_proto_json() {
+    let at = Timestamp {
+        seconds: 1_800_000_000,
+        nanos: 0,
+    };
+    let now = Timestamp {
+        seconds: 1_799_990_000,
+        nanos: 500_000_000,
+    };
+    let entry = AttentionEntry {
+        interaction: "0190f1d2-0000-7000-8000-000000000007".to_owned(),
+        kind: InteractionKind::HumanCall as i32,
+        deadline_at: Some(at),
+        deadline_effect: DeadlineEffect::PipelineTimeout as i32,
+        ..AttentionEntry::default()
+    };
+    let (value, read) = round_trip(&entry);
+    assert_eq!(read, entry);
+    assert_eq!(value["deadlineAt"], "2027-01-15T08:00:00Z");
+    assert_eq!(value["deadlineEffect"], "DEADLINE_EFFECT_PIPELINE_TIMEOUT");
+
+    let list = ListAttentionResponse {
+        plane_time: Some(now),
+        ..ListAttentionResponse::default()
+    };
+    let (value, read) = round_trip(&list);
+    assert_eq!(read, list);
+    assert_eq!(value["planeTime"], "2027-01-15T05:13:20.500Z");
+
+    let item = GetItemAttentionResponse {
+        entries: vec![entry],
+        plane_time: Some(now),
+        ..GetItemAttentionResponse::default()
+    };
+    let (value, read) = round_trip(&item);
+    assert_eq!(read, item);
+    assert_eq!(value["planeTime"], "2027-01-15T05:13:20.500Z");
+    assert_eq!(value["entries"][0]["deadlineAt"], "2027-01-15T08:00:00Z");
 }
 
 #[test]
