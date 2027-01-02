@@ -1100,12 +1100,12 @@ dev_manifest_as_before() {
 }
 check "the mintswarm-dev-bee manifest keeps its name, url, description and events, with contents, pull_requests, issues and workflows write and checks, statuses and metadata read" \
   dev_manifest_as_before
-check "the keeper's permissions are exactly contents, pull_requests, issues, issue_types, issue_fields, checks and actions write, statuses, metadata and members read" \
+check "the keeper's permissions are exactly contents, pull_requests, issues, issue_types, issue_fields, checks, actions, workflows and merge_queues write, statuses, metadata and members read" \
   eq "$(jq -cS .default_permissions "$here/manifests/mintswarm-dev-keeper.json")" \
-     '{"actions":"write","checks":"write","contents":"write","issue_fields":"write","issue_types":"write","issues":"write","members":"read","metadata":"read","pull_requests":"write","statuses":"read"}'
+     '{"actions":"write","checks":"write","contents":"write","issue_fields":"write","issue_types":"write","issues":"write","members":"read","merge_queues":"write","metadata":"read","pull_requests":"write","statuses":"read","workflows":"write"}'
 check "the keeper's events are the webhook receiver's" \
   eq "$(jq -c .default_events "$here/manifests/mintswarm-dev-keeper.json")" \
-     '["check_run","check_suite","issue_comment","issue_dependencies","issues","pull_request","pull_request_review","pull_request_review_comment","pull_request_review_thread","push","status","sub_issues"]'
+     '["check_run","check_suite","issue_comment","issue_dependencies","issues","merge_group","pull_request","pull_request_review","pull_request_review_comment","pull_request_review_thread","push","status","sub_issues","workflow_job","workflow_run"]'
 for f in mintswarm-dev-bee mintswarm-dev-keeper mintswarm-dev-envoy; do
   check "$f: named after its file, private, redirect to 127.0.0.1:8765" \
     jq -e --arg n "$f" '.name == $n and .public == false and .redirect_url == "http://127.0.0.1:8765/"' "$here/manifests/$f.json"
@@ -1638,12 +1638,13 @@ check "it succeeds" created
 check "and reports that the permissions differ, naming the fields" reported "$create_out.err" \
   permissions differ mintswarm-dev-bee --id 5874301 \
   --field permission:actions=write --field permission:checks=write --field permission:issue_fields=write \
-  --field permission:issue_types=write --field permission:members=read --field permission:workflows=none \
+  --field permission:issue_types=write --field permission:members=read --field permission:merge_queues=write \
   --field event:check_run=subscribed --field event:check_suite=subscribed --field event:issue_comment=subscribed \
-  --field event:issue_dependencies=subscribed --field event:issues=subscribed --field event:pull_request=subscribed \
-  --field event:pull_request_review=subscribed --field event:pull_request_review_comment=subscribed \
-  --field event:pull_request_review_thread=subscribed --field event:push=subscribed --field event:status=subscribed \
-  --field event:sub_issues=subscribed
+  --field event:issue_dependencies=subscribed --field event:issues=subscribed --field event:merge_group=subscribed \
+  --field event:pull_request=subscribed --field event:pull_request_review=subscribed \
+  --field event:pull_request_review_comment=subscribed --field event:pull_request_review_thread=subscribed \
+  --field event:push=subscribed --field event:status=subscribed --field event:sub_issues=subscribed \
+  --field event:workflow_job=subscribed --field event:workflow_run=subscribed
 check "and writes its config" test -f "$sandbox/warn/bee-app.json"
 
 # Permissions of another shape in the answer: the App is stored all the same, and reported.

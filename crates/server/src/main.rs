@@ -205,21 +205,24 @@ struct HostSetupArgs {
 /// The `setup` subcommands.
 #[derive(Debug, Subcommand)]
 enum HostSetupAction {
-    /// Create the installation's sign-in App through GitHub's manifest flow, with a report for
-    /// each creation step: check the manifest against the sign-in spec, check that the
-    /// SecretStore opens, apply the migrations and probe the store's writes, check that the
-    /// settings can take apps.sign-in and whether a public App holds the name, serve a page that
-    /// posts the manifest (also written to setup-apps-page.html beside the settings file), take
-    /// the code from GitHub's redirect or pasted at the prompt, convert it once, store the App's
-    /// private key, client secret and webhook secret in the SecretStore, add apps.sign-in with
-    /// only their references to the settings file, compare the App's permissions and events with
-    /// the spec, and walk through turning on Device Flow until a device-code request succeeds.
-    /// With apps.sign-in already set it only runs that check. With --recover --client-id ID
-    /// [--key PEM_PATH] it finishes an App that exists without stored credentials or settings:
-    /// checks the key with GET /app, reuses the stored entries or asks for a new client secret,
-    /// and writes the rest as creation does. Exit 0 when done, 2 for a refusal before anything is
-    /// created or changed, 1 after. `setup apps webhook` sets or checks each App's own webhook
-    /// instead
+    /// Create the installation's sign-in, keeper and bee Apps through GitHub's manifest flow, in
+    /// that order, each role whose apps entry is not set, with a report for each creation step:
+    /// check each App's manifest against its role's spec, check that the SecretStore opens, apply
+    /// the migrations and probe the store's writes, check that the settings can take each apps
+    /// entry and whether a public App holds each name; then for each App serve a page that posts
+    /// its manifest (also written to setup-apps-page.html beside the settings file), take the
+    /// code from GitHub's redirect or pasted at the prompt, convert it once, store the App's
+    /// private key and webhook secret, with the sign-in App's client secret, in the SecretStore,
+    /// add apps.sign-in, apps.keeper or apps.bee with only their references to the settings file,
+    /// and compare the App's permissions and events with the spec. Last, walk through turning on
+    /// Device Flow on the sign-in App until a device-code request succeeds. With every apps entry
+    /// already set it only runs that check. With --recover --client-id ID [--key PEM_PATH] it
+    /// finishes the first of those Apps, in that order, whose apps entry is not set, which exists
+    /// without stored credentials or settings: checks the key with GET /app, reuses the stored
+    /// entries or, for the sign-in App, asks for a new client secret, and writes the rest as
+    /// creation does, then creates the Apps still missing. Exit 0 when done, 2 for a refusal
+    /// before anything is created or changed, 1 after. `setup apps webhook` sets or checks each
+    /// App's own webhook instead
     Apps(SetupAppsArgs),
     /// Print one App creation step's report, the same lines setup apps prints, for a tool that
     /// is not Rust: STEP and STATE are ids (STATE is done, waiting or one of the step's outcomes),
@@ -253,26 +256,28 @@ struct SetupOwnershipArgs {
     config: PathBuf,
 }
 
-/// The `setup apps` options: the sign-in App's creation, or the `webhook` subcommand.
+/// The `setup apps` options: the sign-in, keeper and bee Apps' creation, or the `webhook`
+/// subcommand.
 #[derive(Debug, Args)]
 #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
 struct SetupAppsArgs {
     #[command(subcommand)]
     action: Option<SetupAppsAction>,
-    /// The plane's settings file, which gains apps.sign-in
+    /// The plane's settings file, which gains apps.sign-in, apps.keeper and apps.bee
     #[arg(long, default_value = DEFAULT_CONFIG)]
     config: PathBuf,
-    /// The installation's base name, such as mintswarm-acme, which the App names are built from
+    /// The installation's base name, such as mintswarm-acme, which the sign-in, keeper and bee
+    /// App names are built from
     #[arg(long, value_name = "NAME", required = true, value_parser = NonEmptyStringValueParser::new())]
     base_name: Option<String>,
-    /// The organisation that owns the App; without it, the signed-in person does
+    /// The organisation that owns the Apps; without it, the signed-in person does
     #[arg(long, value_name = "ORG")]
     owner: Option<String>,
     /// Where the page that posts the manifest listens
     #[arg(long, value_name = "ADDR", default_value = setup_apps::DEFAULT_PAGE_LISTEN)]
     page_listen: SocketAddr,
-    /// Finish the App that exists on GitHub without stored credentials or settings, instead of
-    /// creating one
+    /// Finish the first App, in the order sign-in, keeper, bee, whose apps entry is not set and
+    /// which exists on GitHub without stored credentials or settings, then create the rest
     #[arg(long, requires = "client_id")]
     recover: bool,
     /// With --recover: the App's client id, from its settings page

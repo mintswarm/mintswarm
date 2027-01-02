@@ -64,21 +64,9 @@ pub const APP_LEVEL: [&str; 4] = [
     "ping",
 ];
 
-/// The events the keeper App subscribes to: the `default_events` of its manifest.
-pub const KEEPER_SUBSCRIBED: [&str; 12] = [
-    "check_run",
-    "check_suite",
-    "issue_comment",
-    "issue_dependencies",
-    "issues",
-    "pull_request",
-    "pull_request_review",
-    "pull_request_review_comment",
-    "pull_request_review_thread",
-    "push",
-    "status",
-    "sub_issues",
-];
+/// The events the keeper App subscribes to: the `default_events` of its manifest,
+/// [`mintswarm_config::KEEPER_EVENTS`], the keeper spec's events.
+pub const KEEPER_SUBSCRIBED: [&str; 15] = mintswarm_config::KEEPER_EVENTS;
 
 /// The events the envoy App subscribes to: the `default_events` of its manifest,
 /// [`mintswarm_config::SIGN_IN_EVENTS`] (#634 decision 18).

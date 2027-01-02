@@ -13,6 +13,8 @@
     "checks": "write",
     "statuses": "read",
     "actions": "write",
+    "workflows": "write",
+    "merge_queues": "write",
     "metadata": "read",
     "members": "read"
   },
@@ -22,12 +24,15 @@
     "issue_comment",
     "issue_dependencies",
     "issues",
+    "merge_group",
     "pull_request",
     "pull_request_review",
     "pull_request_review_comment",
     "pull_request_review_thread",
     "push",
     "status",
-    "sub_issues"
+    "sub_issues",
+    "workflow_job",
+    "workflow_run"
   ]
 }

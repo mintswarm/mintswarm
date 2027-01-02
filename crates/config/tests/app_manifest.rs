@@ -1,15 +1,17 @@
-//! The sign-in App's manifest: its identity and redirect, user authorisation, permissions and
-//! events, the webhook given exactly when the installation has a URL for the envoy, that each
-//! event comes with a permission the spec holds, and the manifest check that names each field
-//! GitHub's documented limits refuse; and the loopback manifest check the dogfood script's
-//! manifests take.
+//! The App manifests: the sign-in App's identity and redirect, user authorisation, permissions
+//! and events, the keeper's and the bee's names, permissions and events without user
+//! authorisation, the order of [`APP_SPECS`], each role's webhook given exactly when the
+//! installation has a URL for it, that each event comes with a permission the spec holds, and the
+//! manifest check that names each field GitHub's documented limits refuse, which every role's
+//! manifest passes; and the loopback manifest check the dogfood script's manifests take.
 
 #![cfg(test)]
 
 use std::ffi::OsString;
 
 use mintswarm_config::{
-    PlaneConfig, SIGN_IN_EVENTS, SIGN_IN_SPEC, app_name, check_loopback_manifest, check_manifest,
+    APP_SPECS, AppSpec, BEE_SPEC, KEEPER_EVENTS, KEEPER_SPEC, PlaneConfig, SIGN_IN_EVENTS,
+    SIGN_IN_SPEC, WEBHOOK_ROLES, app_name, check_loopback_manifest, check_manifest,
     load_plane_config, loopback_redirect_port, manifest,
 };
 use mintswarm_domain::project::AppRole;
@@ -200,6 +202,183 @@ fn a_loopback_origin_without_a_url_leaves_the_hook_out() {
             assert!(
                 !text.contains("127.0.0.1") && !text.contains("localhost"),
                 "{key}: {text}"
+            );
+        }
+    }
+}
+
+/// `spec`'s manifest for base `mintswarm-acme` on `config`.
+fn of(spec: &AppSpec, config: &PlaneConfig) -> Value {
+    let callback = format!("{}/auth/github/callback", config.installation.public_origin);
+    manifest(
+        spec,
+        "mintswarm-acme",
+        &config.installation,
+        REDIRECT,
+        &callback,
+    )
+}
+
+#[test]
+fn each_spec_names_its_app_by_its_role() {
+    for spec in APP_SPECS {
+        assert_eq!(
+            of(&spec, &hosted())["name"],
+            app_name("mintswarm-acme", spec.role),
+            "{:?}",
+            spec.role
+        );
+    }
+}
+
+#[test]
+fn the_keepers_permissions_and_events_are_exactly_its_sets() {
+    let manifest = of(&KEEPER_SPEC, &hosted());
+    assert_eq!(
+        manifest["default_permissions"],
+        json!({
+            "contents": "write",
+            "issues": "write",
+            "pull_requests": "write",
+            "checks": "write",
+            "actions": "write",
+            "workflows": "write",
+            "merge_queues": "write",
+            "issue_types": "read",
+            "members": "read",
+            "metadata": "read",
+            "statuses": "read",
+        })
+    );
+    assert_eq!(
+        manifest["default_events"],
+        json!([
+            "check_run",
+            "check_suite",
+            "issue_comment",
+            "issue_dependencies",
+            "issues",
+            "merge_group",
+            "pull_request",
+            "pull_request_review",
+            "pull_request_review_comment",
+            "pull_request_review_thread",
+            "push",
+            "status",
+            "sub_issues",
+            "workflow_job",
+            "workflow_run",
+        ])
+    );
+}
+
+#[test]
+fn the_bees_permissions_are_exactly_its_set_with_no_event() {
+    let manifest = of(&BEE_SPEC, &hosted());
+    assert_eq!(
+        manifest["default_permissions"],
+        json!({
+            "contents": "write",
+            "pull_requests": "write",
+            "issues": "write",
+            "workflows": "write",
+            "checks": "read",
+            "statuses": "read",
+            "metadata": "read",
+        })
+    );
+    assert_eq!(manifest["default_events"], json!([]));
+}
+
+#[test]
+fn neither_the_keeper_nor_the_bee_takes_user_authorisation() {
+    for spec in [KEEPER_SPEC, BEE_SPEC] {
+        let manifest = of(&spec, &hosted());
+        assert!(manifest.get("callback_urls").is_none(), "{manifest}");
+        assert!(
+            manifest.get("request_oauth_on_install").is_none(),
+            "{manifest}"
+        );
+    }
+}
+
+#[test]
+fn each_keeper_event_comes_with_a_permission_the_spec_holds() {
+    let permission = |event: &str| match event {
+        "check_run" | "check_suite" => "checks",
+        "issue_comment" | "issue_dependencies" | "issues" | "sub_issues" => "issues",
+        "pull_request"
+        | "pull_request_review"
+        | "pull_request_review_comment"
+        | "pull_request_review_thread" => "pull_requests",
+        "push" => "contents",
+        "status" => "statuses",
+        "workflow_job" | "workflow_run" => "actions",
+        "merge_group" => "merge_queues",
+        other => panic!("no permission known for {other}"),
+    };
+    for event in KEEPER_EVENTS {
+        let needed = permission(event);
+        assert!(
+            KEEPER_SPEC
+                .default_permissions
+                .iter()
+                .any(|(name, _)| *name == needed),
+            "{event} needs {needed}"
+        );
+    }
+}
+
+#[test]
+fn the_specs_hold_each_role_once_sign_in_first() {
+    assert_eq!(APP_SPECS[0].role, AppRole::SignIn);
+    for role in AppRole::ALL {
+        assert_eq!(
+            APP_SPECS.iter().filter(|spec| spec.role == *role).count(),
+            1,
+            "{role:?}"
+        );
+    }
+}
+
+#[test]
+fn each_role_takes_its_own_path_on_an_https_origin() {
+    for spec in APP_SPECS {
+        let segment = WEBHOOK_ROLES
+            .iter()
+            .find(|(role, _)| *role == spec.role)
+            .map(|(_, segment)| *segment)
+            .expect("a segment per role");
+        assert_eq!(
+            of(&spec, &hosted())["hook_attributes"],
+            json!({
+                "url": format!("https://plane.acme.test/github/webhook/{segment}"),
+                "active": true,
+            }),
+            "{:?}",
+            spec.role
+        );
+    }
+}
+
+#[test]
+fn a_loopback_origin_without_a_url_leaves_every_hook_out() {
+    let config = config("127.0.0.1:8080", "");
+    for spec in APP_SPECS {
+        let manifest = of(&spec, &config);
+        assert!(manifest.get("hook_attributes").is_none(), "{manifest}");
+    }
+}
+
+#[test]
+fn every_roles_manifest_passes_its_check() {
+    for spec in APP_SPECS {
+        for config in [hosted(), config("127.0.0.1:8080", "")] {
+            assert_eq!(
+                check_manifest(&of(&spec, &config), &spec),
+                Vec::<String>::new(),
+                "{:?}",
+                spec.role
             );
         }
     }

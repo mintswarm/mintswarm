@@ -1,14 +1,16 @@
 # The base compose file for an installation of mintswarm, local or hosted.
 # serve: the control plane, `mintswarm-server serve`, against the compose postgres,
 #   with the Postgres SecretStore, whose key is the compose secret secret-store-key.
-# setup: `mintswarm-server setup apps`, which creates the installation's own sign-in
-#   App through GitHub's manifest flow; run it once, before serve, with
+# setup: `mintswarm-server setup apps`, which creates the installation's own sign-in,
+#   keeper and bee Apps through GitHub's manifest flow, stores their keys in the SecretStore
+#   and adds apps.sign-in, apps.keeper and apps.bee to the settings, which serve reads;
+#   run it once, before serve, with
 #   `docker compose -f docker/compose.yaml run --rm --service-ports setup --base-name NAME`.
 # postgres: the plane's database, on a named volume.
 #
 # Start the plane with `docker compose -f docker/compose.yaml up -d serve` and stop it
 # with `docker compose -f docker/compose.yaml down`; crates/server/README.md says more,
-# under "Running it with compose" and "Creating the sign-in App with setup apps".
+# under "Running it with compose" and "Creating the Apps with setup apps".
 #
 # No secret or key is in this file or an image. The settings directory,
 # ${MINTSWARM_HOME:-./mintswarm} beside this file, holds the plane's settings,
@@ -69,11 +71,12 @@ services:
       - 0.0.0.0:8765
     environment: *plane-environment
     secrets: [secret-store-key]
-    # Read-write: setup apps adds apps.sign-in to the settings and writes the page
-    # file, setup-apps-page.html, beside them, where a browser on the host finds it.
+    # Read-write: setup apps adds apps.sign-in, apps.keeper and apps.bee to the settings
+    # and writes the page file, setup-apps-page.html, beside them, where a browser on the
+    # host finds it.
     volumes:
       - ${MINTSWARM_HOME:-./mintswarm}:/home/msw/.config/mintswarm
-    # The page that posts the manifest, and GitHub's redirect to it.
+    # The page that posts each App's manifest, and GitHub's redirect to it.
     ports:
       - 127.0.0.1:8765:8765
 

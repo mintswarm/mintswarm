@@ -1,22 +1,27 @@
-//! `setup apps --recover`: finishes a sign-in App that exists on GitHub without stored
-//! credentials, or whose settings write failed, through the write path creation uses, so no App
-//! is left half-stored.
+//! `setup apps --recover`: finishes the sign-in, keeper or bee App that exists on GitHub without
+//! stored credentials, or whose settings write failed, through the write path creation uses, so
+//! no App is left half-stored. The App is the first role, in the order sign-in, keeper, bee,
+//! whose `apps` entry is not set, which is the role a stopped run stopped at, since each round is
+//! written before the next starts.
 //!
-//! [`run`] refuses nothing that [`super::steps`] has not already refused (`apps.sign-in` set),
-//! then runs the `key-store` step's check and goes on:
+//! [`run`] refuses nothing that [`super::steps`] has not already refused (every `apps` entry
+//! set), and starts once the checks before the page, the `key-store` step's among them, have
+//! passed:
 //!
 //! - **Key:** from `--key`, read once and never printed, or else the stored `<name>-private-key`;
 //!   with neither, the `app-key` step fails with `no-key`.
 //! - **App check:** `GET /app` under a JWT issued by the client id. The answer's slug must be the
 //!   App's name, its client id the given one, and its owner `--owner` when given, compared
 //!   ignoring case; otherwise nothing is stored.
-//! - **Client secret:** the stored `<name>-client-secret`, or else a newly generated one pasted at
-//!   the prompt, which names the settings page where it is generated.
+//! - **Client secret**, for the sign-in App alone: the stored `<name>-client-secret`, or else a
+//!   newly generated one pasted at the prompt, which names the settings page where it is
+//!   generated. The keeper and the bee use none.
 //! - **Webhook secret:** the stored `<name>-webhook-secret`, or else a generated one, sent with
-//!   `PATCH /app/hook/config`, the secret alone, only when the installation has the sign-in
+//!   `PATCH /app/hook/config`, the secret alone, only when the installation has the role's
 //!   webhook URL, which is when the manifest made the App's hook active.
-//! - **Writes:** the changed entries in one retried transaction, then the settings block, the
-//!   permissions check and the Device Flow walk-through, as creation does ([`super::finish`]).
+//! - **Writes:** the changed entries in one retried transaction, then the settings block and the
+//!   permissions check, as creation does ([`super::finish`]); the run then creates the roles
+//!   still missing and walks through Device Flow.
 //!
 //! It exits [`REFUSED`] when nothing was stored and nothing changed on GitHub, and [`FAILED`]
 //! after.
@@ -26,16 +31,16 @@ use std::fs;
 use mintswarm_core::auth_service::mint_login_token;
 use mintswarm_core::ext::{PgTx, SecretStore};
 use mintswarm_domain::auth::SecretRef;
-use mintswarm_domain::project::AppRole;
 use mintswarm_github::app_creation::{Outcome, State, Step};
 use mintswarm_github::{AppCallError, Grants, SecretBytes, authenticated_app, set_webhook_secret};
 
 use super::{
-    Entries, FAILED, HostEnv, Lines, Out, REFUSED, Recovery, Store, Stored, finish, open_store,
+    Created, Entries, FAILED, Lines, Out, REFUSED, Recovery, Store, Stored, finish,
     recover_command, say, with_detail,
 };
 
-/// The stored versions of an App's three entries, each `None` when it has none.
+/// The stored versions of an App's entries, each `None` when it has none, or, for the client
+/// secret, when the role uses none.
 struct Kept {
     private_key: Option<SecretBytes>,
     client_secret: Option<SecretBytes>,
@@ -55,9 +60,13 @@ async fn kept(store: &Store, entries: &Entries) -> Result<Kept, String> {
             .map(|entry| entry.map(|entry| entry.value))
             .map_err(|error| crate::serve::chain(&error))
     };
+    let client_secret = match &entries.client_secret {
+        Some(entry) => read(entry).await?,
+        None => None,
+    };
     let kept = Kept {
         private_key: read(&entries.private_key).await?,
-        client_secret: read(&entries.client_secret).await?,
+        client_secret,
         webhook_secret: read(&entries.webhook_secret).await?,
     };
     tx.rollback()
@@ -66,26 +75,26 @@ async fn kept(store: &Store, entries: &Entries) -> Result<Kept, String> {
     Ok(kept)
 }
 
-/// Runs the recovery of `recovery`, as the module doc describes.
-pub(super) async fn run<L>(
+/// Runs the recovery of `recovery` for the App at hand in `out`, with `store` open, as the module
+/// doc describes: the sign-in App once it is stored, `None` for the keeper and the bee, or the
+/// exit code of a failure, which it reports.
+pub(super) async fn run(
     out: &mut Out<'_>,
     recovery: &Recovery,
-    host: HostEnv<'_, L>,
+    store: &Store,
     lines: &mut Lines,
-) -> u8 {
+) -> Result<Option<Created>, u8> {
     let request = out.request;
     let config = out.config;
+    let role = out.spec.role;
     let mut facts = out.facts();
     facts.rerun = Some(recover_command(request, Some(&recovery.client_id), false));
-    let Some(store) = open_store(out, host).await else {
-        return REFUSED;
-    };
-    let entries = Entries::of(&out.name);
-    let kept = match kept(&store, &entries).await {
+    let entries = Entries::of(&out.name, role);
+    let kept = match kept(store, &entries).await {
         Ok(kept) => kept,
         Err(detail) => {
             let facts = with_detail(&facts, format!("cannot read the stored entries: {detail}"));
-            return out.fail(Step::KeyStore, Outcome::Unavailable, &facts, REFUSED);
+            return Err(out.fail(Step::KeyStore, Outcome::Unavailable, &facts, REFUSED));
         }
     };
     out.at(Step::AppKey, &facts, REFUSED);
@@ -97,12 +106,12 @@ pub(super) async fn run<L>(
                     &facts,
                     format!("cannot read --key {}: {}", path.display(), error.kind()),
                 );
-                return out.fail(Step::AppKey, Outcome::NoKey, &facts, REFUSED);
+                return Err(out.fail(Step::AppKey, Outcome::NoKey, &facts, REFUSED));
             }
         },
         None => match kept.private_key {
             Some(key) => (key, false),
-            None => return out.fail(Step::AppKey, Outcome::NoKey, &facts, REFUSED),
+            None => return Err(out.fail(Step::AppKey, Outcome::NoKey, &facts, REFUSED)),
         },
     };
     out.show(Step::AppKey, State::Waiting, &facts);
@@ -123,7 +132,7 @@ pub(super) async fn run<L>(
                 AppCallError::Transport { .. } => Outcome::Unreachable,
                 AppCallError::Malformed { .. } => Outcome::MalformedAnswer,
             };
-            return out.fail(Step::AppKey, outcome, &facts, REFUSED);
+            return Err(out.fail(Step::AppKey, outcome, &facts, REFUSED));
         }
     };
     let owner_matches = request
@@ -137,7 +146,7 @@ pub(super) async fn run<L>(
             format!("client_id:{}", app.client_id),
             format!("owner:{}", app.owner.login),
         ];
-        return out.fail(Step::AppKey, Outcome::OtherApp, &facts, REFUSED);
+        return Err(out.fail(Step::AppKey, Outcome::OtherApp, &facts, REFUSED));
     }
     facts.id = Some(app.id);
     out.show(Step::AppKey, State::Done, &facts);
@@ -145,7 +154,10 @@ pub(super) async fn run<L>(
     if key_is_new {
         values.push((entries.private_key.clone(), key.clone()));
     }
-    if kept.client_secret.is_none() {
+    // Only the sign-in App has a client secret entry; the keeper's and the bee's are never kept.
+    if let Some(entry) = &entries.client_secret
+        && kept.client_secret.is_none()
+    {
         let page = super::settings_url(&facts.web, request.owner.as_deref(), &out.name);
         say(
             out.stdout,
@@ -157,22 +169,22 @@ pub(super) async fn run<L>(
         let secret = loop {
             let Some(line) = lines.next().await else {
                 let facts = with_detail(&facts, "end of input at the client secret");
-                return out.fail(Step::AppKey, Outcome::Stopped, &facts, REFUSED);
+                return Err(out.fail(Step::AppKey, Outcome::Stopped, &facts, REFUSED));
             };
             let line = line.trim();
             if !line.is_empty() {
                 break SecretBytes::new(line.as_bytes().to_vec());
             }
         };
-        values.push((entries.client_secret.clone(), secret));
+        values.push((entry.clone(), secret));
     }
     if kept.webhook_secret.is_none() {
         let Ok(secret) = mint_login_token() else {
             let facts = with_detail(&facts, "no webhook secret could be made");
-            return out.fail(Step::KeyStore, Outcome::Unavailable, &facts, REFUSED);
+            return Err(out.fail(Step::KeyStore, Outcome::Unavailable, &facts, REFUSED));
         };
         let secret = SecretBytes::new(secret.into_bytes());
-        if config.installation.webhook_url(AppRole::SignIn).is_some() {
+        if config.installation.webhook_url(role).is_some() {
             out.at(Step::WebhookSecret, &facts, FAILED);
             out.show(Step::WebhookSecret, State::Waiting, &facts);
             match set_webhook_secret(api, &recovery.client_id, &key, &secret).await {
@@ -180,10 +192,15 @@ pub(super) async fn run<L>(
                 Err(AppCallError::Refused { status, .. }) => {
                     let mut facts = facts.clone();
                     facts.status = Some(status);
-                    return out.fail(Step::WebhookSecret, Outcome::Refused, &facts, REFUSED);
+                    return Err(out.fail(Step::WebhookSecret, Outcome::Refused, &facts, REFUSED));
                 }
                 Err(_) => {
-                    return out.fail(Step::WebhookSecret, Outcome::Unreachable, &facts, FAILED);
+                    return Err(out.fail(
+                        Step::WebhookSecret,
+                        Outcome::Unreachable,
+                        &facts,
+                        FAILED,
+                    ));
                 }
             }
         }
@@ -200,5 +217,5 @@ pub(super) async fn run<L>(
             events: app.events,
         }),
     };
-    finish(out, &store, stored, lines).await
+    finish(out, store, stored, lines).await
 }

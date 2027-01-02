@@ -1,55 +1,67 @@
-//! `mintswarm-server setup apps`: creates the installation's sign-in App through GitHub's
-//! manifest flow, stores its secrets in the SecretStore, writes only their references into the
-//! plane's settings, and walks the operator through the settings a manifest cannot hold. With
-//! `--recover` it finishes an App that exists on GitHub without stored credentials or settings
-//! instead ([`recover`]).
+//! `mintswarm-server setup apps`: creates the installation's sign-in, keeper and bee Apps through
+//! GitHub's manifest flow, stores their secrets in the SecretStore, writes only their references
+//! into the plane's settings, and walks the operator through the sign-in App's settings a
+//! manifest cannot hold. With `--recover` it first finishes an App that exists on GitHub without
+//! stored credentials or settings ([`recover`]).
 //!
-//! Every line [`run`] writes about a creation step is that step's report from
-//! [`mintswarm_github::app_creation`], the one model the dogfood script prints too through
+//! The roles are taken in [`APP_SPECS`] order, sign-in, keeper, bee, and only those without an
+//! `apps` entry are created: a rerun creates the roles a stopped run left, and with none left it
+//! only checks Device Flow. Every line [`run`] writes about a creation step is that step's report
+//! from [`mintswarm_github::app_creation`], the one model the dogfood script prints too through
 //! `setup app-report` ([`report`]): done and waiting reports on stdout, failed ones on stderr,
 //! each line after the command's `mintswarm-server setup apps: `. [`run`] goes in this order:
 //!
-//! 1. **The settings**, loaded; with `apps.sign-in` and its `client_id` already set it skips to
-//!    the walk-through (a rerun finishes a stopped run), and with `apps.sign-in` but no
-//!    `client_id` it refuses. These refusals, and a bad `--owner`, are plain lines.
-//! 2. **The checks before the page**, each a refusal with [`REFUSED`]: the `manifest` step runs
-//!    [`check_manifest`] on the manifest [`SIGN_IN_SPEC`] gives; the `key-store` step opens the
-//!    SecretStore, applies the embedded migrations as `migrate` does, and writes a probe version
-//!    of each of the three entries in one transaction that it rolls back; the `settings` step
-//!    inserts a placeholder `apps.sign-in` block into the settings text, writing nothing; and the
-//!    `name` step reads `GET /apps/NAME` with no credential, where a 200 means a public App
-//!    holds the name.
-//! 3. **The page** step binds the page listener and writes the page, which posts the manifest to
-//!    GitHub with a random state, served at `GET /` and written to [`PAGE_FILE`], mode 0600,
-//!    beside the settings file, removed when the code phase ends and on every exit, a stop by
-//!    [`run`]'s `stop` (SIGINT or SIGTERM in the binary) among them. Without the envoy's webhook
-//!    URL the manifest has no `hook_attributes`, and the command prints
-//!    `installation.webhook_url`'s warning.
-//! 4. **The form and the redirect**, both waiting: the code comes from `GET /callback` with exactly
-//!    one `code` and the `state`, on a loopback Host, or pasted at the prompt as the redirect
-//!    address or the bare code. The first valid one wins and the listener is shut down. A
-//!    callback or a pasted address with the right state but a code that is not of GitHub's form
-//!    gives the `code` step's failed report, and the run keeps waiting.
-//! 5. **The conversion**, once with [`convert_manifest`]: the code is dropped after its one call,
-//!    whatever the answer, and a failure names the App, GitHub's status, and the recovery.
-//! 6. **The writes**, one path that [`recover`] shares: the private key, client secret and webhook
-//!    secret, a random one when GitHub sent none, in one transaction; then an `apps.sign-in`
-//!    block of the slug, the id, the client id and the three references, inserted into the
-//!    settings text, read again for each try, with every other line kept. Each write is retried
-//!    [`WRITE_RETRIES`] times a second apart and then on each Enter, the values kept in memory
-//!    meanwhile. At the end of input a failed settings write gives the `--recover` command with
-//!    the App's client id, which finishes it from the stored entries.
-//! 7. **The permissions** step compares what GitHub created with [`SIGN_IN_SPEC`], and a
-//!    difference is reported but does not change the exit code.
-//! 8. **The walk-through**: the steps that turn on expiring user tokens and Device Flow on the
-//!    App's settings page, then a device-code request on each Enter until one succeeds.
+//! 1. **The settings**, loaded; it refuses `apps.sign-in` without its `client_id`, and names each
+//!    role whose `apps` entry is set. With every role set it skips to the walk-through. These
+//!    refusals, and a bad `--owner`, are plain lines.
+//! 2. **The checks before the page**, each a refusal with [`REFUSED`], for every missing role: the
+//!    `manifest` step runs [`check_manifest`] on the manifest the role's spec gives; the
+//!    `key-store` step opens the SecretStore, applies the embedded migrations as `migrate` does,
+//!    and writes a probe version of every missing role's entries in one transaction that it rolls
+//!    back; the `settings` step inserts a placeholder block for each missing role into the
+//!    settings text, writing nothing; and the `name` step reads `GET /apps/NAME` with no
+//!    credential, where a 200 means a public App holds the name.
+//! 3. With `--recover`, **the recovery** of the first missing role's App ([`recover`]), whose
+//!    writes are those of step 2.6; the roles after it are then created as below.
+//! 4. **One round per role still missing**, each written before the next starts, on the address
+//!    the first page listener was bound to:
+//!    1. **the page** step binds the page listener and writes the page, which posts the role's
+//!       manifest to GitHub with a fresh random state, served at `GET /` and written to
+//!       [`PAGE_FILE`], mode 0600, beside the settings file, removed when the code phase ends
+//!       and on every exit, a stop by [`run`]'s `stop` (SIGINT or SIGTERM in the binary) among
+//!       them. Without the role's webhook URL the manifest has no `hook_attributes`, and the
+//!       command prints `installation.webhook_url`'s warning once;
+//!    2. **the form and the redirect**, both waiting: the code comes from `GET /callback` with
+//!       exactly one `code` and the `state`, on a loopback Host, or pasted at the prompt as the
+//!       redirect address or the bare code. The first valid one wins and the listener is shut
+//!       down. A callback or a pasted address with the right state but a code that is not of
+//!       GitHub's form gives the `code` step's failed report, and the run keeps waiting;
+//!    3. **the conversion**, once with [`convert_manifest`]: the code is dropped after its one
+//!       call, whatever the answer, and a failure names the App, GitHub's status, and the
+//!       recovery;
+//!    4. **the writes**, one path that [`recover`] shares: the private key and the webhook
+//!       secret, a random one when GitHub sent none, with the sign-in App's client secret, in one
+//!       transaction; the keeper's and the bee's client secrets are dropped, never stored or
+//!       shown. Then an `apps.<role>` block of the slug, the id, the sign-in App's client id and
+//!       the references, inserted into the settings text, read again for each try, with every
+//!       other line kept. Each write is retried [`WRITE_RETRIES`] times a second apart and then
+//!       on each Enter, the values kept in memory meanwhile. At the end of input a failed
+//!       settings write gives the `--recover` command with the App's client id, which finishes
+//!       it from the stored entries;
+//!    5. **the permissions** step compares what GitHub created with the role's spec, and a
+//!       difference is reported but does not change the exit code.
+//! 5. **The walk-through**: the steps that turn on expiring user tokens and Device Flow on the
+//!    sign-in App's settings page, then a device-code request on each Enter until one succeeds.
 //!
 //! Stdin is read by one thread for the whole command, whose lines every phase takes from one
 //! channel. The code, the state, the pasted lines and the secrets are never written to stdout,
 //! stderr or an error: a refused line is reported only as "not a redirect address or code" or
 //! "state does not match". Exit codes are [`REFUSED`] before anything is created and [`FAILED`]
-//! after. A stop renders the `stopped` report of the step the run is at, or, in the
-//! walk-through, says to run the command again to finish Device Flow.
+//! after, once an `apps` block of this run is written included. A stop renders the `stopped`
+//! report of the step the run is at, or, in the walk-through, says to run the command again to
+//! finish Device Flow. Once this run has written an `apps` block, a failed or stopped step's
+//! report is followed by a line naming the blocks written and saying that a rerun creates the
+//! rest.
 
 mod recover;
 pub mod report;
@@ -72,7 +84,8 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::Html;
 use axum::routing::get;
 use mintswarm_config::{
-    PlaneConfig, SIGN_IN_SPEC, app_name, check_manifest, load_plane_config, manifest, parse_yaml,
+    APP_SPECS, AppSpec, PlaneConfig, app_name, check_manifest, load_plane_config, manifest,
+    parse_yaml,
 };
 use mintswarm_core::auth_service::web::CALLBACK_PATH;
 use mintswarm_core::auth_service::{Pool, host_pool, mint_login_token};
@@ -226,6 +239,7 @@ where
         step: Step::Manifest,
         facts: Box::new(base_facts(request, &name, None)),
         code: REFUSED,
+        written: Vec::new(),
     });
     let ended = {
         let steps = steps(request, host, stdin, stdout, &mut *stderr, &phase);
@@ -258,6 +272,8 @@ pub(crate) enum Phase {
         facts: Box<Facts>,
         /// The exit code of a stop at it.
         code: u8,
+        /// The roles whose `apps` block this run has written, in order.
+        written: Vec<AppRole>,
     },
     /// In the Device Flow walk-through of the stored App `slug`.
     Walk(String),
@@ -282,16 +298,23 @@ fn reach(phase: &Mutex<Phase>, next: Phase) {
     *phase.lock().unwrap_or_else(PoisonError::into_inner) = next;
 }
 
-/// Sets `phase` to `step` with `facts`, whose stop exits with `code`.
-fn at(phase: &Mutex<Phase>, step: Step, facts: &Facts, code: u8) {
+/// Sets `phase` to `step` with `facts`, after this run wrote the blocks of `written`, whose stop
+/// exits with `code`, or [`FAILED`] once a block is written.
+fn at(phase: &Mutex<Phase>, step: Step, facts: &Facts, code: u8, written: &[AppRole]) {
     reach(
         phase,
         Phase::At {
             step,
             facts: Box::new(facts.clone()),
-            code,
+            code: settled(code, written),
+            written: written.to_vec(),
         },
     );
+}
+
+/// `code`, or [`FAILED`] once this run has written the block of any of `written`.
+fn settled(code: u8, written: &[AppRole]) -> u8 {
+    if written.is_empty() { code } else { FAILED }
 }
 
 /// The lines and exit code of a stop in `phase`.
@@ -301,20 +324,41 @@ fn stopped(phase: Phase) -> (Vec<String>, u8) {
             step,
             mut facts,
             code,
+            written,
         } => {
             facts.detail = Some(BY_SIGNAL.to_owned());
-            (
-                report_lines(step, State::Failed(step.stopped()), *facts),
-                code,
-            )
+            let mut lines = report_lines(step, State::Failed(step.stopped()), *facts);
+            lines.extend(rest(&written));
+            (lines, code)
         }
         Phase::Walk(slug) => (vec![format!("{BY_SIGNAL}: {}", unconfirmed(&slug))], FAILED),
     }
 }
 
-/// The advice once `apps.sign-in` is set and Device Flow is not confirmed on `slug`.
+/// The advice once every `apps` block is written and Device Flow is not confirmed on `slug`.
 fn unconfirmed(slug: &str) -> String {
     format!("{slug} is stored, but Device Flow is unconfirmed; run setup apps again to finish")
+}
+
+/// The `apps` keys of `roles`, such as `apps.sign-in and apps.keeper`.
+fn keys_of(roles: &[AppRole]) -> String {
+    let keys: Vec<String> = roles.iter().map(|role| format!("apps.{role}")).collect();
+    match keys.split_last() {
+        None => String::new(),
+        Some((last, [])) => last.clone(),
+        Some((last, others)) => format!("{} and {last}", others.join(", ")),
+    }
+}
+
+/// The line that follows a failed or stopped step's report once this run has written the blocks
+/// of `written`: which, and what a rerun creates. `None` while none is written.
+fn rest(written: &[AppRole]) -> Option<String> {
+    (!written.is_empty()).then(|| {
+        format!(
+            "this run wrote {}; a rerun creates only the Apps whose apps entry is not set",
+            keys_of(written)
+        )
+    })
 }
 
 /// The lines of `step`'s report in `state` from `facts`, or, should the facts not make one, a
@@ -387,6 +431,18 @@ fn recover_command(request: &Request, client_id: Option<&str>, key: bool) -> Str
     command
 }
 
+/// The specs of the roles `setup apps` creates, in [`APP_SPECS`] order.
+static SPECS: [AppSpec; 3] = APP_SPECS;
+
+/// The sign-in App `config` names with its client id, as the walk-through needs it.
+fn set_sign_in(config: &PlaneConfig) -> Option<Created> {
+    let app = config.apps.get(&AppRole::SignIn)?;
+    Some(Created {
+        slug: app.slug.clone(),
+        client_id: app.client_id.clone()?,
+    })
+}
+
 /// The steps of [`run`], which keep `phase` as they go.
 async fn steps<L>(
     request: &Request,
@@ -414,73 +470,111 @@ where
         return refuse(stderr, "--owner is not an account name", REFUSED);
     }
     let mut lines = Lines::read(stdin);
-    let name = app_name(&request.base_name, AppRole::SignIn);
-    let mut out = Out {
-        request,
-        config: &config,
-        name,
-        stdout,
-        stderr,
-        phase,
-    };
-    if let Some(recovery) = &request.recovery {
-        if config.apps.contains_key(&AppRole::SignIn) {
+    if config
+        .apps
+        .get(&AppRole::SignIn)
+        .is_some_and(|app| app.client_id.is_none())
+    {
+        return refuse(
+            stderr,
+            "apps.sign-in is set without a client_id; give it the App's client id, or remove \
+             apps.sign-in to create a new App",
+            REFUSED,
+        );
+    }
+    let mut missing: Vec<&'static AppSpec> = Vec::new();
+    for spec in &SPECS {
+        if config.apps.contains_key(&spec.role) {
+            say(
+                stdout,
+                &format!("apps.{} is set: creating nothing for it", spec.role),
+            );
+        } else {
+            missing.push(spec);
+        }
+    }
+    let Some(&first) = missing.first() else {
+        if request.recovery.is_some() {
             return refuse(
-                out.stderr,
-                "apps.sign-in is set: --recover finishes only an App whose settings are not \
+                stderr,
+                "every apps entry is set: --recover finishes only an App whose settings are not \
                  written; run setup apps without --recover to check Device Flow",
                 REFUSED,
             );
         }
-        return recover::run(&mut out, recovery, host, &mut lines).await;
-    }
-    if let Some(app) = config.apps.get(&AppRole::SignIn) {
-        let Some(client_id) = &app.client_id else {
-            return refuse(
-                out.stderr,
-                "apps.sign-in is set without a client_id; give it the App's client id, or remove \
-                 apps.sign-in to create a new App",
-                REFUSED,
-            );
+        let Some(app) = set_sign_in(&config) else {
+            return refuse(stderr, "apps.sign-in holds no client_id", REFUSED);
         };
-        say(
-            out.stdout,
-            &format!(
-                "apps.sign-in is set: creating nothing, checking Device Flow on {}",
-                app.slug
-            ),
-        );
-        let app = Created {
-            slug: app.slug.clone(),
-            client_id: client_id.clone(),
-        };
+        say(stdout, &format!("checking Device Flow on {}", app.slug));
         reach(phase, Phase::Walk(app.slug.clone()));
         return walk_through(
             &config,
             &app,
             request.owner.as_deref(),
             &mut lines,
-            out.stdout,
-            out.stderr,
+            stdout,
+            stderr,
         )
         .await;
+    };
+    let mut out = Out {
+        request,
+        config: &config,
+        spec: first,
+        name: app_name(&request.base_name, first.role),
+        written: Vec::new(),
+        bound: None,
+        stdout,
+        stderr,
+        phase,
+    };
+    // A recovery finishes the first missing role's App, and the rest are created after it.
+    let creating = if request.recovery.is_some() {
+        &missing[1..]
+    } else {
+        &missing[..]
+    };
+    let Some(store) = checks(&mut out, &missing, creating, &text, host).await else {
+        return REFUSED;
+    };
+    let mut sign_in = set_sign_in(&config);
+    if let Some(recovery) = &request.recovery {
+        out.take_up(first);
+        match recover::run(&mut out, recovery, &store, &mut lines).await {
+            Ok(Some(app)) => sign_in = Some(app),
+            Ok(None) => {}
+            Err(code) => return code,
+        }
     }
-    create(&mut out, &text, host, &mut lines).await
+    create(&mut out, creating, &store, sign_in, &mut lines).await
 }
 
-/// What every step of a run writes with: the request, the settings, the App's name, stdout,
-/// stderr and the phase a stop reads.
+/// What every step of a run writes with: the request, the settings, the App at hand, what this
+/// run has written, stdout, stderr and the phase a stop reads.
 pub(crate) struct Out<'a> {
     request: &'a Request,
     config: &'a PlaneConfig,
+    /// The spec of the App at hand.
+    spec: &'static AppSpec,
+    /// Its name.
     name: String,
+    /// The roles whose `apps` block this run has written, in order.
+    written: Vec<AppRole>,
+    /// The address the first page listener was bound to, where every later one listens.
+    bound: Option<SocketAddr>,
     stdout: &'a mut (dyn Write + Send),
     stderr: &'a mut (dyn Write + Send),
     phase: &'a Mutex<Phase>,
 }
 
 impl Out<'_> {
-    /// The facts every report of this run starts from.
+    /// Takes up the App of `spec`.
+    fn take_up(&mut self, spec: &'static AppSpec) {
+        self.spec = spec;
+        self.name = app_name(&self.request.base_name, spec.role);
+    }
+
+    /// The facts every report of the App at hand starts from.
     fn facts(&self) -> Facts {
         base_facts(self.request, &self.name, Some(self.config))
     }
@@ -490,14 +584,26 @@ impl Out<'_> {
         show(self.stdout, self.stderr, step, state, facts);
     }
 
-    /// Shows `step`'s failure with `outcome` from `facts` and gives `code`.
+    /// Shows `step`'s failure with `outcome` from `facts`, then what this run has written, and
+    /// gives `code`, or [`FAILED`] once a block is written.
     fn fail(&mut self, step: Step, outcome: Outcome, facts: &Facts, code: u8) -> u8 {
-        fail(self.stderr, step, outcome, facts, code)
+        let code = fail(
+            self.stderr,
+            step,
+            outcome,
+            facts,
+            settled(code, &self.written),
+        );
+        if let Some(line) = rest(&self.written) {
+            tell(self.stderr, &line);
+        }
+        code
     }
 
-    /// Sets the phase to `step` with `facts`, whose stop exits with `code`.
+    /// Sets the phase to `step` with `facts`, whose stop exits with `code`, or [`FAILED`] once a
+    /// block is written.
     fn at(&self, step: Step, facts: &Facts, code: u8) {
-        at(self.phase, step, facts, code);
+        at(self.phase, step, facts, code, &self.written);
     }
 }
 
@@ -507,10 +613,98 @@ pub(crate) struct Store {
     pool: Pool,
 }
 
+/// Step 2 of the module doc for the Apps of `missing`, of which `creating` are to be created:
+/// the store once every check has passed, or `None` after a refusal, which it reports.
+async fn checks<L>(
+    out: &mut Out<'_>,
+    missing: &[&'static AppSpec],
+    creating: &[&'static AppSpec],
+    text: &str,
+    host: HostEnv<'_, L>,
+) -> Option<Store> {
+    let request = out.request;
+    let config = out.config;
+    let callback = format!("{}{CALLBACK_PATH}", config.installation.public_origin);
+    let planned = format!("http://127.0.0.1:{}/callback", request.page_listen.port());
+    for &spec in creating {
+        out.take_up(spec);
+        let facts = out.facts();
+        out.at(Step::Manifest, &facts, REFUSED);
+        let checked = manifest(
+            spec,
+            &request.base_name,
+            &config.installation,
+            &planned,
+            &callback,
+        );
+        let refused = check_manifest(&checked, spec);
+        if !refused.is_empty() {
+            let mut facts = facts;
+            facts.fields = refused;
+            out.fail(Step::Manifest, Outcome::Invalid, &facts, REFUSED);
+            return None;
+        }
+        out.show(Step::Manifest, State::Done, &facts);
+    }
+    let entries: Vec<Entries> = missing
+        .iter()
+        .map(|spec| Entries::of(&app_name(&request.base_name, spec.role), spec.role))
+        .collect();
+    let store = open_store(out, host, &entries).await?;
+    let mut edited = text.to_owned();
+    for &spec in missing {
+        out.take_up(spec);
+        let facts = out.facts();
+        out.at(Step::Settings, &facts, REFUSED);
+        let placeholder = AppBlock {
+            role: spec.role,
+            slug: out.name.clone(),
+            id: 1,
+            client_id: (spec.role == AppRole::SignIn).then(|| "placeholder".to_owned()),
+            entries: Entries::of(&out.name, spec.role),
+        };
+        match insert_app(&edited, &placeholder) {
+            Ok(next) => edited = next,
+            Err(error) => {
+                let facts = with_detail(&facts, error.to_string());
+                out.fail(Step::Settings, Outcome::NotInsertable, &facts, REFUSED);
+                return None;
+            }
+        }
+        out.show(Step::Settings, State::Done, &facts);
+    }
+    for &spec in creating {
+        out.take_up(spec);
+        let facts = out.facts();
+        out.at(Step::Name, &facts, REFUSED);
+        match public_app(&config.github.api, &out.name).await {
+            PublicApp::Taken => {
+                out.fail(Step::Name, Outcome::Taken, &facts, REFUSED);
+                return None;
+            }
+            PublicApp::FreeOrPrivate => {
+                let mut free = facts.clone();
+                free.status = Some(404);
+                out.show(Step::Name, State::Waiting, &free);
+            }
+            PublicApp::Unchecked { status } => {
+                let mut unchecked = facts.clone();
+                unchecked.status = status;
+                out.show(Step::Name, State::Waiting, &unchecked);
+            }
+        }
+    }
+    Some(store)
+}
+
 /// The `key-store` step before anything is created: opens the store, applies the migrations and
-/// writes a probe version of each entry of `name` in a transaction it rolls back. Reports done,
-/// or the failure, which gives `None`.
-pub(crate) async fn open_store<L>(out: &mut Out<'_>, host: HostEnv<'_, L>) -> Option<Store> {
+/// writes a probe version of each of `entries` in a transaction it rolls back. Reports done, or
+/// the failure, which gives `None`.
+async fn open_store<L>(
+    out: &mut Out<'_>,
+    host: HostEnv<'_, L>,
+    entries: &[Entries],
+) -> Option<Store> {
     let facts = out.facts();
     out.at(Step::KeyStore, &facts, REFUSED);
     let failed = |out: &mut Out<'_>, detail: String| {
@@ -560,9 +754,8 @@ pub(crate) async fn open_store<L>(out: &mut Out<'_>, host: HostEnv<'_, L>) -> Op
         Ok(pool) => pool,
         Err(error) => return failed(out, chain(&error)),
     };
-    let entries = Entries::of(&out.name);
     let probed = match PgTx::begin(&pool).await {
-        Ok(tx) => probe(tx, &store, &entries).await,
+        Ok(tx) => probe(tx, &store, entries).await,
         Err(error) => Err(error.into()),
     };
     if let Err(error) = probed {
@@ -576,29 +769,33 @@ pub(crate) async fn open_store<L>(out: &mut Out<'_>, host: HostEnv<'_, L>) -> Op
     Some(Store { store, pool })
 }
 
-/// The three SecretStore entries of the App `slug`.
+/// The SecretStore entries of the App `slug` that plays `role`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entries {
     /// `<slug>-private-key`.
     pub private_key: SecretRef,
-    /// `<slug>-client-secret`.
-    pub client_secret: SecretRef,
+    /// `<slug>-client-secret`, for the sign-in App alone: the keeper and the bee use none.
+    pub client_secret: Option<SecretRef>,
     /// `<slug>-webhook-secret`.
     pub webhook_secret: SecretRef,
 }
 
 impl Entries {
-    /// The entries of the App `slug`.
-    pub fn of(slug: &str) -> Self {
+    /// The entries of the App `slug` that plays `role`.
+    pub fn of(slug: &str, role: AppRole) -> Self {
         Self {
             private_key: SecretRef(format!("{slug}-private-key")),
-            client_secret: SecretRef(format!("{slug}-client-secret")),
+            client_secret: (role == AppRole::SignIn)
+                .then(|| SecretRef(format!("{slug}-client-secret"))),
             webhook_secret: SecretRef(format!("{slug}-webhook-secret")),
         }
     }
 
-    fn all(&self) -> [&SecretRef; 3] {
-        [&self.private_key, &self.client_secret, &self.webhook_secret]
+    fn all(&self) -> Vec<&SecretRef> {
+        let mut all = vec![&self.private_key];
+        all.extend(&self.client_secret);
+        all.push(&self.webhook_secret);
+        all
     }
 
     /// The entries' names, as a report lists what is stored.
@@ -607,21 +804,21 @@ impl Entries {
     }
 }
 
-/// Writes a probe version of each entry in `tx` and rolls it back.
+/// Writes a probe version of each of `entries` in `tx` and rolls it back.
 async fn probe(
     tx: PgTx,
     store: &PgSecretStore,
-    entries: &Entries,
+    entries: &[Entries],
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    for entry in entries.all() {
+    for entry in entries.iter().flat_map(Entries::all) {
         store.write(&tx, entry, PROBE).await?;
     }
     tx.rollback().await?;
     Ok(())
 }
 
-/// The created App, as the walk-through needs it.
-struct Created {
+/// The sign-in App, as the walk-through needs it.
+pub(crate) struct Created {
     slug: String,
     client_id: String,
 }
@@ -633,70 +830,72 @@ pub(crate) struct Stored {
     pub(crate) slug: String,
     /// The App's id.
     pub(crate) id: u64,
-    /// The App's client id.
+    /// The App's client id, which only the sign-in App's block holds, and the `--recover`
+    /// command names for every App.
     pub(crate) client_id: String,
-    /// The entries to write, each with its value: all three at creation, the changed ones in a
-    /// recovery.
+    /// The entries to write, each with its value: all of the role's at creation, the changed
+    /// ones in a recovery.
     pub(crate) values: Vec<(SecretRef, SecretBytes)>,
     /// The permissions and events GitHub gave the App, `None` when its answer listed them in a
     /// shape that cannot be compared.
     pub(crate) grants: Option<Grants>,
 }
 
-/// Steps 2 to 8 of the module doc, for a new App.
-async fn create<L>(out: &mut Out<'_>, text: &str, host: HostEnv<'_, L>, lines: &mut Lines) -> u8 {
+/// Step 4 of the module doc for each of `creating`, then step 5, with `sign_in` the sign-in App
+/// when it is already stored.
+async fn create(
+    out: &mut Out<'_>,
+    creating: &[&'static AppSpec],
+    store: &Store,
+    mut sign_in: Option<Created>,
+    lines: &mut Lines,
+) -> u8 {
+    let config = out.config;
+    if creating
+        .iter()
+        .any(|spec| config.installation.webhook_url(spec.role).is_none())
+        && let Some(warning) = config.installation.webhook_warning()
+    {
+        tell(out.stderr, &warning);
+    }
+    for &spec in creating {
+        out.take_up(spec);
+        match one_round(out, store, lines).await {
+            Ok(Some(app)) => sign_in = Some(app),
+            Ok(None) => {}
+            Err(code) => return code,
+        }
+    }
+    let Some(app) = sign_in else {
+        return refuse(
+            out.stderr,
+            "apps.sign-in holds no client_id, so Device Flow cannot be checked",
+            FAILED,
+        );
+    };
+    reach(out.phase, Phase::Walk(app.slug.clone()));
+    walk_through(
+        config,
+        &app,
+        out.request.owner.as_deref(),
+        lines,
+        out.stdout,
+        out.stderr,
+    )
+    .await
+}
+
+/// Steps 4.1 to 4.5 of the module doc for the App at hand: the sign-in App once it is stored,
+/// `None` for the keeper and the bee, or the exit code of a failure, which it reports.
+async fn one_round(
+    out: &mut Out<'_>,
+    store: &Store,
+    lines: &mut Lines,
+) -> Result<Option<Created>, u8> {
     let request = out.request;
     let config = out.config;
     let facts = out.facts();
-    let callback = format!("{}{CALLBACK_PATH}", config.installation.public_origin);
-    let planned = format!("http://127.0.0.1:{}/callback", request.page_listen.port());
-    let checked = manifest(
-        &SIGN_IN_SPEC,
-        &request.base_name,
-        &config.installation,
-        &planned,
-        &callback,
-    );
-    let refused = check_manifest(&checked, &SIGN_IN_SPEC);
-    if !refused.is_empty() {
-        let mut facts = facts.clone();
-        facts.fields = refused;
-        return out.fail(Step::Manifest, Outcome::Invalid, &facts, REFUSED);
-    }
-    out.show(Step::Manifest, State::Done, &facts);
-    let Some(store) = open_store(out, host).await else {
-        return REFUSED;
-    };
-    out.at(Step::Settings, &facts, REFUSED);
-    let placeholder = SignIn {
-        slug: out.name.clone(),
-        id: 1,
-        client_id: "placeholder".to_owned(),
-        entries: Entries::of(&out.name),
-    };
-    if let Err(error) = insert_sign_in(text, &placeholder) {
-        let facts = with_detail(&facts, error.to_string());
-        return out.fail(Step::Settings, Outcome::NotInsertable, &facts, REFUSED);
-    }
-    out.show(Step::Settings, State::Done, &facts);
-    out.at(Step::Name, &facts, REFUSED);
-    match public_app(&config.github.api, &out.name).await {
-        PublicApp::Taken => return out.fail(Step::Name, Outcome::Taken, &facts, REFUSED),
-        PublicApp::FreeOrPrivate => {
-            let mut free = facts.clone();
-            free.status = Some(404);
-            out.show(Step::Name, State::Waiting, &free);
-        }
-        PublicApp::Unchecked { status } => {
-            let mut unchecked = facts.clone();
-            unchecked.status = status;
-            out.show(Step::Name, State::Waiting, &unchecked);
-        }
-    }
-    let code = match page_and_code(out, lines).await {
-        Ok(code) => code,
-        Err(exit) => return exit,
-    };
+    let code = page_and_code(out, lines).await?;
     let mut converting = facts.clone();
     converting.recover = Some(recover_command(request, None, true));
     out.at(Step::Conversion, &converting, FAILED);
@@ -713,7 +912,7 @@ async fn create<L>(out: &mut Out<'_>, text: &str, host: HostEnv<'_, L>, lines: &
                 }
             };
             converting.status = status;
-            return out.fail(Step::Conversion, outcome, &converting, FAILED);
+            return Err(out.fail(Step::Conversion, outcome, &converting, FAILED));
         }
     };
     drop(code);
@@ -727,31 +926,31 @@ async fn create<L>(out: &mut Out<'_>, text: &str, host: HostEnv<'_, L>, lines: &
             Ok(secret) => SecretBytes::new(secret.into_bytes()),
             Err(_) => {
                 let facts = with_detail(&made, "no webhook secret could be made");
-                return out.fail(Step::KeyStore, Outcome::WriteFailed, &facts, FAILED);
+                return Err(out.fail(Step::KeyStore, Outcome::WriteFailed, &facts, FAILED));
             }
         },
     };
-    let entries = Entries::of(&converted.slug);
+    let entries = Entries::of(&converted.slug, out.spec.role);
+    let mut values = vec![(entries.private_key.clone(), converted.pem.clone())];
+    // The keeper's and the bee's client secrets are dropped with `converted`, never stored.
+    if let Some(client_secret) = &entries.client_secret {
+        values.push((client_secret.clone(), converted.client_secret.clone()));
+    }
+    values.push((entries.webhook_secret, webhook_secret));
     let stored = Stored {
         slug: converted.slug.clone(),
         id: converted.id,
         client_id: converted.client_id.clone(),
-        values: vec![
-            (entries.private_key.clone(), converted.pem.clone()),
-            (
-                entries.client_secret.clone(),
-                converted.client_secret.clone(),
-            ),
-            (entries.webhook_secret, webhook_secret),
-        ],
+        values,
         grants: converted.grants.clone(),
     };
     drop(converted);
-    finish(out, &store, stored, lines).await
+    finish(out, store, stored, lines).await
 }
 
-/// Steps 3 and 4 of the module doc: the page, the form and the redirect, giving the code, or
-/// the exit code of a failure, which it reports.
+/// Steps 4.1 and 4.2 of the module doc: the page, the form and the redirect, giving the code, or
+/// the exit code of a failure, which it reports. The first page listener is bound to
+/// `page_listen`, and every later one to the address that first bind gave.
 async fn page_and_code(out: &mut Out<'_>, lines: &mut Lines) -> Result<ManifestCode, u8> {
     let request = out.request;
     let config = out.config;
@@ -761,26 +960,20 @@ async fn page_and_code(out: &mut Out<'_>, lines: &mut Lines) -> Result<ManifestC
         let facts = with_detail(&facts, detail);
         Err(out.fail(Step::Page, Outcome::NotServed, &facts, REFUSED))
     };
-    let listener = match TcpListener::bind(request.page_listen).await {
+    let address = out.bound.unwrap_or(request.page_listen);
+    let listener = match TcpListener::bind(address).await {
         Ok(listener) => listener,
         Err(error) => {
-            return not_served(
-                out,
-                format!("cannot listen on {}: {error}", request.page_listen),
-            );
+            return not_served(out, format!("cannot listen on {address}: {error}"));
         }
     };
-    let bound = listener.local_addr().unwrap_or(request.page_listen);
+    let bound = listener.local_addr().unwrap_or(address);
+    out.bound = Some(bound);
     let port = bound.port();
     let redirect = format!("http://127.0.0.1:{port}/callback");
     let callback = format!("{}{CALLBACK_PATH}", config.installation.public_origin);
-    if config.installation.webhook_url(AppRole::SignIn).is_none()
-        && let Some(warning) = config.installation.webhook_warning()
-    {
-        tell(out.stderr, &warning);
-    }
     let manifest = manifest(
-        &SIGN_IN_SPEC,
+        out.spec,
         &request.base_name,
         &config.installation,
         &redirect,
@@ -827,21 +1020,23 @@ async fn page_and_code(out: &mut Out<'_>, lines: &mut Lines) -> Result<ManifestC
     Ok(code)
 }
 
-/// Step 6 and on, the path creation and recovery share: writes `stored`'s values in one retried
-/// transaction, then the `apps.sign-in` block into the settings file, read again for each try;
-/// then compares the App's permissions and events with [`SIGN_IN_SPEC`]'s and walks through
-/// Device Flow.
+/// Step 4.4 and on, the path creation and recovery share: writes `stored`'s values in one retried
+/// transaction, then the App's `apps.<role>` block into the settings file, read again for each
+/// try; then compares the App's permissions and events with its role's spec. Gives the sign-in
+/// App for the walk-through, `None` for the keeper and the bee, or the exit code of a failure,
+/// which it reports.
 pub(crate) async fn finish(
     out: &mut Out<'_>,
     store: &Store,
     stored: Stored,
     lines: &mut Lines,
-) -> u8 {
+) -> Result<Option<Created>, u8> {
     let request = out.request;
+    let spec = out.spec;
     let mut facts = out.facts();
     stored.slug.clone_into(&mut facts.name);
     facts.id = Some(stored.id);
-    let entries = Entries::of(&stored.slug);
+    let entries = Entries::of(&stored.slug, spec.role);
     if !stored.values.is_empty() {
         let mut storing = facts.clone();
         storing.recover = Some(recover_command(request, Some(&stored.client_id), true));
@@ -862,15 +1057,17 @@ pub(crate) async fn finish(
         )
         .await;
         if !written {
-            return out.fail(Step::KeyStore, Outcome::WriteFailed, &storing, FAILED);
+            return Err(out.fail(Step::KeyStore, Outcome::WriteFailed, &storing, FAILED));
         }
     }
     drop(stored.values);
     out.show(Step::KeyStore, State::Done, &facts);
-    let block = SignIn {
+    let sign_in = spec.role == AppRole::SignIn;
+    let block = AppBlock {
+        role: spec.role,
         slug: stored.slug.clone(),
         id: stored.id,
-        client_id: stored.client_id.clone(),
+        client_id: sign_in.then(|| stored.client_id.clone()),
         entries: entries.clone(),
     };
     let mut writing = facts.clone();
@@ -893,9 +1090,10 @@ pub(crate) async fn finish(
     )
     .await;
     if !written {
-        return out.fail(Step::Settings, Outcome::WriteFailed, &writing, FAILED);
+        return Err(out.fail(Step::Settings, Outcome::WriteFailed, &writing, FAILED));
     }
     out.show(Step::Settings, State::Done, &facts);
+    out.written.push(spec.role);
     out.at(Step::Permissions, &facts, FAILED);
     match &stored.grants {
         None => out.show(
@@ -905,8 +1103,8 @@ pub(crate) async fn finish(
         ),
         Some(grants) => {
             let differ = differences(
-                SIGN_IN_SPEC.default_permissions,
-                SIGN_IN_SPEC.events,
+                spec.default_permissions,
+                spec.events,
                 &grants.permissions,
                 &grants.events,
             );
@@ -919,20 +1117,10 @@ pub(crate) async fn finish(
             }
         }
     }
-    let app = Created {
+    Ok(sign_in.then_some(Created {
         slug: stored.slug,
         client_id: stored.client_id,
-    };
-    reach(out.phase, Phase::Walk(app.slug.clone()));
-    walk_through(
-        out.config,
-        &app,
-        request.owner.as_deref(),
-        lines,
-        out.stdout,
-        out.stderr,
-    )
-    .await
+    }))
 }
 
 /// Why one try of the settings write failed.
@@ -950,9 +1138,9 @@ enum SettingsError {
 }
 
 /// Reads the settings at `path`, inserts `block` and writes them back, every other line kept.
-fn write_settings(path: &Path, block: &SignIn) -> Result<(), SettingsError> {
+fn write_settings(path: &Path, block: &AppBlock) -> Result<(), SettingsError> {
     let text = fs::read_to_string(path).map_err(SettingsError::Read)?;
-    let edited = insert_sign_in(&text, block)?;
+    let edited = insert_app(&text, block)?;
     replace(path, &edited).map_err(SettingsError::Write)
 }
 
@@ -1096,6 +1284,8 @@ async fn code_phase(
         .is_err()
     {
         server.abort();
+        // Awaited so that the listener is closed before the next round binds its address.
+        let _ = server.await;
     }
     code
 }
@@ -1254,49 +1444,70 @@ where
     }
 }
 
-/// The `apps.sign-in` block `setup apps` writes.
+/// The `apps.<role>` block `setup apps` writes for one App.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SignIn {
+pub struct AppBlock {
+    /// The role the App plays, whose name is the block's key under `apps`.
+    pub role: AppRole,
     /// The App's slug.
     pub slug: String,
     /// The App's id.
     pub id: u64,
-    /// The App's client id.
-    pub client_id: String,
+    /// The App's client id, for the sign-in App alone.
+    pub client_id: Option<String>,
     /// The entries of its secrets.
     pub entries: Entries,
 }
 
-impl SignIn {
+impl AppBlock {
     /// The block's lines under an `apps:` mapping indented by `indent`.
     fn yaml(&self, indent: &str) -> String {
         let child = format!("{indent}{indent}");
-        format!(
-            "{indent}sign-in:\n{child}slug: {}\n{child}id: {}\n{child}client_id: {}\n\
-             {child}private_key: {}\n{child}client_secret: {}\n{child}webhook_secret: {}\n",
+        let mut yaml = format!(
+            "{indent}{}:\n{child}slug: {}\n{child}id: {}\n",
+            self.role,
             flow_scalar(&self.slug),
             self.id,
-            flow_scalar(&self.client_id),
-            flow_scalar(&self.entries.private_key.0),
-            flow_scalar(&self.entries.client_secret.0),
-            flow_scalar(&self.entries.webhook_secret.0),
-        )
+        );
+        if let Some(client_id) = &self.client_id {
+            yaml.push_str(&format!("{child}client_id: {}\n", flow_scalar(client_id)));
+        }
+        yaml.push_str(&format!(
+            "{child}private_key: {}\n",
+            flow_scalar(&self.entries.private_key.0)
+        ));
+        if let Some(client_secret) = &self.entries.client_secret {
+            yaml.push_str(&format!(
+                "{child}client_secret: {}\n",
+                flow_scalar(&client_secret.0)
+            ));
+        }
+        yaml.push_str(&format!(
+            "{child}webhook_secret: {}\n",
+            flow_scalar(&self.entries.webhook_secret.0)
+        ));
+        yaml
     }
 
     /// The block as the settings read it back.
     fn value(&self) -> Value {
-        json!({
+        let mut value = json!({
             "slug": self.slug,
             "id": self.id,
-            "client_id": self.client_id,
             "private_key": self.entries.private_key.0,
-            "client_secret": self.entries.client_secret.0,
             "webhook_secret": self.entries.webhook_secret.0,
-        })
+        });
+        if let Some(client_id) = &self.client_id {
+            value["client_id"] = json!(client_id);
+        }
+        if let Some(client_secret) = &self.entries.client_secret {
+            value["client_secret"] = json!(client_secret.0);
+        }
+        value
     }
 }
 
-/// Why the `apps.sign-in` block could not be inserted.
+/// Why an `apps` block could not be inserted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum InsertError {
     /// `apps` is written in flow style, or with a value on its own line.
@@ -1305,8 +1516,10 @@ pub enum InsertError {
     /// The settings name `apps` more than once at the top level.
     #[error("apps appears more than once")]
     Repeated,
-    /// The edited text does not read back as the original with `apps.sign-in` added.
-    #[error("the edited settings do not read back as the original with apps.sign-in added")]
+    /// The edited text does not read back as the original with only the block added.
+    #[error(
+        "the edited settings do not read back as the original with only the new apps entry added"
+    )]
     Mismatch,
 }
 
@@ -1318,8 +1531,8 @@ fn apps_rest(content: &str) -> Option<&str> {
 
 /// `text` with `block` added as the last entry of its block-style top-level `apps` mapping, or a
 /// new `apps:` at its end when it has none, every other line's bytes kept. The result is checked
-/// by reading it back: it must parse as the original with only `apps.sign-in` added.
-pub fn insert_sign_in(text: &str, block: &SignIn) -> Result<String, InsertError> {
+/// by reading it back: it must parse as the original with only `apps.<role>` of the block added.
+pub fn insert_app(text: &str, block: &AppBlock) -> Result<String, InsertError> {
     let lines = lines(text);
     let mut found = lines
         .iter()
@@ -1379,8 +1592,8 @@ pub fn insert_sign_in(text: &str, block: &SignIn) -> Result<String, InsertError>
     Ok(edited)
 }
 
-/// Whether `edited` reads back as `original` with only `apps.sign-in` set to `block`.
-fn check_insertion(original: &str, edited: &str, block: &SignIn) -> Result<(), InsertError> {
+/// Whether `edited` reads back as `original` with only `apps.<role>` set to `block`.
+fn check_insertion(original: &str, edited: &str, block: &AppBlock) -> Result<(), InsertError> {
     let mut expected = if original.trim().is_empty() {
         json!({})
     } else {
@@ -1392,10 +1605,11 @@ fn check_insertion(original: &str, edited: &str, block: &SignIn) -> Result<(), I
         *apps = json!({});
     }
     let apps = apps.as_object_mut().ok_or(InsertError::Mismatch)?;
-    if apps.contains_key("sign-in") {
+    let key = block.role.as_str();
+    if apps.contains_key(key) {
         return Err(InsertError::Mismatch);
     }
-    apps.insert("sign-in".to_owned(), block.value());
+    apps.insert(key.to_owned(), block.value());
     let read = parse_yaml(edited).map_err(|_| InsertError::Mismatch)?;
     if read == expected {
         Ok(())
@@ -1404,8 +1618,8 @@ fn check_insertion(original: &str, edited: &str, block: &SignIn) -> Result<(), I
     }
 }
 
-/// Step 6: the settings steps for `app`, then a device-code request on each line until one
-/// succeeds.
+/// Step 5: the settings steps for the sign-in App `app`, then a device-code request on each line
+/// until one succeeds.
 async fn walk_through(
     config: &PlaneConfig,
     app: &Created,
@@ -1488,13 +1702,14 @@ mod tests {
     use std::cell::Cell;
     use std::time::Duration;
 
+    use mintswarm_domain::project::AppRole;
     use tokio::sync::mpsc;
 
     use mintswarm_github::app_creation::{Facts, Step};
 
     use super::{
-        Entries, FAILED, Input, InsertError, Lines, Pasted, Phase, REFUSED, SignIn, code_and_state,
-        insert_sign_in, pasted, same, stopped, write_with_retries,
+        AppBlock, Entries, FAILED, Input, InsertError, Lines, Pasted, Phase, REFUSED,
+        code_and_state, insert_app, pasted, same, stopped, write_with_retries,
     };
 
     #[derive(Debug, thiserror::Error)]
@@ -1566,6 +1781,7 @@ mod tests {
             step,
             facts: Box::new(Facts::new("mintswarm-acme")),
             code,
+            written: Vec::new(),
         };
         let (lines, code) = stopped(at(Step::Manifest, REFUSED));
         assert_eq!(code, REFUSED);
@@ -1579,6 +1795,21 @@ mod tests {
         assert_eq!(
             lines[0],
             "redirect: failed: no redirect came from GitHub (stopped by a signal)"
+        );
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        let (lines, code) = stopped(Phase::At {
+            step: Step::Page,
+            facts: Box::new(Facts::new("mintswarm-acme-keeper")),
+            code: FAILED,
+            written: vec![AppRole::SignIn],
+        });
+        assert_eq!(code, FAILED);
+        assert_eq!(
+            lines.last().map(String::as_str),
+            Some(
+                "this run wrote apps.sign-in; a rerun creates only the Apps whose apps entry is \
+                 not set"
+            )
         );
         let (lines, code) = stopped(Phase::Walk("mintswarm-acme".to_owned()));
         assert_eq!(code, FAILED);
@@ -1624,19 +1855,30 @@ mod tests {
         assert!(!same("abc", "ab"));
     }
 
-    fn block() -> SignIn {
-        SignIn {
+    fn block() -> AppBlock {
+        AppBlock {
+            role: AppRole::SignIn,
             slug: "mintswarm-acme".to_owned(),
             id: 42,
-            client_id: "Iv1abc".to_owned(),
-            entries: Entries::of("mintswarm-acme"),
+            client_id: Some("Iv1abc".to_owned()),
+            entries: Entries::of("mintswarm-acme", AppRole::SignIn),
+        }
+    }
+
+    fn keeper() -> AppBlock {
+        AppBlock {
+            role: AppRole::Keeper,
+            slug: "mintswarm-acme-keeper".to_owned(),
+            id: 43,
+            client_id: None,
+            entries: Entries::of("mintswarm-acme-keeper", AppRole::Keeper),
         }
     }
 
     #[test]
     fn the_block_goes_under_an_existing_apps_mapping_and_keeps_every_line() {
         let text = "listen: 127.0.0.1:8080 # the plane\napps:\n    bee: { slug: b, id: 1, private_key: k }\n# a comment\nsecret_store: {}\n";
-        let edited = insert_sign_in(text, &block()).expect("the block is inserted");
+        let edited = insert_app(text, &block()).expect("the block is inserted");
         assert!(edited.starts_with(
             "listen: 127.0.0.1:8080 # the plane\napps:\n    bee: { slug: b, id: 1, private_key: k }\n    sign-in:\n        slug: mintswarm-acme\n"
         ), "{edited}");
@@ -1648,22 +1890,40 @@ mod tests {
 
     #[test]
     fn without_apps_a_new_mapping_is_appended() {
-        let edited = insert_sign_in("listen: 127.0.0.1:8080", &block()).expect("inserted");
+        let edited = insert_app("listen: 127.0.0.1:8080", &block()).expect("inserted");
         assert!(
             edited.starts_with(
                 "listen: 127.0.0.1:8080\napps:\n  sign-in:\n    slug: mintswarm-acme\n"
             ),
             "{edited}"
         );
-        let edited = insert_sign_in("apps:\nlisten: 1\n", &block()).expect("inserted");
+        let edited = insert_app("apps:\nlisten: 1\n", &block()).expect("inserted");
         assert!(edited.starts_with("apps:\n  sign-in:\n"), "{edited}");
     }
 
     #[test]
     fn a_flow_style_apps_is_refused() {
         assert_eq!(
-            insert_sign_in("apps: {}\n", &block()),
+            insert_app("apps: {}\n", &block()),
             Err(InsertError::NotBlock)
+        );
+    }
+
+    #[test]
+    fn a_keeper_block_holds_no_client_id_or_client_secret() {
+        let text = "apps:\n  sign-in: { slug: s, id: 1, client_id: c }\n";
+        let edited = insert_app(text, &keeper()).expect("inserted");
+        assert_eq!(
+            edited,
+            "apps:\n  sign-in: { slug: s, id: 1, client_id: c }\n  keeper:\n    slug: \
+             mintswarm-acme-keeper\n    id: 43\n    private_key: \
+             mintswarm-acme-keeper-private-key\n    webhook_secret: \
+             mintswarm-acme-keeper-webhook-secret\n"
+        );
+        assert_eq!(
+            insert_app(&edited, &keeper()),
+            Err(InsertError::Mismatch),
+            "a second keeper block"
         );
     }
 }

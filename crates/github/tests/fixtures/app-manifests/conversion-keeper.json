@@ -1,0 +1,52 @@
+{
+  "id": 1424243,
+  "slug": "mintswarm-acme-keeper",
+  "node_id": "A_kwDOFixture0003",
+  "owner": {
+    "login": "acme",
+    "id": 9010203,
+    "node_id": "O_kgDOFixture0002",
+    "type": "Organization",
+    "site_admin": false
+  },
+  "name": "mintswarm-acme-keeper",
+  "description": "The control plane of this mintswarm installation.",
+  "external_url": "https://plane.acme.test",
+  "html_url": "https://github.com/apps/mintswarm-acme-keeper",
+  "created_at": "2026-12-29T10:05:00Z",
+  "updated_at": "2026-12-29T10:05:00Z",
+  "permissions": {
+    "actions": "write",
+    "checks": "write",
+    "contents": "write",
+    "issue_types": "read",
+    "issues": "write",
+    "members": "read",
+    "merge_queues": "write",
+    "metadata": "read",
+    "pull_requests": "write",
+    "statuses": "read",
+    "workflows": "write"
+  },
+  "events": [
+    "check_run",
+    "check_suite",
+    "issue_comment",
+    "issue_dependencies",
+    "issues",
+    "merge_group",
+    "pull_request",
+    "pull_request_review",
+    "pull_request_review_comment",
+    "pull_request_review_thread",
+    "push",
+    "status",
+    "sub_issues",
+    "workflow_job",
+    "workflow_run"
+  ],
+  "client_id": "Iv23liFixtureKeeper",
+  "client_secret": "fixture-keeper-client-s3cret-6b7c8d9e",
+  "webhook_secret": "fixture-keeper-webhook-s3cret-1a2b3c",
+  "pem": "placeholder pem text for tests, not a private key: fixture-keeper-pem-4d5e"
+}
