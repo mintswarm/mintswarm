@@ -79,6 +79,7 @@ fn accepted(outcome: save_memory_response::Outcome) -> String {
     match outcome {
         save_memory_response::Outcome::Accepted(accepted) => accepted.path,
         save_memory_response::Outcome::Refused(refused) => panic!("refused: {refused:?}"),
+        save_memory_response::Outcome::Dropped(dropped) => panic!("dropped: {dropped:?}"),
     }
 }
 

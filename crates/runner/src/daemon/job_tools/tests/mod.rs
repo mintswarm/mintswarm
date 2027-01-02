@@ -1,7 +1,8 @@
 //! The job tools service against a fixture memory store, a seeded `FakePlane` and a scripted
 //! GitHub responder: the binding metadata, the job records with their pin, their lock and their
 //! unreadable forms, recall at the pin and at the head, the save path ([`save`]), the facts
-//! and errors the service answers, and the push reports it passes to the plane. Each test calls the service's methods directly, with the
+//! and errors the service answers, the push reports it passes to the plane, and the
+//! `AssessMemory` it does not serve yet. Each test calls the service's methods directly, with the
 //! metadata set by hand.
 //!
 //! Every wait is bounded by [`BOUND`], which only stops a hung test, and the fixture commits
@@ -21,8 +22,8 @@ use mintswarm_github::test_fixtures::responder::Responder;
 use mintswarm_proto::fakes::plane::RunningFakePlane;
 use mintswarm_proto::runner::local::v1::job_tools_service_server::JobToolsService;
 use mintswarm_proto::runner::local::v1::{
-    BindStageRequest, ComponentScope, EndJobRequest, MemoryScope, ProjectScope, RecallRequest,
-    ReportPushRequest, SaveMemoryRequest, memory_scope,
+    AssessMemoryRequest, BindStageRequest, ComponentScope, EndJobRequest, MemoryChangeKind,
+    MemoryScope, ProjectScope, RecallRequest, ReportPushRequest, SaveMemoryRequest, memory_scope,
 };
 use mintswarm_proto::runner::v1 as wire;
 use tempfile::TempDir;
@@ -169,6 +170,7 @@ async fn bind(tools: &JobTools, job: &str, step: &str) -> Result<String, Code> {
         .bind_stage(Request::new(BindStageRequest {
             job_id: job.to_owned(),
             step: step.to_owned(),
+            components: Vec::new(),
         }))
         .await
         .map(|response| response.into_inner().pin)
@@ -484,6 +486,43 @@ async fn the_first_bind_pins_the_head_and_a_later_bind_keeps_it_and_adds_its_ste
     );
     assert_eq!(mode_of(&fixture.record_path("j-1")), 0o600);
     assert_eq!(mode_of(&fixture.runner.join("run/jobs")), 0o700);
+}
+
+#[tokio::test]
+async fn a_bind_with_components_pins_as_one_without() {
+    let source = one_memory();
+    let fixture = Fixture::new(Some(&source)).await;
+    let pin = fixture.bind("j-1", "implement").await;
+    let with = fixture
+        .tools
+        .bind_stage(Request::new(BindStageRequest {
+            job_id: "j-1".to_owned(),
+            step: "review".to_owned(),
+            components: vec!["api".to_owned()],
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+        .pin;
+    assert_eq!(with, pin);
+}
+
+#[tokio::test]
+async fn assess_memory_is_unimplemented_until_the_assessment_is_built() {
+    let source = one_memory();
+    let fixture = Fixture::new(Some(&source)).await;
+    let status = fixture
+        .tools
+        .assess_memory(Request::new(AssessMemoryRequest {
+            kind: MemoryChangeKind::Add.into(),
+            path: "project/alpha.md".to_owned(),
+            pull_request: Some(12),
+            record_id: None,
+        }))
+        .await
+        .expect_err("AssessMemory is not served");
+    assert_eq!(status.code(), Code::Unimplemented);
+    assert!(status.message().contains("#2730"), "{}", status.message());
 }
 
 #[tokio::test]
