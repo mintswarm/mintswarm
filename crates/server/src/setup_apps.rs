@@ -1618,8 +1618,8 @@ fn check_insertion(original: &str, edited: &str, block: &AppBlock) -> Result<(),
     }
 }
 
-/// Step 5: the settings steps for the sign-in App `app`, then a device-code request on each line until one
-/// succeeds.
+/// Step 5: the settings steps for the sign-in App `app`, then a device-code request on each line
+/// until one succeeds.
 async fn walk_through(
     config: &PlaneConfig,
     app: &Created,
