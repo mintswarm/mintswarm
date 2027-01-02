@@ -28,12 +28,18 @@ fn get_str<'j>(entries: &'j [(String, Json)], key: &str) -> Option<&'j str> {
 }
 
 /// One package of a usable screen record.
-pub(crate) struct Package<'j> {
+pub struct Package<'j> {
+    /// The package's name.
     pub name: &'j str,
+    /// The manifest the plan declares it in.
     pub manifest: &'j str,
+    /// Why it was or was not screened.
     pub reason: &'j str,
+    /// Whether its status is `unscreened`, rather than `screened`.
     pub unscreened: bool,
+    /// Its version, when the record gives one as a string.
     pub version: Option<&'j str>,
+    /// Its disqualifiers, each once.
     pub disqualifiers: Vec<&'j str>,
     /// The package's object, for the fields the Package rows show.
     pub fields: &'j [(String, Json)],
@@ -41,7 +47,7 @@ pub(crate) struct Package<'j> {
 
 /// The packages of the screen record `record`, as `parse_screen` reads it, or the
 /// `dependency-screen` rule's fixed reason when it is not a record that rule reads.
-pub(crate) fn parse_screen(record: &Json) -> Result<Vec<Package<'_>>, &'static str> {
+pub fn parse_screen(record: &Json) -> Result<Vec<Package<'_>>, &'static str> {
     let Json::Object(entries) = record else {
         return Err("the screen record is not a JSON object");
     };

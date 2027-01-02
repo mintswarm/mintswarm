@@ -1,7 +1,9 @@
 //! The App manifests: the sign-in App's identity and redirect, user authorisation, permissions
 //! and events, the keeper's and the bee's names, permissions and events without user
 //! authorisation, the order of [`APP_SPECS`], each role's webhook given exactly when the
-//! installation has a URL for it, and that each event comes with a permission the spec holds.
+//! installation has a URL for it, that each event comes with a permission the spec holds, and the
+//! manifest check that names each field GitHub's documented limits refuse, which every role's
+//! manifest passes; and the loopback manifest check the dogfood script's manifests take.
 
 #![cfg(test)]
 
@@ -9,7 +11,8 @@ use std::ffi::OsString;
 
 use mintswarm_config::{
     APP_SPECS, AppSpec, BEE_SPEC, KEEPER_EVENTS, KEEPER_SPEC, PlaneConfig, SIGN_IN_EVENTS,
-    SIGN_IN_SPEC, WEBHOOK_ROLES, app_name, load_plane_config, manifest,
+    SIGN_IN_SPEC, WEBHOOK_ROLES, app_name, check_loopback_manifest, check_manifest,
+    load_plane_config, loopback_redirect_port, manifest,
 };
 use mintswarm_domain::project::AppRole;
 use serde_json::{Value, json};
@@ -365,4 +368,157 @@ fn a_loopback_origin_without_a_url_leaves_every_hook_out() {
         let manifest = of(&spec, &config);
         assert!(manifest.get("hook_attributes").is_none(), "{manifest}");
     }
+}
+
+#[test]
+fn every_roles_manifest_passes_its_check() {
+    for spec in APP_SPECS {
+        for config in [hosted(), config("127.0.0.1:8080", "")] {
+            assert_eq!(
+                check_manifest(&of(&spec, &config), &spec),
+                Vec::<String>::new(),
+                "{:?}",
+                spec.role
+            );
+        }
+    }
+}
+
+#[test]
+fn the_sign_in_manifest_passes_its_check() {
+    assert_eq!(
+        check_manifest(&sign_in(&hosted()), &SIGN_IN_SPEC),
+        Vec::<String>::new()
+    );
+    let hooked = config(
+        "0.0.0.0:8080",
+        "installation:\n  public_origin: https://plane.acme.test\n  webhook_url:\n    envoy: https://hooks.acme.test/envoy\n",
+    );
+    assert_eq!(
+        check_manifest(&sign_in(&hooked), &SIGN_IN_SPEC),
+        Vec::<String>::new()
+    );
+}
+
+/// A change made to a manifest.
+type Change = dyn Fn(&mut Value);
+
+#[test]
+fn each_refused_field_is_named() {
+    let changed = |change: &Change| {
+        let mut manifest = sign_in(&hosted());
+        change(&mut manifest);
+        check_manifest(&manifest, &SIGN_IN_SPEC)
+    };
+    let cases: [(&Change, &str); 10] = [
+        (
+            &|m| m["name"] = json!("a".repeat(35)),
+            "name: longer than 34 characters",
+        ),
+        (
+            &|m| m["name"] = json!("mintswarm acme"),
+            "name: not made of letters, digits and -",
+        ),
+        (&|m| m["name"] = json!(""), "name: missing"),
+        (
+            &|m| m["url"] = json!("plane.acme.test"),
+            "url: not an absolute http or https URL",
+        ),
+        (
+            &|m| m["redirect_url"] = json!("ftp://127.0.0.1/"),
+            "redirect_url: not an absolute http or https URL",
+        ),
+        (
+            &|m| m["callback_urls"] = json!(["/auth/github/callback"]),
+            "callback_urls: not absolute http or https URLs",
+        ),
+        (
+            &|m| {
+                m["hook_attributes"] =
+                    json!({"url": "http://hooks.acme.test/envoy", "active": true})
+            },
+            "hook_attributes.url: not an https URL",
+        ),
+        (
+            &|m| m["default_permissions"]["contents"] = json!("read"),
+            "default_permissions: not the role's permissions",
+        ),
+        (
+            &|m| m["default_events"] = json!(["push"]),
+            "default_events: not the role's events",
+        ),
+        (
+            &|m| {
+                m.as_object_mut()
+                    .expect("an object")
+                    .remove("callback_urls");
+            },
+            "callback_urls: not absolute http or https URLs",
+        ),
+    ];
+    for (change, field) in cases {
+        assert_eq!(changed(change), [field]);
+    }
+    assert_eq!(check_manifest(&sign_in(&hosted()), &SIGN_IN_SPEC).len(), 0);
+}
+
+/// A manifest whose redirect a loopback listener takes, as the dogfood manifests are.
+fn loopback() -> Value {
+    json!({
+        "name": "mintswarm-dev-bee",
+        "url": "https://github.com/mintswarm/mintswarm",
+        "redirect_url": "http://127.0.0.1:8765/",
+        "public": false,
+        "default_permissions": {"contents": "write"},
+        "default_events": [],
+    })
+}
+
+#[test]
+fn a_loopback_manifest_passes_its_check() {
+    assert_eq!(check_loopback_manifest(&loopback()), Vec::<String>::new());
+    assert_eq!(loopback_redirect_port(&loopback()), Some(8765));
+}
+
+#[test]
+fn a_loopback_manifest_names_each_refused_field() {
+    let redirect = "redirect_url: not http://127.0.0.1:PORT/ with PORT from 1024 to 65535";
+    let cases: [(&str, Value, &str); 9] = [
+        (
+            "name",
+            json!("mintswarm_dev"),
+            "name: not made of letters, digits and -",
+        ),
+        (
+            "name",
+            json!("x".repeat(35)),
+            "name: longer than 34 characters",
+        ),
+        (
+            "url",
+            json!("github.com/x"),
+            "url: not an absolute http or https URL",
+        ),
+        ("redirect_url", json!("http://localhost:8765/"), redirect),
+        ("redirect_url", json!("https://127.0.0.1:8765/"), redirect),
+        ("redirect_url", json!("http://127.0.0.1/"), redirect),
+        ("redirect_url", json!("http://127.0.0.1:80/"), redirect),
+        ("redirect_url", json!("http://127.0.0.1:08765/"), redirect),
+        ("public", json!(true), "public: not false"),
+    ];
+    for (key, value, field) in cases {
+        let mut manifest = loopback();
+        manifest[key] = value;
+        assert_eq!(
+            check_loopback_manifest(&manifest),
+            vec![field.to_owned()],
+            "{key}"
+        );
+    }
+    let mut hooked = loopback();
+    hooked["hook_attributes"] = json!({"url": "http://example.test/hook"});
+    assert_eq!(
+        check_loopback_manifest(&hooked),
+        vec!["hook_attributes.url: not an https URL".to_owned()]
+    );
 }

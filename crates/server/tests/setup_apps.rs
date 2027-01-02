@@ -1,16 +1,28 @@
-//! `mintswarm-server setup apps` against a Postgres of its own and a scripted GitHub: the
-//! sign-in App's loopback page and redirect, a conversion with no webhook secret and the receiver
-//! that verifies against the secret generated for it, the pasted address, the manifest's webhook
-//! with and without a URL, the Device Flow check, the rerun, a bad state, a stop at the code and
-//! at the Device Flow prompt, an unreachable and an unmigrated database; then the sign-in, keeper
-//! and bee Apps in one run through the loopback pages and through pasted codes, a rerun that
-//! creates only the missing roles, a stop on the keeper's page, a failed settings write on the
-//! keeper's round and the webhooks of all three manifests. Every run checks that no code, state
-//! or secret reaches stdout, stderr or the settings file.
+//! `mintswarm-server setup apps` against a Postgres of its own and a scripted GitHub answering
+//! with the fixtures under `crates/github/tests/fixtures/app-manifests/`, each `GET /apps/NAME`
+//! answered with `documented-apps-slug-404.json` before the conversion: the loopback page and
+//! redirect, a conversion with no webhook secret and the receiver that verifies against the secret
+//! generated for it, the pasted address, the manifest's webhook with and without a URL, the Device
+//! Flow check, the rerun, a bad state, a stop at the code and at the Device Flow prompt, an
+//! unreachable and an unmigrated database, each of these with the keeper and the bee already set.
+//! Each creation step's failure that `setup apps` runs
+//! is shown with its report, compared with the model's render of the same report: a refused
+//! manifest, a taken name, settings that cannot take the block, a held page address, a malformed
+//! code that keeps the run waiting, a spent, refused and unanswered conversion each sent once,
+//! differing permissions, and failed store and settings writes. `--recover` finishes an App with
+//! a new key, with the entries a failed settings write left, and refuses a key GitHub refuses or
+//! another App's; it sends the webhook secret only with the webhook URL set. Then the sign-in,
+//! keeper and bee Apps in one run through the loopback pages and through pasted codes, a rerun
+//! that creates only the missing roles, a stop on the keeper's page, a failed settings write on
+//! the keeper's round that `--recover` finishes before it creates the bee, and the webhooks of
+//! all three manifests. Every run checks that no code, state or secret reaches stdout, stderr or
+//! the settings file.
 //!
 //! Runs only with `--features pg-tests` and a local Postgres or container image.
 
 #![cfg(all(test, feature = "pg-tests"))]
+
+mod support;
 
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
@@ -31,15 +43,18 @@ use mintswarm_core::migrations;
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_domain::auth::SecretRef;
 use mintswarm_domain::project::AppRole;
+use mintswarm_github::app_creation::{Facts, Outcome, Report, State, Step};
 use mintswarm_github::test_fixtures::app_manifests::{
-    CONVERSION, CONVERSION_BEE, CONVERSION_KEEPER, CONVERSION_NO_WEBHOOK_SECRET,
+    APP_200, APP_401, APPS_SLUG_200, APPS_SLUG_404, CONVERSION, CONVERSION_201_DIFFERS,
+    CONVERSION_404, CONVERSION_422, CONVERSION_BEE, CONVERSION_KEEPER,
+    CONVERSION_NO_WEBHOOK_SECRET, HOOK_CONFIG_200,
 };
 use mintswarm_github::test_fixtures::responder::Responder;
 use mintswarm_github::test_fixtures::user_token::DEVICE_CODE;
 use mintswarm_github::{KeyStoreEnv, Tools};
 use mintswarm_server::serve::webhook_secrets;
 use mintswarm_server::setup_apps::{
-    FAILED, HostEnv, PAGE_FILE, REFUSED, Request as SetupRequest, run,
+    FAILED, HostEnv, PAGE_FILE, REFUSED, Recovery, Request as SetupRequest, run,
 };
 use mintswarm_server::webhooks::{Limits, Receiver, router};
 use serde_json::Value;
@@ -58,12 +73,13 @@ const WEBHOOK_SECRET: &str = "fixture-webhook-s3cret-9f8e7d6c";
 /// The fixtures' App.
 const SLUG: &str = "mintswarm-acme";
 const CLIENT_ID: &str = "Iv23liFixtureClient";
-/// The keeper's and the bee's fixtures: their secrets and ids.
+/// The keeper's and the bee's fixtures: their secrets, ids and client ids.
 const KEEPER_PEM: &str =
     "placeholder pem text for tests, not a private key: fixture-keeper-pem-4d5e";
 const KEEPER_CLIENT_SECRET: &str = "fixture-keeper-client-s3cret-6b7c8d9e";
 const KEEPER_WEBHOOK_SECRET: &str = "fixture-keeper-webhook-s3cret-1a2b3c";
 const KEEPER_ID: u64 = 1_424_243;
+const KEEPER_CLIENT_ID: &str = "Iv23liFixtureKeeper";
 const BEE_PEM: &str = "placeholder pem text for tests, not a private key: fixture-bee-pem-5f6a";
 const BEE_CLIENT_SECRET: &str = "fixture-bee-client-s3cret-7f8a9b0c";
 const BEE_WEBHOOK_SECRET: &str = "fixture-bee-webhook-s3cret-2c3d4e";
@@ -184,6 +200,17 @@ struct Ran {
     stderr: String,
 }
 
+/// The request of a run on `config` for the base name [`SLUG`], its page on a free port.
+fn request(config: &Path) -> SetupRequest {
+    SetupRequest {
+        config: config.to_path_buf(),
+        base_name: SLUG.to_owned(),
+        owner: None,
+        page_listen: "127.0.0.1:0".parse().expect("an address"),
+        recovery: None,
+    }
+}
+
 /// Runs `setup apps` on `config` while `drive` plays the operator and the browser, with stdout
 /// and stderr as they are written and stdin's sender.
 async fn run_with<F, Fut>(config: &Path, drive: F) -> Ran
@@ -191,7 +218,7 @@ where
     F: FnOnce(Shared, Shared, mpsc::Sender<Vec<u8>>) -> Fut,
     Fut: Future<Output = ()>,
 {
-    run_stopped_with(config, std::future::pending(), drive).await
+    run_request(&request(config), std::future::pending(), drive).await
 }
 
 /// [`run_with`], with the run stopped when `stop` resolves, as a signal stops the binary's.
@@ -200,14 +227,32 @@ where
     F: FnOnce(Shared, Shared, mpsc::Sender<Vec<u8>>) -> Fut,
     Fut: Future<Output = ()>,
 {
+    run_request(&request(config), stop, drive).await
+}
+
+/// Runs `setup apps --recover` on `config` with `recovery`, as [`run_with`] runs it.
+async fn recover_with<F, Fut>(config: &Path, recovery: Recovery, drive: F) -> Ran
+where
+    F: FnOnce(Shared, Shared, mpsc::Sender<Vec<u8>>) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    let mut request = request(config);
+    request.recovery = Some(recovery);
+    run_request(&request, std::future::pending(), drive).await
+}
+
+/// Runs `request`, stopped when `stop` resolves, while `drive` plays the operator.
+async fn run_request<F, Fut>(
+    request: &SetupRequest,
+    stop: impl Future<Output = ()>,
+    drive: F,
+) -> Ran
+where
+    F: FnOnce(Shared, Shared, mpsc::Sender<Vec<u8>>) -> Fut,
+    Fut: Future<Output = ()>,
+{
     let (sender, stdin) = fed();
     let (stdout, stderr) = (Shared::default(), Shared::default());
-    let request = SetupRequest {
-        config: config.to_path_buf(),
-        base_name: SLUG.to_owned(),
-        owner: None,
-        page_listen: "127.0.0.1:0".parse().expect("an address"),
-    };
     let tools = Tools::default();
     let host = HostEnv {
         lookup,
@@ -215,7 +260,7 @@ where
         env: KeyStoreEnv::from_process(),
     };
     let (mut out, mut err) = (stdout.clone(), stderr.clone());
-    let command = run(&request, host, stdin, &mut out, &mut err, stop);
+    let command = run(request, host, stdin, &mut out, &mut err, stop);
     let driver = drive(stdout.clone(), stderr.clone(), sender);
     let (code, ()) = tokio::time::timeout(Duration::from_secs(60), async {
         tokio::join!(command, driver)
@@ -407,6 +452,7 @@ async fn loopback(stdout: Shared, sender: mpsc::Sender<Vec<u8>>, dir: PathBuf) -
 async fn a_loopback_redirect_stores_the_secrets_and_writes_only_references() {
     let db = migrated().await;
     let github = Responder::start().await;
+    github.reply(404, APPS_SLUG_404);
     github.reply(201, CONVERSION);
     github.reply(200, DEVICE_CODE);
     let (dir, path) = settings(&connection_string(db.config()), &github.base, OTHERS_SET);
@@ -476,6 +522,7 @@ fn signature(key: &[u8], body: &[u8]) -> String {
 async fn a_conversion_without_a_webhook_secret_stores_a_generated_one_the_receiver_verifies() {
     let db = migrated().await;
     let github = Responder::start().await;
+    github.reply(404, APPS_SLUG_404);
     github.reply(201, CONVERSION_NO_WEBHOOK_SECRET);
     github.reply(200, DEVICE_CODE);
     let (dir, path) = settings(&connection_string(db.config()), &github.base, OTHERS_SET);
@@ -545,6 +592,7 @@ async fn a_conversion_without_a_webhook_secret_stores_a_generated_one_the_receiv
 async fn a_pasted_address_gives_the_same_entries_and_one_conversion() {
     let db = migrated().await;
     let github = Responder::start().await;
+    github.reply(404, APPS_SLUG_404);
     github.reply(201, CONVERSION);
     github.reply(200, DEVICE_CODE);
     let (dir, path) = settings(&connection_string(db.config()), &github.base, OTHERS_SET);
@@ -604,6 +652,7 @@ async fn a_pasted_address_gives_the_same_entries_and_one_conversion() {
 async fn manifest_of(extra: &str) -> (Value, Ran) {
     let db = migrated().await;
     let github = Responder::start().await;
+    github.reply(404, APPS_SLUG_404);
     github.reply(201, CONVERSION);
     github.reply(200, DEVICE_CODE);
     let (dir, path) = settings(
@@ -657,6 +706,7 @@ async fn without_a_webhook_url_the_hook_is_left_out_with_the_warning() {
 async fn the_device_flow_check_waits_for_each_enter_after_a_loopback_redirect() {
     let db = migrated().await;
     let github = Responder::start().await;
+    github.reply(404, APPS_SLUG_404);
     github.reply(201, CONVERSION);
     github.reply(400, r#"{"error":"device_flow_disabled"}"#);
     github.reply(200, DEVICE_CODE);
@@ -718,6 +768,7 @@ async fn a_rerun_with_the_app_set_only_checks_device_flow() {
 async fn a_bad_state_is_refused_and_the_command_keeps_waiting() {
     let db = migrated().await;
     let github = Responder::start().await;
+    github.reply(404, APPS_SLUG_404);
     github.reply(201, CONVERSION);
     github.reply(200, DEVICE_CODE);
     let (_dir, path) = settings(&connection_string(db.config()), &github.base, OTHERS_SET);
@@ -757,15 +808,29 @@ async fn a_stop_while_waiting_for_the_code_removes_the_page_file() {
     })
     .await;
     assert_eq!(ran.code, FAILED, "{}", ran.stderr);
-    assert!(ran.stderr.contains("stopped by a signal"), "{}", ran.stderr);
+    assert!(
+        ran.stderr.contains(
+            "mintswarm-server setup apps: redirect: failed: no redirect came from GitHub (stopped by a signal)\n"
+        ),
+        "{}",
+        ran.stderr
+    );
+    assert!(
+        ran.stderr
+            .contains("a private App cannot be seen without credentials"),
+        "{}",
+        ran.stderr
+    );
     assert!(!page_file.exists(), "the page file is removed");
-    assert!(github.requests().is_empty());
+    assert_eq!(conversions(&github), 0);
+    assert_eq!(github.requests().len(), 1, "only the name's read");
 }
 
 #[tokio::test]
 async fn a_stop_at_the_device_flow_prompt_says_to_run_setup_apps_again() {
     let db = migrated().await;
     let github = Responder::start().await;
+    github.reply(404, APPS_SLUG_404);
     github.reply(201, CONVERSION);
     let (_dir, path) = settings(&connection_string(db.config()), &github.base, OTHERS_SET);
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
@@ -808,7 +873,18 @@ async fn an_unreachable_database_is_refused_before_the_page() {
     );
     let ran = run_with(&path, |_, _, _sender| async {}).await;
     assert_eq!(ran.code, REFUSED, "{}", ran.stderr);
-    assert!(ran.stderr.contains("no App was created"), "{}", ran.stderr);
+    assert!(
+        ran.stderr.contains("mintswarm-server setup apps: key-store: failed: the key store cannot be opened, migrated or written"),
+        "{}",
+        ran.stderr
+    );
+    assert!(
+        ran.stderr
+            .contains("mintswarm-server setup apps: on GitHub: nothing was created\n"),
+        "{}",
+        ran.stderr
+    );
+    assert!(ran.stdout.contains("manifest: done: "), "{}", ran.stdout);
     assert!(!ran.stdout.contains("open http://"), "{}", ran.stdout);
     assert!(!dir.path().join(PAGE_FILE).exists());
     assert!(github.requests().is_empty());
@@ -818,6 +894,7 @@ async fn an_unreachable_database_is_refused_before_the_page() {
 async fn an_unmigrated_database_is_migrated_before_the_page() {
     let db = pg::database().await.expect("a database");
     let github = Responder::start().await;
+    github.reply(404, APPS_SLUG_404);
     github.reply(201, CONVERSION);
     github.reply(200, DEVICE_CODE);
     let (dir, path) = settings(&connection_string(db.config()), &github.base, OTHERS_SET);
@@ -827,7 +904,7 @@ async fn an_unmigrated_database_is_migrated_before_the_page() {
             let text = wait_for(&stdout, "open http://").await;
             let applied = text
                 .lines()
-                .find_map(|line| line.strip_prefix("applied "))
+                .find_map(|line| line.split_once("(applied ").map(|(_, rest)| rest))
                 .and_then(|rest| rest.split(' ').next())
                 .and_then(|count| count.parse::<usize>().ok())
                 .expect("the migrations are reported");
@@ -844,17 +921,674 @@ async fn an_unmigrated_database_is_migrated_before_the_page() {
     assert_sign_in(&path);
 }
 
-/// Waits for the page of the App `name`, gives the page file's text and the page as served, and
-/// checks that the page names that App.
-async fn page_of(stdout: &Shared, dir: &Path, name: &str) -> (String, Page) {
-    let heading = format!("to create {name} on GitHub, open http://");
-    let text = wait_for(stdout, &heading).await;
-    let line = text
+/// The lines `setup apps` writes on stderr for `step`'s failure with `outcome` from `facts`: the
+/// model's render of the same report, each line after the command's prefix.
+fn failure_lines(step: Step, outcome: Outcome, facts: Facts) -> String {
+    Report::new(step, State::Failed(outcome), facts)
+        .expect("a report")
         .lines()
-        .find(|line| line.starts_with(&heading))
-        .expect("the page line");
+        .iter()
+        .map(|line| format!("mintswarm-server setup apps: {line}\n"))
+        .collect()
+}
+
+/// The facts of [`SLUG`] on the scripted GitHub at `web`.
+fn facts(web: &str) -> Facts {
+    let mut facts = Facts::new(SLUG);
+    facts.web = web.to_owned();
+    facts
+}
+
+/// The recovery command a failure names for the settings at `path`.
+fn recover_command(path: &Path, client_id: &str, key: bool) -> String {
+    let mut command = format!(
+        "mintswarm-server setup apps --config {} --base-name {SLUG} --recover --client-id {client_id}",
+        path.display()
+    );
+    if key {
+        command.push_str(" --key KEY_FILE");
+    }
+    command
+}
+
+/// Asserts that the settings at `path` hold no `apps.sign-in` and nothing of [`SLUG`] is stored.
+async fn assert_nothing_stored(db: &TestDatabase, path: &Path) {
+    assert!(!load(path).apps.contains_key(&AppRole::SignIn));
+    for entry in ["private-key", "client-secret", "webhook-secret"] {
+        assert_eq!(
+            stored(db, &format!("{SLUG}-{entry}")).await,
+            None,
+            "{entry}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_manifest_github_would_refuse_is_refused_before_anything() {
+    let github = Responder::start().await;
+    let (dir, path) = settings("postgres://127.0.0.1:1/none", &github.base, OTHERS_SET);
+    let mut request = request(&path);
+    request.base_name = "m".repeat(35);
+    let ran = run_request(&request, std::future::pending(), |_, _, _sender| async {}).await;
+    assert_eq!(ran.code, REFUSED, "{}", ran.stderr);
+    let mut expected = Facts::new("m".repeat(35));
+    expected.web = github.base.clone();
+    expected.fields = vec!["name: longer than 34 characters".to_owned()];
+    assert_eq!(
+        ran.stderr,
+        failure_lines(Step::Manifest, Outcome::Invalid, expected)
+    );
+    assert!(github.requests().is_empty());
+    assert!(!dir.path().join(PAGE_FILE).exists());
+    assert_clean(&[&ran.stdout, &ran.stderr], &[]);
+}
+
+#[tokio::test]
+async fn a_public_app_holding_the_name_is_refused_before_the_page() {
+    let db = migrated().await;
+    let github = Responder::start().await;
+    github.reply(200, APPS_SLUG_200);
+    let (dir, path) = settings(&connection_string(db.config()), &github.base, OTHERS_SET);
+    let ran = run_with(&path, |_, _, _sender| async {}).await;
+    assert_eq!(ran.code, REFUSED, "{}", ran.stderr);
+    assert!(
+        ran.stderr.ends_with(&failure_lines(
+            Step::Name,
+            Outcome::Taken,
+            facts(&github.base)
+        )),
+        "{}",
+        ran.stderr
+    );
+    let requests = github.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].path, format!("/apps/{SLUG}"));
+    assert_eq!(requests[0].header("authorization"), None);
+    assert!(!dir.path().join(PAGE_FILE).exists());
+    assert!(!ran.stdout.contains("open http://"), "{}", ran.stdout);
+    assert_nothing_stored(&db, &path).await;
+    assert_clean(&[&ran.stdout, &ran.stderr], &[]);
+}
+
+#[tokio::test]
+async fn settings_that_cannot_take_the_block_are_refused_before_the_page() {
+    let db = migrated().await;
+    let github = Responder::start().await;
+    let (dir, path) = settings(&connection_string(db.config()), &github.base, "apps: {}\n");
+    let ran = run_with(&path, |_, _, _sender| async {}).await;
+    assert_eq!(ran.code, REFUSED, "{}", ran.stderr);
+    let mut expected = facts(&github.base);
+    expected.detail = Some(
+        "apps is not a block mapping; rewrite it as `apps:` with one entry per line".to_owned(),
+    );
+    assert!(
+        ran.stderr.ends_with(&failure_lines(
+            Step::Settings,
+            Outcome::NotInsertable,
+            expected
+        )),
+        "{}",
+        ran.stderr
+    );
+    assert!(github.requests().is_empty());
+    assert!(!dir.path().join(PAGE_FILE).exists());
+}
+
+#[tokio::test]
+async fn a_held_page_address_is_refused_before_the_page() {
+    let db = migrated().await;
+    let github = Responder::start().await;
+    github.reply(404, APPS_SLUG_404);
+    let (dir, path) = settings(&connection_string(db.config()), &github.base, OTHERS_SET);
+    let held = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+    let mut request = request(&path);
+    request.page_listen = held.local_addr().expect("an address");
+    let ran = run_request(&request, std::future::pending(), |_, _, _sender| async {}).await;
+    drop(held);
+    assert_eq!(ran.code, REFUSED, "{}", ran.stderr);
+    assert!(
+        ran.stderr
+            .contains("mintswarm-server setup apps: page: failed: the page cannot be served (cannot listen on 127.0.0.1:"),
+        "{}",
+        ran.stderr
+    );
+    assert!(
+        ran.stderr
+            .contains("mintswarm-server setup apps: on GitHub: nothing was created\n"),
+        "{}",
+        ran.stderr
+    );
+    assert_eq!(conversions(&github), 0);
+    assert!(!dir.path().join(PAGE_FILE).exists());
+}
+
+#[tokio::test]
+async fn a_malformed_code_is_reported_and_the_run_keeps_waiting() {
+    let db = migrated().await;
+    let github = Responder::start().await;
+    github.reply(404, APPS_SLUG_404);
+    github.reply(201, CONVERSION);
+    github.reply(200, DEVICE_CODE);
+    let (_dir, path) = settings(&connection_string(db.config()), &github.base, OTHERS_SET);
+    let ran = run_with(&path, |stdout, stderr, sender| async move {
+        let text = wait_for(&stdout, "open http://").await;
+        let page = fetch_page(&page_url(&text)).await;
+        assert_eq!(
+            redirect(page.port, "bad%2Fcode", &page.state).await,
+            StatusCode::BAD_REQUEST
+        );
+        wait_for(&stderr, "code: failed:").await;
+        assert_eq!(redirect(page.port, CODE, &page.state).await, StatusCode::OK);
+        wait_for(&stdout, "press Enter once saved").await;
+        sender.send(b"\n".to_vec()).expect("stdin is open");
+    })
+    .await;
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    // The page is still served, so the report says to paste the redirect again, not to delete.
+    let mut waiting = facts(&github.base);
+    waiting.page_url = Some("http://127.0.0.1/".to_owned());
+    assert!(
+        ran.stderr
+            .contains(&failure_lines(Step::Code, Outcome::Malformed, waiting)),
+        "{}",
+        ran.stderr
+    );
+    assert!(
+        ran.stderr
+            .contains("next: paste the address of GitHub's redirect again"),
+        "{}",
+        ran.stderr
+    );
+    assert_eq!(conversions(&github), 1);
+    assert_sign_in(&path);
+    assert_clean(&[&ran.stdout, &ran.stderr], &[]);
+}
+
+#[tokio::test]
+async fn a_failed_conversion_is_sent_once_and_names_the_app_and_the_recovery() {
+    for (status, body, outcome) in [
+        (404, Some(CONVERSION_404), Outcome::Spent),
+        (422, Some(CONVERSION_422), Outcome::Refused),
+        (0, None, Outcome::Unreachable),
+    ] {
+        let db = migrated().await;
+        let github = Responder::start().await;
+        github.reply(404, APPS_SLUG_404);
+        match body {
+            Some(body) => github.reply(status, body),
+            None => github.drop_connection(),
+        }
+        github.reply(201, CONVERSION);
+        let (_dir, path) = settings(&connection_string(db.config()), &github.base, OTHERS_SET);
+        let ran = run_with(&path, |stdout, _, _sender| async move {
+            let text = wait_for(&stdout, "open http://").await;
+            let page = fetch_page(&page_url(&text)).await;
+            assert_eq!(redirect(page.port, CODE, &page.state).await, StatusCode::OK);
+        })
+        .await;
+        assert_eq!(ran.code, FAILED, "{}", ran.stderr);
+        assert_eq!(conversions(&github), 1, "{outcome:?}");
+        let mut expected = facts(&github.base);
+        expected.recover = Some(recover_command(&path, "CLIENT_ID", true));
+        expected.status = (outcome == Outcome::Refused).then_some(status);
+        assert!(
+            ran.stderr
+                .ends_with(&failure_lines(Step::Conversion, outcome, expected)),
+            "{outcome:?}: {}",
+            ran.stderr
+        );
+        assert_nothing_stored(&db, &path).await;
+        let file = std::fs::read_to_string(&path).expect("readable");
+        assert_clean(&[&ran.stdout, &ran.stderr, &file], &[]);
+        assert!(!ran.stderr.contains("Validation Failed"), "{}", ran.stderr);
+    }
+}
+
+#[tokio::test]
+async fn differing_permissions_are_reported_and_the_run_goes_on() {
+    let db = migrated().await;
+    let github = Responder::start().await;
+    github.reply(404, APPS_SLUG_404);
+    github.reply(201, CONVERSION_201_DIFFERS);
+    github.reply(200, DEVICE_CODE);
+    let (dir, path) = settings(&connection_string(db.config()), &github.base, OTHERS_SET);
+    let ran = run_with(&path, |stdout, _, sender| {
+        let dir = dir.path().to_path_buf();
+        async move {
+            loopback(stdout, sender, dir).await;
+        }
+    })
+    .await;
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    let line = ran
+        .stderr
+        .lines()
+        .find(|line| line.contains("permissions: failed:"))
+        .expect("the permissions report");
+    for field in [
+        "permission:pull_requests=none",
+        "permission:organization_projects=none",
+        "event:projects_v2_item=none",
+    ] {
+        assert!(line.contains(field), "{line}");
+    }
+    assert!(
+        ran.stderr
+            .contains("next: correct them on mintswarm-acme (id 1424242)'s settings page"),
+        "{}",
+        ran.stderr
+    );
+    assert_sign_in(&path);
+}
+
+#[tokio::test]
+async fn grants_that_cannot_be_compared_keep_the_app_and_are_reported() {
+    let db = migrated().await;
+    let github = Responder::start().await;
+    let mut conversion: serde_json::Value = serde_json::from_str(CONVERSION).expect("the fixture");
+    conversion["permissions"] = serde_json::json!("all");
+    github.reply(404, APPS_SLUG_404);
+    github.reply(201, conversion.to_string());
+    github.reply(200, DEVICE_CODE);
+    let (dir, path) = settings(&connection_string(db.config()), &github.base, OTHERS_SET);
+    let ran = run_with(&path, |stdout, _, sender| {
+        let dir = dir.path().to_path_buf();
+        async move {
+            loopback(stdout, sender, dir).await;
+        }
+    })
+    .await;
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert!(
+        ran.stderr.contains(
+            "permissions: failed: GitHub's answer lists mintswarm-acme (id 1424242)'s \
+             permissions or events in a shape that cannot be compared with the manifest"
+        ),
+        "{}",
+        ran.stderr
+    );
+    assert_sign_in(&path);
+}
+
+#[tokio::test]
+async fn a_failed_store_write_names_what_exists_and_the_recovery() {
+    let db = migrated().await;
+    let github = Responder::start().await;
+    github.reply(404, APPS_SLUG_404);
+    github.reply(201, CONVERSION);
+    let (_dir, path) = settings(&connection_string(db.config()), &github.base, OTHERS_SET);
+    let database = db.config().clone();
+    let ran = run_with(&path, |stdout, _, sender| async move {
+        let text = wait_for(&stdout, "open http://").await;
+        let (client, connection) = database
+            .connect(tokio_postgres::NoTls)
+            .await
+            .expect("the database connects");
+        tokio::spawn(connection);
+        client
+            .batch_execute("ALTER TABLE mintswarm.secret_versions RENAME TO secret_versions_gone")
+            .await
+            .expect("the store's table is renamed");
+        let page = fetch_page(&page_url(&text)).await;
+        assert_eq!(redirect(page.port, CODE, &page.state).await, StatusCode::OK);
+        wait_for(&stdout, "key-store: waiting:").await;
+        drop(sender);
+    })
+    .await;
+    assert_eq!(ran.code, FAILED, "{}", ran.stderr);
+    assert!(
+        ran.stdout.contains("next: press Enter to try again"),
+        "{}",
+        ran.stdout
+    );
+    let mut expected = facts(&github.base);
+    expected.id = Some(1_424_242);
+    expected.recover = Some(recover_command(&path, CLIENT_ID, true));
+    assert!(
+        ran.stderr.ends_with(&failure_lines(
+            Step::KeyStore,
+            Outcome::WriteFailed,
+            expected
+        )),
+        "{}",
+        ran.stderr
+    );
+    assert_eq!(conversions(&github), 1);
+    assert!(!load(&path).apps.contains_key(&AppRole::SignIn));
+    let file = std::fs::read_to_string(&path).expect("readable");
+    assert_clean(&[&ran.stdout, &ran.stderr, &file], &[]);
+}
+
+/// [`CONVERSION`] with a real RSA key as its `pem`, which `GET /app`'s JWT can be signed with.
+fn conversion_with_key() -> String {
+    let mut body: Value = serde_json::from_str(CONVERSION).expect("the fixture is JSON");
+    body["pem"] = Value::String(String::from_utf8_lossy(support::private_key()).into_owned());
+    body.to_string()
+}
+
+/// The lines of the key's PEM, which no output may hold.
+fn key_lines() -> Vec<String> {
+    String::from_utf8_lossy(support::private_key())
+        .lines()
+        .filter(|line| !line.starts_with("-----"))
+        .map(str::to_owned)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_failed_settings_write_is_finished_by_a_recovery_from_the_stored_entries() {
+    let db = migrated().await;
+    let github = Responder::start().await;
+    github.reply(404, APPS_SLUG_404);
+    github.reply(201, conversion_with_key());
+    let (_dir, path) = settings(&connection_string(db.config()), &github.base, OTHERS_SET);
+    let original = std::fs::read_to_string(&path).expect("readable");
+    let broken = format!("{original}apps: {{}}\n");
+    let settings_path = path.clone();
+    let ran = run_with(&path, |stdout, _, sender| async move {
+        let text = wait_for(&stdout, "open http://").await;
+        std::fs::write(&settings_path, &broken).expect("the settings are rewritten");
+        let page = fetch_page(&page_url(&text)).await;
+        assert_eq!(redirect(page.port, CODE, &page.state).await, StatusCode::OK);
+        wait_for(&stdout, "settings: waiting:").await;
+        drop(sender);
+    })
+    .await;
+    assert_eq!(ran.code, FAILED, "{}", ran.stderr);
+    let mut expected = facts(&github.base);
+    expected.id = Some(1_424_242);
+    expected.fields = vec![
+        format!("{SLUG}-private-key"),
+        format!("{SLUG}-client-secret"),
+        format!("{SLUG}-webhook-secret"),
+    ];
+    expected.recover = Some(recover_command(&path, CLIENT_ID, false));
+    assert!(
+        ran.stderr.ends_with(&failure_lines(
+            Step::Settings,
+            Outcome::WriteFailed,
+            expected
+        )),
+        "{}",
+        ran.stderr
+    );
+    assert!(!ran.stderr.contains("by hand"), "{}", ran.stderr);
+    assert_eq!(
+        stored(&db, &format!("{SLUG}-client-secret"))
+            .await
+            .as_deref(),
+        Some(CLIENT_SECRET)
+    );
+    let mut lines = key_lines();
+    assert_clean(
+        &[&ran.stdout, &ran.stderr],
+        &lines.iter().map(String::as_str).collect::<Vec<_>>(),
+    );
+
+    // The settings are fixed, and the recovery writes only them, from the stored entries.
+    std::fs::write(&path, &original).expect("the settings are restored");
+    github.reply(200, APP_200);
+    github.reply(200, DEVICE_CODE);
+    let recovery = Recovery {
+        client_id: CLIENT_ID.to_owned(),
+        key: None,
+    };
+    let ran = recover_with(&path, recovery, |stdout, _, sender| async move {
+        wait_for(&stdout, "press Enter once saved").await;
+        sender.send(b"\n".to_vec()).expect("stdin is open");
+    })
+    .await;
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert!(!ran.stdout.contains("paste it here"), "{}", ran.stdout);
+    assert!(ran.stdout.contains("app-key: done: "), "{}", ran.stdout);
+    assert_sign_in(&path);
+    assert_eq!(
+        stored(&db, &format!("{SLUG}-webhook-secret"))
+            .await
+            .as_deref(),
+        Some(WEBHOOK_SECRET)
+    );
+    let paths: Vec<_> = github
+        .requests()
+        .iter()
+        .map(|request| (request.method.clone(), request.path.clone()))
+        .collect();
+    assert!(
+        paths.contains(&("GET".to_owned(), "/app".to_owned())),
+        "{paths:?}"
+    );
+    assert!(
+        !paths.iter().any(|(_, path)| path == "/app/hook/config"),
+        "{paths:?}"
+    );
+    let file = std::fs::read_to_string(&path).expect("readable");
+    lines.push(CODE.to_owned());
+    assert_clean(
+        &[&ran.stdout, &ran.stderr, &file],
+        &lines.iter().map(String::as_str).collect::<Vec<_>>(),
+    );
+}
+
+/// A key file with the test key, in `dir`.
+fn key_file(dir: &Path) -> PathBuf {
+    let path = dir.join("downloaded.private-key.pem");
+    std::fs::write(&path, support::private_key()).expect("the key is written");
+    path
+}
+
+/// The client secret pasted at the recovery's prompt.
+const NEW_CLIENT_SECRET: &str = "fixture-new-client-s3cret-4d5e";
+
+/// Runs a recovery with a new key on settings with `extra`, pasting [`NEW_CLIENT_SECRET`] and
+/// confirming Device Flow, against `github`.
+async fn recover_new_key(
+    db: &TestDatabase,
+    github: &Responder,
+    extra: &str,
+) -> (Ran, PathBuf, TempDir) {
+    let (dir, path) = settings(
+        &connection_string(db.config()),
+        &github.base,
+        &format!("{OTHERS_SET}{extra}"),
+    );
+    let recovery = Recovery {
+        client_id: CLIENT_ID.to_owned(),
+        key: Some(key_file(dir.path())),
+    };
+    let ran = recover_with(&path, recovery, |stdout, _, sender| async move {
+        wait_for(&stdout, "paste it here:").await;
+        sender
+            .send(format!("{NEW_CLIENT_SECRET}\n").into_bytes())
+            .expect("stdin is open");
+        wait_for(&stdout, "press Enter once saved").await;
+        sender.send(b"\n".to_vec()).expect("stdin is open");
+    })
+    .await;
+    (ran, path, dir)
+}
+
+#[tokio::test]
+async fn a_recovery_with_a_new_key_stores_all_three_entries_and_then_the_settings() {
+    let db = migrated().await;
+    let github = Responder::start().await;
+    github.reply(200, APP_200);
+    github.reply(200, DEVICE_CODE);
+    let (ran, path, _dir) = recover_new_key(&db, &github, "").await;
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(
+        stored(&db, &format!("{SLUG}-private-key")).await.as_deref(),
+        Some(String::from_utf8_lossy(support::private_key()).as_ref())
+    );
+    assert_eq!(
+        stored(&db, &format!("{SLUG}-client-secret"))
+            .await
+            .as_deref(),
+        Some(NEW_CLIENT_SECRET)
+    );
+    let generated = stored(&db, &format!("{SLUG}-webhook-secret"))
+        .await
+        .expect("a generated webhook secret");
+    assert!(generated.len() >= 32, "a random secret");
+    assert_sign_in(&path);
+    let requests = github.requests();
+    assert_eq!(requests[0].method, "GET");
+    assert_eq!(requests[0].path, "/app");
+    assert!(
+        requests[0]
+            .header("authorization")
+            .is_some_and(|value| value.starts_with("Bearer ")),
+        "a JWT"
+    );
+    assert!(
+        !requests
+            .iter()
+            .any(|request| request.path == "/app/hook/config"),
+        "no webhook URL, so no PATCH"
+    );
+    assert!(ran.stdout.contains("permissions: done: "), "{}", ran.stdout);
+    let file = std::fs::read_to_string(&path).expect("readable");
+    let mut secrets = key_lines();
+    secrets.push(NEW_CLIENT_SECRET.to_owned());
+    secrets.push(generated);
+    assert_clean(
+        &[&ran.stdout, &ran.stderr, &file],
+        &secrets.iter().map(String::as_str).collect::<Vec<_>>(),
+    );
+}
+
+#[tokio::test]
+async fn a_recovery_sends_the_webhook_secret_only_with_the_webhook_url() {
+    let db = migrated().await;
+    let github = Responder::start().await;
+    github.reply(200, APP_200);
+    github.reply(200, HOOK_CONFIG_200);
+    github.reply(200, DEVICE_CODE);
+    let (ran, path, _dir) = recover_new_key(
+        &db,
+        &github,
+        "installation:\n  webhook_url:\n    envoy: https://hooks.acme.test/envoy\n",
+    )
+    .await;
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    let generated = stored(&db, &format!("{SLUG}-webhook-secret"))
+        .await
+        .expect("a generated webhook secret");
+    let patch = github
+        .requests()
+        .into_iter()
+        .find(|request| request.path == "/app/hook/config")
+        .expect("the PATCH");
+    assert_eq!(patch.method, "PATCH");
+    let body: Value = serde_json::from_str(&patch.body).expect("a JSON body");
+    assert_eq!(body, serde_json::json!({ "secret": generated }));
+    assert!(
+        ran.stdout.contains("webhook-secret: done: "),
+        "{}",
+        ran.stdout
+    );
+    assert_sign_in(&path);
+    let file = std::fs::read_to_string(&path).expect("readable");
+    let mut secrets = key_lines();
+    secrets.push(NEW_CLIENT_SECRET.to_owned());
+    secrets.push(generated);
+    assert_clean(
+        &[&ran.stdout, &ran.stderr, &file],
+        &secrets.iter().map(String::as_str).collect::<Vec<_>>(),
+    );
+}
+
+#[tokio::test]
+async fn a_recovery_stores_nothing_for_a_refused_key_or_another_app() {
+    for (client_id, status, body, outcome) in [
+        (CLIENT_ID, 401, APP_401, Outcome::Refused),
+        ("Iv23liAnotherClient", 200, APP_200, Outcome::OtherApp),
+    ] {
+        let db = migrated().await;
+        let github = Responder::start().await;
+        github.reply(status, body);
+        let (dir, path) = settings(&connection_string(db.config()), &github.base, OTHERS_SET);
+        let recovery = Recovery {
+            client_id: client_id.to_owned(),
+            key: Some(key_file(dir.path())),
+        };
+        let ran = recover_with(&path, recovery, |_, _, _sender| async {}).await;
+        assert_eq!(ran.code, REFUSED, "{outcome:?}: {}", ran.stderr);
+        let mut expected = facts(&github.base);
+        expected.rerun = Some(recover_command(&path, client_id, false));
+        if outcome == Outcome::Refused {
+            expected.status = Some(401);
+        } else {
+            expected.fields = vec![
+                format!("slug:{SLUG}"),
+                format!("client_id:{CLIENT_ID}"),
+                "owner:acme".to_owned(),
+            ];
+        }
+        assert!(
+            ran.stderr
+                .ends_with(&failure_lines(Step::AppKey, outcome, expected)),
+            "{outcome:?}: {}",
+            ran.stderr
+        );
+        assert_eq!(github.requests().len(), 1);
+        assert_nothing_stored(&db, &path).await;
+        let secrets = key_lines();
+        assert_clean(
+            &[&ran.stdout, &ran.stderr],
+            &secrets.iter().map(String::as_str).collect::<Vec<_>>(),
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_recovery_without_a_key_is_refused() {
+    let db = migrated().await;
+    let github = Responder::start().await;
+    let (_dir, path) = settings(&connection_string(db.config()), &github.base, OTHERS_SET);
+    let recovery = Recovery {
+        client_id: CLIENT_ID.to_owned(),
+        key: None,
+    };
+    let ran = recover_with(&path, recovery, |_, _, _sender| async {}).await;
+    assert_eq!(ran.code, REFUSED, "{}", ran.stderr);
+    assert!(
+        ran.stderr
+            .contains("app-key: failed: there is no usable key for mintswarm-acme"),
+        "{}",
+        ran.stderr
+    );
+    assert!(github.requests().is_empty());
+    assert_nothing_stored(&db, &path).await;
+}
+
+#[tokio::test]
+async fn a_recovery_with_every_apps_entry_set_is_refused() {
+    let github = Responder::start().await;
+    let extra = format!(
+        "{OTHERS_SET}  sign-in:\n    slug: {SLUG}\n    id: 1424242\n    client_id: {CLIENT_ID}\n"
+    );
+    let (_dir, path) = settings("postgres://127.0.0.1:1/none", &github.base, &extra);
+    let recovery = Recovery {
+        client_id: CLIENT_ID.to_owned(),
+        key: None,
+    };
+    let ran = recover_with(&path, recovery, |_, _, _sender| async {}).await;
+    assert_eq!(ran.code, REFUSED, "{}", ran.stderr);
+    assert!(
+        ran.stderr.contains("every apps entry is set"),
+        "{}",
+        ran.stderr
+    );
+    assert!(github.requests().is_empty());
+}
+
+/// Waits for the form of the App `name`, gives the page file's text and the page as served, and
+/// checks that the page names that App. Every round's page is served at the same address.
+async fn page_of(stdout: &Shared, dir: &Path, name: &str) -> (String, Page) {
+    let form = format!("form: waiting: GitHub's form creates {name} and");
+    let text = wait_for(stdout, &form).await;
     let file = std::fs::read_to_string(dir.join(PAGE_FILE)).expect("the page file");
-    let page = fetch_page(&page_url(line)).await;
+    let page = fetch_page(&page_url(&text)).await;
     assert_eq!(page.manifest["name"], name);
     (file, page)
 }
@@ -866,9 +1600,12 @@ async fn redirected(stdout: &Shared, dir: &Path, name: &str) -> Page {
     page
 }
 
-/// A GitHub that answers the three conversions, then a device code.
+/// A GitHub that answers the three names' reads, the three conversions, then a device code.
 async fn three_conversions() -> Responder {
     let github = Responder::start().await;
+    for _ in APP_SPECS {
+        github.reply(404, APPS_SLUG_404);
+    }
     for conversion in [CONVERSION, CONVERSION_KEEPER, CONVERSION_BEE] {
         github.reply(201, conversion);
     }
@@ -908,26 +1645,31 @@ async fn assert_keeper_and_bee_stored(db: &TestDatabase) {
     }
 }
 
+/// Asserts that the settings at `path` hold `apps.<role>` of `role`, with id `id`, with only its
+/// references, and no client id or client secret.
+fn assert_role(path: &Path, role: AppRole, id: u64) {
+    let config = load(path);
+    let slug = app_name(SLUG, role);
+    let app = &config.apps[&role];
+    assert_eq!(app.slug, slug);
+    assert_eq!(app.id, id);
+    assert_eq!(
+        app.private_key,
+        Some(SecretRef(format!("{slug}-private-key")))
+    );
+    assert_eq!(
+        app.webhook_secret,
+        Some(SecretRef(format!("{slug}-webhook-secret")))
+    );
+    assert_eq!(app.client_secret, None);
+    assert_eq!(app.client_id, None);
+}
+
 /// Asserts that the settings at `path` hold `apps.keeper` and `apps.bee` with only their
 /// references and ids, and no client id or client secret.
 fn assert_keeper_and_bee(path: &Path) {
-    let config = load(path);
-    for (role, id) in [(AppRole::Keeper, KEEPER_ID), (AppRole::Bee, BEE_ID)] {
-        let slug = app_name(SLUG, role);
-        let app = &config.apps[&role];
-        assert_eq!(app.slug, slug);
-        assert_eq!(app.id, id);
-        assert_eq!(
-            app.private_key,
-            Some(SecretRef(format!("{slug}-private-key")))
-        );
-        assert_eq!(
-            app.webhook_secret,
-            Some(SecretRef(format!("{slug}-webhook-secret")))
-        );
-        assert_eq!(app.client_secret, None);
-        assert_eq!(app.client_id, None);
-    }
+    assert_role(path, AppRole::Keeper, KEEPER_ID);
+    assert_role(path, AppRole::Bee, BEE_ID);
 }
 
 /// A run with no `apps` on settings ending with `extra`, each page answered by its loopback
@@ -980,6 +1722,20 @@ async fn a_loopback_run_creates_the_three_apps_and_writes_only_references() {
             page.manifest.get("hook_attributes").is_none(),
             "{}",
             page.manifest
+        );
+        // GitHub gave each App the permissions and events of its role's spec.
+        let name = app_name(SLUG, spec.role);
+        assert!(
+            ran.stdout.contains(&format!(
+                "permissions: done: {name} (id {}) has the manifest's permissions and events",
+                match spec.role {
+                    AppRole::SignIn => 1_424_242,
+                    AppRole::Keeper => KEEPER_ID,
+                    AppRole::Bee => BEE_ID,
+                }
+            )),
+            "{}",
+            ran.stdout
         );
     }
     assert_eq!(
@@ -1057,6 +1813,8 @@ async fn pasted_codes_create_the_three_apps_with_the_same_entries() {
 async fn a_rerun_with_only_the_sign_in_app_set_creates_the_keeper_and_the_bee() {
     let db = migrated().await;
     let github = Responder::start().await;
+    github.reply(404, APPS_SLUG_404);
+    github.reply(404, APPS_SLUG_404);
     github.reply(201, CONVERSION_KEEPER);
     github.reply(201, CONVERSION_BEE);
     github.reply(200, DEVICE_CODE);
@@ -1084,9 +1842,23 @@ async fn a_rerun_with_only_the_sign_in_app_set_creates_the_keeper_and_the_bee() 
         ran.stdout
     );
     assert!(
-        !ran.stdout.contains(&format!("to create {SLUG} on GitHub")),
+        !ran.stdout
+            .contains(&format!("GitHub's form creates {SLUG} and")),
         "{}",
         ran.stdout
+    );
+    let names: Vec<String> = github
+        .requests()
+        .iter()
+        .filter(|request| request.path.starts_with("/apps/"))
+        .map(|request| request.path.clone())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            format!("/apps/{}", app_name(SLUG, AppRole::Keeper)),
+            format!("/apps/{}", app_name(SLUG, AppRole::Bee)),
+        ]
     );
     assert!(ran.stdout.contains("Device Flow is on"), "{}", ran.stdout);
     assert_keeper_and_bee_stored(&db).await;
@@ -1101,6 +1873,9 @@ async fn a_rerun_with_only_the_sign_in_app_set_creates_the_keeper_and_the_bee() 
 async fn a_stop_on_the_keepers_page_keeps_the_sign_in_app_and_a_rerun_creates_the_rest() {
     let db = migrated().await;
     let github = Responder::start().await;
+    for _ in APP_SPECS {
+        github.reply(404, APPS_SLUG_404);
+    }
     github.reply(201, CONVERSION);
     let (dir, path) = settings(&connection_string(db.config()), &github.base, "");
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
@@ -1119,11 +1894,15 @@ async fn a_stop_on_the_keepers_page_keeps_the_sign_in_app_and_a_rerun_creates_th
     })
     .await;
     assert_eq!(ran.code, FAILED, "{}", ran.stderr);
+    let mut keeper = facts(&github.base);
+    keeper.name = app_name(SLUG, AppRole::Keeper);
+    keeper.detail = Some("stopped by a signal".to_owned());
     assert!(
-        ran.stderr.contains(
-            "stopped by a signal; the page file is removed; this run wrote apps.sign-in; run \
-             setup apps again to create the rest"
-        ),
+        ran.stderr.ends_with(&format!(
+            "{}mintswarm-server setup apps: this run wrote apps.sign-in; a rerun creates only \
+             the Apps whose apps entry is not set\n",
+            failure_lines(Step::Redirect, Outcome::NoRedirect, keeper)
+        )),
         "{}",
         ran.stderr
     );
@@ -1135,6 +1914,8 @@ async fn a_stop_on_the_keepers_page_keeps_the_sign_in_app_and_a_rerun_creates_th
     assert!(!load(&path).apps.contains_key(&AppRole::Keeper));
     assert_eq!(conversions(&github), 1);
 
+    github.reply(404, APPS_SLUG_404);
+    github.reply(404, APPS_SLUG_404);
     github.reply(201, CONVERSION_KEEPER);
     github.reply(201, CONVERSION_BEE);
     github.reply(200, DEVICE_CODE);
@@ -1155,80 +1936,145 @@ async fn a_stop_on_the_keepers_page_keeps_the_sign_in_app_and_a_rerun_creates_th
     assert_keeper_and_bee(&path);
 }
 
+/// [`CONVERSION_KEEPER`] with a real RSA key as its `pem`, which `GET /app`'s JWT can be signed
+/// with.
+fn keeper_conversion_with_key() -> String {
+    let mut body: Value = serde_json::from_str(CONVERSION_KEEPER).expect("the fixture is JSON");
+    body["pem"] = Value::String(String::from_utf8_lossy(support::private_key()).into_owned());
+    body.to_string()
+}
+
+/// `GET /app`'s answer for the keeper's App: [`CONVERSION_KEEPER`] without its credentials.
+fn keeper_app() -> String {
+    let mut body: Value = serde_json::from_str(CONVERSION_KEEPER).expect("the fixture is JSON");
+    let object = body.as_object_mut().expect("an object");
+    for key in ["client_secret", "webhook_secret", "pem"] {
+        object.remove(key);
+    }
+    body.to_string()
+}
+
 #[tokio::test]
-async fn a_failed_settings_write_on_the_keepers_round_prints_its_block_and_stops() {
+async fn a_failed_settings_write_on_the_keepers_round_is_recovered_and_the_bee_created_after() {
     let db = migrated().await;
     let github = Responder::start().await;
-    github.reply(201, CONVERSION_KEEPER);
-    let extra =
-        format!("apps: {{ sign-in: {{ slug: {SLUG}, id: 1424242, client_id: {CLIENT_ID} }} }}\n");
+    github.reply(404, APPS_SLUG_404);
+    github.reply(404, APPS_SLUG_404);
+    github.reply(201, keeper_conversion_with_key());
+    let extra = format!(
+        "apps:\n  sign-in:\n    slug: {SLUG}\n    id: 1424242\n    client_id: {CLIENT_ID}\n"
+    );
     let (dir, path) = settings(&connection_string(db.config()), &github.base, &extra);
-    let before = std::fs::read_to_string(&path).expect("readable");
-    let seen = Arc::new(Mutex::new(String::new()));
-    let kept = Arc::clone(&seen);
-    let ran = run_with(&path, |stdout, _, _sender| {
+    let original = std::fs::read_to_string(&path).expect("readable");
+    let broken = format!("{original}apps: {{}}\n");
+    let settings_path = path.clone();
+    let ran = run_with(&path, |stdout, _, sender| {
         let dir = dir.path().to_path_buf();
         async move {
-            let page = redirected(&stdout, &dir, &app_name(SLUG, AppRole::Keeper)).await;
-            *kept.lock().expect("not poisoned") = page.state;
+            let (_, page) = page_of(&stdout, &dir, &app_name(SLUG, AppRole::Keeper)).await;
+            std::fs::write(&settings_path, &broken).expect("the settings are rewritten");
+            assert_eq!(redirect(page.port, CODE, &page.state).await, StatusCode::OK);
+            wait_for(&stdout, "settings: waiting:").await;
+            drop(sender);
         }
     })
     .await;
     assert_eq!(ran.code, FAILED, "{}", ran.stderr);
     assert_eq!(conversions(&github), 1);
+    let keeper = app_name(SLUG, AppRole::Keeper);
+    let mut expected = facts(&github.base);
+    expected.name.clone_from(&keeper);
+    expected.id = Some(KEEPER_ID);
+    expected.fields = vec![
+        format!("{keeper}-private-key"),
+        format!("{keeper}-webhook-secret"),
+    ];
+    expected.recover = Some(recover_command(&path, KEEPER_CLIENT_ID, false));
     assert!(
-        ran.stderr.contains(&format!(
-            "add this under apps: in {} by hand",
-            path.display()
+        ran.stderr.ends_with(&failure_lines(
+            Step::Settings,
+            Outcome::WriteFailed,
+            expected
         )),
         "{}",
         ran.stderr
     );
-    assert!(
-        ran.stderr
-            .contains("add it before running setup apps again for apps.bee"),
-        "{}",
-        ran.stderr
-    );
-    let keeper = app_name(SLUG, AppRole::Keeper);
-    assert!(ran.stdout.contains("  keeper:\n"), "{}", ran.stdout);
-    assert!(
-        ran.stdout
-            .contains(&format!("private_key: {keeper}-private-key")),
-        "{}",
-        ran.stdout
-    );
-    assert!(
-        ran.stdout
-            .contains(&format!("webhook_secret: {keeper}-webhook-secret")),
-        "{}",
-        ran.stdout
-    );
+    assert_eq!(stored(&db, &format!("{keeper}-client-secret")).await, None);
     assert_eq!(
-        std::fs::read_to_string(&path).expect("readable"),
-        before,
-        "the settings are unchanged"
-    );
-    assert_eq!(
-        stored(&db, &format!("{keeper}-private-key"))
+        stored(&db, &format!("{keeper}-webhook-secret"))
             .await
             .as_deref(),
-        Some(KEEPER_PEM)
+        Some(KEEPER_WEBHOOK_SECRET)
     );
     assert!(
-        !ran.stdout
-            .contains(&format!("to create {} on", app_name(SLUG, AppRole::Bee))),
+        !ran.stdout.contains(&format!(
+            "GitHub's form creates {} and",
+            app_name(SLUG, AppRole::Bee)
+        )),
+        "{}",
+        ran.stdout
+    );
+    let mut lines = key_lines();
+    assert_clean(
+        &[&ran.stdout, &ran.stderr],
+        &lines.iter().map(String::as_str).collect::<Vec<_>>(),
+    );
+
+    // The settings are fixed; the recovery finishes the keeper from its stored entries, asking
+    // for no client secret, and the run then creates the bee.
+    std::fs::write(&path, &original).expect("the settings are restored");
+    github.reply(404, APPS_SLUG_404);
+    github.reply(200, keeper_app());
+    github.reply(201, CONVERSION_BEE);
+    github.reply(200, DEVICE_CODE);
+    let recovery = Recovery {
+        client_id: KEEPER_CLIENT_ID.to_owned(),
+        key: None,
+    };
+    let ran = recover_with(&path, recovery, |stdout, _, sender| {
+        let dir = dir.path().to_path_buf();
+        async move {
+            redirected(&stdout, &dir, &app_name(SLUG, AppRole::Bee)).await;
+            wait_for(&stdout, "press Enter once saved").await;
+            sender.send(b"\n".to_vec()).expect("stdin is open");
+        }
+    })
+    .await;
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert!(!ran.stdout.contains("paste it here"), "{}", ran.stdout);
+    assert!(
+        ran.stdout.contains(&format!(
+            "app-key: done: the key is one of {keeper} (id {KEEPER_ID})'s keys"
+        )),
         "{}",
         ran.stdout
     );
     assert!(
-        !github
-            .requests()
-            .iter()
-            .any(|request| request.path == "/login/device/code")
+        ran.stdout.contains(&format!(
+            "permissions: done: {keeper} (id {KEEPER_ID}) has the manifest's permissions and events"
+        )),
+        "{}",
+        ran.stdout
     );
-    let state = seen.lock().expect("not poisoned").clone();
-    assert_clean(&[&ran.stdout, &ran.stderr, &before], &[&state]);
+    assert_eq!(conversions(&github), 2);
+    assert_role(&path, AppRole::Keeper, KEEPER_ID);
+    assert_role(&path, AppRole::Bee, BEE_ID);
+    assert_sign_in_kept(&path);
+    assert_eq!(stored(&db, &format!("{keeper}-client-secret")).await, None);
+    let file = std::fs::read_to_string(&path).expect("readable");
+    lines.push(CODE.to_owned());
+    assert_clean(
+        &[&ran.stdout, &ran.stderr, &file],
+        &lines.iter().map(String::as_str).collect::<Vec<_>>(),
+    );
+}
+
+/// Asserts that the settings at `path` still hold the seeded `apps.sign-in`.
+fn assert_sign_in_kept(path: &Path) {
+    let config = load(path);
+    let app = &config.apps[&AppRole::SignIn];
+    assert_eq!(app.slug, SLUG);
+    assert_eq!(app.client_id.as_deref(), Some(CLIENT_ID));
 }
 
 #[tokio::test]

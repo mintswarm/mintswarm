@@ -439,6 +439,50 @@ async fn a_second_round_writes_nothing() {
 }
 
 #[tokio::test]
+async fn each_child_carries_its_type_and_labels() {
+    let fake = seeded();
+    let mut existing = issue(EXISTING, None, "owner");
+    existing.labels = vec!["legacy".to_owned(), "component:core".to_owned()];
+    fake.add_issue(existing);
+    let text = decomposition();
+    let first = round(&fake, &approved(&text)).await.0.unwrap();
+    let child = |filed: &Filed<FakeTrackerError>, key: &str| {
+        let child = filed.children.iter().find(|c| c.key == key).unwrap();
+        (child.state, child.issue_type, child.labels.clone())
+    };
+    let strings = |labels: &[&str]| labels.iter().map(|l| (*l).to_owned()).collect::<Vec<_>>();
+    assert_eq!(
+        child(&first, "b"),
+        (
+            TicketState::Filed,
+            Some(IssueType::Plan),
+            strings(&["mintswarm", "component:docs"])
+        )
+    );
+    // An existing issue carries what was read: here no mapped type and its own labels.
+    assert_eq!(
+        child(&first, "f"),
+        (
+            TicketState::Existing,
+            None,
+            strings(&["legacy", "component:core"])
+        )
+    );
+    let mut relabelled = fake.read_issue(IssueNumber(103), None).await.unwrap().issue;
+    relabelled.labels.push("extra".to_owned());
+    fake.add_issue(relabelled);
+    let second = round(&fake, &approved(&text)).await.0.unwrap();
+    assert_eq!(
+        child(&second, "b"),
+        (
+            TicketState::Found,
+            Some(IssueType::Plan),
+            strings(&["mintswarm", "component:docs", "extra"])
+        )
+    );
+}
+
+#[tokio::test]
 async fn restart_after_the_fourth_child() {
     let fake = seeded();
     let text = decomposition();

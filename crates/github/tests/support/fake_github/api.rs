@@ -1,7 +1,8 @@
 //! The fake's REST API: the installation lookup and access tokens, the git data calls (reading a
 //! ref, a commit and a tree, and creating a commit and a ref), rulesets and the rules for a
-//! branch, pulls, and the user's installations and their repositories. Each accepts only the
-//! form GitHub documents and answers 422 to any other.
+//! branch, pulls, the user's installations and their repositories, and each App's own hook
+//! configuration. Each accepts only the form GitHub documents and answers 422 to any other. Every
+//! request's method and path is recorded before it is served.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -15,8 +16,8 @@ use serde_json::{Map, Value, json};
 use super::auth::{self, Need};
 use super::git;
 use super::{
-    BODY_LIMIT, FakePull, Refused, Shared, StoredRuleset, is_sha, json, pairs, percent_decode,
-    refuse,
+    BODY_LIMIT, FakeHook, FakePull, Refused, Shared, StoredRuleset, is_sha, json, pairs,
+    percent_decode, refuse,
 };
 use crate::rulesets::{ActorType, BypassMode, Enforcement, Rule, Ruleset, RulesetTarget};
 
@@ -37,6 +38,10 @@ struct Call<'a> {
 /// Serves one REST request.
 pub(super) async fn handle(State(shared): State<Arc<Shared>>, request: Request) -> Response {
     let (parts, body) = request.into_parts();
+    shared
+        .state()
+        .api_requests
+        .push((parts.method.to_string(), parts.uri.path().to_owned()));
     let Ok(body) = to_bytes(body, BODY_LIMIT).await else {
         return refuse(StatusCode::BAD_REQUEST, "Problems reading the body");
     };
@@ -66,6 +71,8 @@ pub(super) async fn handle(State(shared): State<Arc<Shared>>, request: Request) 
         (&Method::POST, ["app", "installations", id, "access_tokens"]) => {
             access_token(&shared, &call, id)
         }
+        (&Method::GET, ["app", "hook", "config"]) => read_hook(&shared, &call),
+        (&Method::PATCH, ["app", "hook", "config"]) => update_hook(&shared, &call),
         (&Method::GET, ["user", "installations"]) => user_installations(&shared, &call),
         (&Method::GET, ["user", "installations", id, "repositories"]) => {
             user_repositories(&shared, &call, id)
@@ -123,6 +130,82 @@ fn repo_installation(shared: &Shared, call: &Call<'_>) -> Result<Response, Refus
             "permissions": installation.permissions,
         }),
     ))
+}
+
+/// `GET /app/hook/config`: the JWT's App's hook configuration, its secret masked.
+fn read_hook(shared: &Shared, call: &Call<'_>) -> Result<Response, Refused> {
+    no_query(call)?;
+    let app = auth::app_from_jwt(shared, call.headers)?;
+    let app_id = shared.apps[app].0.app_id;
+    let hook = shared
+        .state()
+        .hooks
+        .get(&app_id)
+        .cloned()
+        .unwrap_or_default();
+    Ok(json(StatusCode::OK, &hook_json(&hook)))
+}
+
+/// `PATCH /app/hook/config`: changes the JWT's App's hook configuration with the documented keys
+/// `url`, `content_type` (`json` or `form`), `secret` and `insecure_ssl` (`"0"` or `"1"`), and
+/// answers it with its secret masked. Any other key, `active` among them, is 422.
+fn update_hook(shared: &Shared, call: &Call<'_>) -> Result<Response, Refused> {
+    no_query(call)?;
+    let app = auth::app_from_jwt(shared, call.headers)?;
+    let app_id = shared.apps[app].0.app_id;
+    let body = object(call.body)?;
+    only_keys(&body, &["url", "content_type", "secret", "insecure_ssl"])?;
+    let text = |key: &str| match body.get(key) {
+        None => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text.clone())),
+        Some(_) => Err(unprocessable("Invalid request")),
+    };
+    let url = text("url")?;
+    let content_type = text("content_type")?;
+    if content_type
+        .as_deref()
+        .is_some_and(|kind| !matches!(kind, "json" | "form"))
+    {
+        return Err(unprocessable("content_type"));
+    }
+    let insecure_ssl = text("insecure_ssl")?;
+    if insecure_ssl
+        .as_deref()
+        .is_some_and(|value| !matches!(value, "0" | "1"))
+    {
+        return Err(unprocessable("insecure_ssl"));
+    }
+    let secret = text("secret")?;
+    let mut state = shared.state();
+    let hook = state.hooks.entry(app_id).or_default();
+    if let Some(url) = url {
+        hook.url = url;
+    }
+    if let Some(content_type) = content_type {
+        hook.content_type = content_type;
+    }
+    if let Some(insecure_ssl) = insecure_ssl {
+        hook.insecure_ssl = insecure_ssl;
+    }
+    if let Some(secret) = secret {
+        hook.secret = Some(secret).filter(|secret| !secret.is_empty());
+    }
+    let reply = hook_json(hook);
+    drop(state);
+    Ok(json(StatusCode::OK, &reply))
+}
+
+/// A hook configuration as GitHub answers it, its secret masked when one is set.
+fn hook_json(hook: &FakeHook) -> Value {
+    let mut reply = json!({
+        "url": hook.url,
+        "content_type": hook.content_type,
+        "insecure_ssl": hook.insecure_ssl,
+    });
+    if hook.secret.is_some() {
+        reply["secret"] = json!("********");
+    }
+    reply
 }
 
 /// `POST /app/installations/{id}/access_tokens`: a token for the fake's repository, at most the

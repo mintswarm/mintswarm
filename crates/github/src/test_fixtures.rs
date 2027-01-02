@@ -145,10 +145,14 @@ pub mod user_token {
     pub const USER: &str = include_str!("../tests/fixtures/user-token/user.json");
 }
 
-/// Manifest conversion answers, shaped after GitHub's documented response, under
-/// `tests/fixtures/app-manifests/`. Their `pem` is placeholder text, not a key.
+/// The manifest flow's answers, under `tests/fixtures/app-manifests/`: the conversion, the public
+/// App read `GET /apps/{app_slug}`, the App's own read `GET /app` and its webhook configuration
+/// `PATCH /app/hook/config`. `conversion.json` and `conversion-no-webhook-secret.json` are shaped
+/// after GitHub's documented response. Every `documented-*` file is written from GitHub's REST
+/// documentation of its endpoint, not captured from GitHub, and has its HTTP status in its name.
+/// Their `pem` is placeholder text, not a key.
 pub mod app_manifests {
-    /// A created App with its webhook secret.
+    /// A created App with its webhook secret, and the sign-in spec's permissions and events.
     pub const CONVERSION: &str = include_str!("../tests/fixtures/app-manifests/conversion.json");
     /// A created App whose `webhook_secret` is `null`.
     pub const CONVERSION_NO_WEBHOOK_SECRET: &str =
@@ -159,4 +163,28 @@ pub mod app_manifests {
     /// The bee's App, `mintswarm-acme-bee`, with its webhook secret.
     pub const CONVERSION_BEE: &str =
         include_str!("../tests/fixtures/app-manifests/conversion-bee.json");
+    /// A 201 conversion whose permissions and events are narrower than the sign-in spec's.
+    pub const CONVERSION_201_DIFFERS: &str =
+        include_str!("../tests/fixtures/app-manifests/documented-conversion-201-differs.json");
+    /// The conversion's 404, for a code that is spent, expired or unknown.
+    pub const CONVERSION_404: &str =
+        include_str!("../tests/fixtures/app-manifests/documented-conversion-404.json");
+    /// The conversion's 422, a validation failure.
+    pub const CONVERSION_422: &str =
+        include_str!("../tests/fixtures/app-manifests/documented-conversion-422.json");
+    /// `GET /apps/{app_slug}`'s 200: a public App holds the slug.
+    pub const APPS_SLUG_200: &str =
+        include_str!("../tests/fixtures/app-manifests/documented-apps-slug-200.json");
+    /// `GET /apps/{app_slug}`'s 404: no public App holds the slug.
+    pub const APPS_SLUG_404: &str =
+        include_str!("../tests/fixtures/app-manifests/documented-apps-slug-404.json");
+    /// `GET /app`'s 200 under the App's JWT: the App `mintswarm-acme` of the conversion.
+    pub const APP_200: &str =
+        include_str!("../tests/fixtures/app-manifests/documented-app-200.json");
+    /// `GET /app`'s 401: the JWT was not signed by one of the App's keys.
+    pub const APP_401: &str =
+        include_str!("../tests/fixtures/app-manifests/documented-app-401.json");
+    /// `PATCH /app/hook/config`'s 200, with the secret masked as GitHub masks it.
+    pub const HOOK_CONFIG_200: &str =
+        include_str!("../tests/fixtures/app-manifests/documented-hook-config-200.json");
 }

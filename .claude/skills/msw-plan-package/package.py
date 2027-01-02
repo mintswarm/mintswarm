@@ -6,11 +6,17 @@
     package.py plan JOB BASE VALUES      the plan package's data, as JSON
     package.py design JOB BASE VALUES DATA_FILE   the design package's data, as JSON
     package.py decomposition JOB VALUES  the decomposition package's data, as JSON
+    package.py review JOB KIND           exit 2 unless the job's review file reads, for the KIND artefact
     package.py pr JOB VALUES DATA_FILE   the PR package's data, as JSON
     package.py check PACKAGE MODE_LINE   exit 1 unless the plane can read the finished package
 
-`band` reads the `envelope` of the assessment's frontmatter through `mintswarm-runner tool frontmatter
-show` ($MSW_RUST_BIN when set, else runner-at-base.sh of this checkout), an absent or null
+Every `mintswarm-runner tool` this script runs goes through one helper, `runner`: `$MSW_RUST_BIN tool ...`
+when MSW_RUST_BIN is set, else runner-at-base.sh of this checkout with `--head origin/<work branch>`, so the
+binary is built at the work branch's tip, whatever a job's fork point; the work branch is MSW_WORK_BRANCH, or
+what `project-setup.py work-branch` beside runner-at-base.sh prints when it is unset, and one it cannot read
+is exit 2.
+
+`band` reads the `envelope` of the assessment's frontmatter through `tool frontmatter show`, an absent or null
 `hard_triggers` or `doubts` read as empty; when the tool cannot run, refuses the frontmatter or shows
 no envelope, it prints `unusable|unusable|`. `tldr` prints `bullets`, null when the plan has no usable
 TL;DR, and `plan`, the URL. It takes the section right after the plan's summary line when it is
@@ -31,16 +37,26 @@ since a strict render faults on a missing one. VALUES is a JSON file of what the
   approves it under the judged-80 policy) and `remark`;
 - for `pr`: `plan_mode` and `landing_mode`.
 
-`plan` reads the plan's frontmatter as `band` reads an assessment's, outputs/decision.json,
-outputs/floor-run1.json and outputs/screen.json of JOB, and the glossary at commit BASE with the
-readers of .mintswarm/dogfood/plan-approval/decision.py. `design` reads the design's frontmatter and that
-glossary, and the session's DATA_FILE: `decisions` and `summary`, lists of texts; and, both optional,
-`revision`, such a list, and `decision`, a text; no list of it may be empty. `decomposition` reads the
-decomposition's frontmatter, the envelope of outputs/assessment.md and outputs/floor.json, whose result
-is null when the file is missing or was made for another decomposition. `pr` reads outputs/landing.json
-of JOB when it is there, and the session's DATA_FILE: `change`, a list of texts, and `links`, with
-`review` and the optional `others`, a list of `label` and `url`; and, both optional, `decision`, a text,
-and `external_steps`, a list of texts.
+`plan`, `design` and `decomposition` each read outputs/review-line.json of JOB, the review file the
+session writes when the artefact review rounds end, as `review` checks it. It holds exactly `sha256`,
+the sha256 of inputs/artefacts/KIND.md when the rounds ended; `rounds`, at least 1; `verdict`, `pass`
+or `changes_required`; `findings`, a count per severity (`blocker`, `major`, `minor`, `nit`); `answers`,
+the `fixed`, `disputed` and `left` counts; and `accepted`, a list of `round`, between 1 and `rounds`,
+`url`, a https://github.com/ URL, and `findings`, a non-empty list of `id` and `severity`. Every count
+is an integer of 0 or more. A missing file, a key missing or unknown, a bad value or a sha256 of another
+revision is exit 2, naming review-line.json and the key, in `review` and the three data builders alike.
+
+`plan` reads the plan's frontmatter as `band` reads an assessment's, outputs/decision.json and
+outputs/floor-run1.json of JOB, the packages of outputs/screen.json through `tool screen packages`, and the
+plan's glossary changes against the glossary at commit BASE through `tool glossary changes`, the listing the
+auto-approval comment renders. `design` reads the design's frontmatter, its glossary changes through
+`tool glossary changes` as `plan` does, and the session's DATA_FILE: `decisions` and `summary`, lists of
+texts; and, both optional, `revision`, such a list, and `decision`, a text; no list of it may be empty.
+`decomposition` reads the decomposition's frontmatter, the envelope of outputs/assessment.md and
+outputs/floor.json, whose result is null when the file is missing or was made for another decomposition.
+`pr` reads outputs/landing.json of JOB when it is there, and the session's DATA_FILE: `change`, a list of
+texts, and `links`, with `review` and the optional `others`, a list of `label` and `url`; and, both
+optional, `decision`, a text, and `external_steps`, a list of texts.
 
 Text a model wrote goes through `plain`, which breaks every form GitHub links; the engine escapes HTML.
 Footprint paths, which the template shows in a code fence, keep their text (`literal`). The TL;DR
@@ -55,7 +71,6 @@ otherwise.
 """
 
 import hashlib
-import importlib.util
 import json
 import os
 import re
@@ -65,7 +80,8 @@ import unicodedata
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
-DECISION = ROOT / ".mintswarm/dogfood/plan-approval/decision.py"
+PROJECT_SETUP = ROOT / ".mintswarm/dogfood/project-setup.py"
+RUNNER_AT_BASE = ROOT / ".mintswarm/dogfood/runner-at-base.sh"
 
 NAMES = {
     "blocked": "Blocked",
@@ -97,19 +113,35 @@ class DataError(Exception):
     """Input that gives no package: exit 2."""
 
 
-def frontmatter_command(path: str) -> list:
-    """`tool frontmatter show PATH`: $MSW_RUST_BIN when set, else runner-at-base.sh of this checkout."""
+def work_branch() -> str:
+    """MSW_WORK_BRANCH, or the work branch `project-setup.py work-branch` prints when it is unset."""
+    branch = os.environ.get("MSW_WORK_BRANCH", "")
+    if branch:
+        return branch
+    try:
+        shown = subprocess.run([sys.executable, "-I", str(PROJECT_SETUP), "work-branch"], capture_output=True, cwd=ROOT)
+    except OSError as exc:
+        raise DataError(f"cannot read the work branch: {exc}") from exc
+    branch = shown.stdout.decode("utf-8", "replace").strip()
+    if shown.returncode != 0 or not branch or "\n" in branch:
+        raise DataError("project-setup.py work-branch gives no work branch")
+    return branch
+
+
+def runner(*args: str) -> list:
+    """The command line of `mintswarm-runner tool ARGS`: $MSW_RUST_BIN when set, else runner-at-base.sh of
+    this checkout, built at the work branch's tip."""
     binary = os.environ.get("MSW_RUST_BIN", "")
     if binary:
-        return [binary, "tool", "frontmatter", "show", path]
-    return ["bash", str(ROOT / ".mintswarm/dogfood/runner-at-base.sh"), "frontmatter", "show", path]
+        return [binary, "tool", *args]
+    return ["bash", str(RUNNER_AT_BASE), "--head", f"origin/{work_branch()}", *args]
 
 
 def shown_frontmatter(path: str):
     """The document's frontmatter as `tool frontmatter show` prints it, or None."""
     try:
-        shown = subprocess.run(frontmatter_command(path), capture_output=True)
-    except OSError:
+        shown = subprocess.run(runner("frontmatter", "show", path), capture_output=True)
+    except (OSError, DataError):
         return None
     if shown.returncode != 0:
         return None
@@ -369,19 +401,6 @@ def load_json(path: Path):
         raise DataError(f"cannot read {path}: {exc}") from exc
 
 
-def load_decision():
-    """decision.py of this checkout, with the floor its own main would load."""
-    try:
-        spec = importlib.util.spec_from_file_location("msw_plan_decision", DECISION)
-        module = importlib.util.module_from_spec(spec)
-        sys.dont_write_bytecode = True
-        spec.loader.exec_module(module)
-        module.floor = module.load_floor()
-    except (ImportError, OSError) as exc:
-        raise DataError(f"cannot load {DECISION}: {exc}") from exc
-    return module
-
-
 def decision_bullet(bullets: list) -> tuple:
     """The text of the TL;DR's `Maintainer:` bullet, or None, and the text of the other bullets."""
     asked, others = None, []
@@ -511,50 +530,36 @@ def size_data(size: dict, lines) -> dict:
     }
 
 
-def glossary_data(changes: dict, base: str) -> dict:
-    """The plan's glossary changes against the glossary at commit base: `status` is `none`,
-    `changes`, `unusable-plan` or `unusable-glossary`."""
-    data = {"status": "none", "adds": [], "changes": [], "removes": []}
-    terms, remove = changes.get("terms") or [], changes.get("remove") or []
-    if not terms and not remove:
-        return data
-    decision = load_decision()
+def glossary_data(artefact: Path, base: str) -> dict:
+    """The artefact's glossary changes against the glossary at commit base, as `tool glossary changes`
+    lists them, its texts made plain: `status` is `none`, `changes`, `unusable-plan` or `unusable-glossary`."""
+    shown = subprocess.run(
+        runner(
+            "glossary", "--worktree", str(ROOT), "changes", "--changes-from", str(artefact.resolve()), "--base", base
+        ),
+        capture_output=True,
+    )
+    if shown.returncode != 0:
+        raise DataError(f"tool glossary changes refused {artefact}: {shown.stderr.decode('utf-8', 'replace').strip()}")
     try:
-        terms = [decision.entry_of(entry) for entry in terms]
-    except decision.GlossaryError:
-        return dict(data, status="unusable-plan")
-    decision.floor.neutral_git_env()
-    try:
-        store = decision.floor.run(
-            ["git", "-C", str(ROOT), "rev-parse", "--path-format=absolute", "--git-common-dir"]
-        ).decode()
-        files = decision.glossary_files(base, store.rstrip("\n"))
-        if files is None:
-            return dict(data, status="unusable-glossary")
-        entries = decision.base_entries(files)
-    except (decision.GlossaryError, decision.floor.InputError):
-        return dict(data, status="unusable-glossary")
-    held = {}
-    for entry in entries:
-        held.setdefault(entry["term"].lower(), entry)
-    for entry in terms:
-        old = held.get(entry["term"].lower())
-        row = {key: plain(entry[key]) for key in ("term", "kind", "definition")}
-        if old is None:
-            data["adds"].append(row)
-            continue
-        lists = {"gains": [], "loses": []}
-        for name in decision.ENTRY_LINES:
-            for key, these, those in (("gains", entry, old), ("loses", old, entry)):
-                items = [item for item in these[name] if item not in those[name]]
-                if items:
-                    lists[key].append({"list": name, "items": plains(items)})
-        old_kind = plain(old["kind"]) if old["kind"] != entry["kind"] else None
-        data["changes"].append(dict(row, old_definition=plain(old["definition"]), old_kind=old_kind, **lists))
-    for term in remove:
-        old = held.get(term.lower())
-        data["removes"].append({"term": plain(term), "definition": plain(old["definition"]) if old else None})
-    return dict(data, status="changes")
+        listed = json.loads(shown.stdout.decode("utf-8"))
+        data = {"status": listed["status"], "adds": [], "changes": [], "removes": []}
+        for entry in listed["adds"]:
+            data["adds"].append({key: plain(entry[key]) for key in ("term", "kind", "definition")})
+        for entry in listed["changes"]:
+            row = {key: plain(entry[key]) for key in ("term", "kind", "definition", "old_definition")}
+            row["old_kind"] = None if entry["old_kind"] is None else plain(entry["old_kind"])
+            for key in ("gains", "loses"):
+                row[key] = [{"list": found["list"], "items": plains(found["items"])} for found in entry[key]]
+            data["changes"].append(row)
+        for entry in listed["removes"]:
+            definition = entry["definition"]
+            data["removes"].append(
+                {"term": plain(entry["term"]), "definition": None if definition is None else plain(definition)}
+            )
+    except (ValueError, KeyError, TypeError) as exc:
+        raise DataError(f"tool glossary changes printed no listing for {artefact}") from exc
+    return data
 
 
 def fact(record, *keys):
@@ -566,6 +571,24 @@ def fact(record, *keys):
     return None if record is None else plain(record)
 
 
+def screened(path: Path):
+    """The packages of the screen record at path as `tool screen packages` prints them, or None for a record it
+    answers `unusable-record`; a run that fails or prints neither raises DataError, since it says nothing of the
+    record."""
+    shown = subprocess.run(runner("screen", "packages", "--record", str(path.resolve())), capture_output=True)
+    if shown.returncode != 0:
+        raise DataError(f"tool screen packages refused {path}: {shown.stderr.decode('utf-8', 'replace').strip()}")
+    try:
+        listed = json.loads(shown.stdout.decode("utf-8"))
+        if listed["status"] == "unusable-record":
+            return None
+        if listed["status"] == "usable" and isinstance(listed["packages"], list):
+            return listed["packages"]
+    except (ValueError, TypeError, KeyError):
+        pass
+    raise DataError(f"tool screen packages printed no listing for {path}")
+
+
 def screen_data(declared, path: Path) -> list:
     """One row per package the plan declares, its `status` `screened`, `unscreened`, `not-listed`,
     `no-record` or `unusable-record`."""
@@ -575,11 +598,9 @@ def screen_data(declared, path: Path) -> list:
     if not path.is_file():
         missing = "no-record"
     else:
-        floor = load_decision().floor
-        try:
-            listed = list(floor.parse_screen(path.read_text(encoding="utf-8"))["packages"])
-        except (floor.ScreenError, OSError, UnicodeDecodeError):
-            missing = "unusable-record"
+        listed = screened(path)
+        if listed is None:
+            listed, missing = [], "unusable-record"
     rows = []
     for dependency in declared:
         key = (dependency["name"], dependency["manifest"])
@@ -631,13 +652,14 @@ def plan_data(job: Path, base: str, values: dict) -> dict:
         "urls": values["urls"],
         "footprint": footprint_data(footprint),
         "size": size_data(frontmatter.get("size") or {}, values["size"]),
-        "glossary": glossary_data(frontmatter.get("glossary") or {}, base),
+        "glossary": glossary_data(plan, base),
         "floor_hits": hits,
         "packages": screen_data(footprint.get("new_dependencies"), job / "outputs/screen.json"),
         "related": related_data(frontmatter.get("related")),
         "remark": remark,
         "mode_line": values["mode_line"],
         "commands": values["commands"],
+        "review": review_data(job, "plan"),
     }
 
 
@@ -687,6 +709,85 @@ def session_url(value, key: str) -> str:
     return value
 
 
+# --- the review line -----------------------------------------------------------
+
+REVIEW_KINDS = ("plan", "design", "decomposition")
+SEVERITIES = ("blocker", "major", "minor", "nit")
+ANSWERS = ("fixed", "disputed", "left")
+
+
+def review_count(value, key: str, least: int = 0) -> int:
+    """A count of at least `least`; a boolean is none."""
+    if type(value) is not int or value < least:
+        raise DataError(f"{key} is not an integer of {least} or more")
+    return value
+
+
+def review_counts(value, key: str, names: tuple) -> dict:
+    counts = session_object(value, key, names)
+    return {name: review_count(counts[name], f"{key}.{name}") for name in names}
+
+
+def review_accepted(value, rounds: int) -> list:
+    if not isinstance(value, list):
+        raise DataError("accepted is not a list")
+    groups = []
+    for k, group in enumerate(value):
+        key = f"accepted[{k}]"
+        group = session_object(group, key, ("round", "url", "findings"))
+        round_ = review_count(group["round"], f"{key}.round", 1)
+        if round_ > rounds:
+            raise DataError(f"{key}.round is past rounds ({rounds})")
+        url = group["url"]
+        if not isinstance(url, str) or not re.fullmatch(r"https://github\.com/[^\s()<>\[\]]+", url):
+            raise DataError(f"{key}.url is not a https://github.com/ URL")
+        if not isinstance(group["findings"], list) or not group["findings"]:
+            raise DataError(f"{key}.findings is not a list of findings")
+        findings = []
+        for j, finding in enumerate(group["findings"]):
+            finding = session_object(finding, f"{key}.findings[{j}]", ("id", "severity"))
+            if not isinstance(finding["id"], str) or not plain(finding["id"]):
+                raise DataError(f"{key}.findings[{j}].id is not a text")
+            if finding["severity"] not in SEVERITIES:
+                raise DataError(f"{key}.findings[{j}].severity is not one of {', '.join(SEVERITIES)}")
+            findings.append({"id": plain(finding["id"]), "severity": finding["severity"]})
+        groups.append({"round": round_, "url": url, "findings": findings})
+    return groups
+
+
+def review_data(job: Path, kind: str) -> dict:
+    """The review line's data from outputs/review-line.json of JOB, bound to inputs/artefacts/KIND.md;
+    DataError names the file and the key."""
+    path = job / "outputs/review-line.json"
+    try:
+        if not path.is_file():
+            raise DataError("the file is missing: the session writes it when the review rounds end")
+        data = session_object(
+            load_json(path), "the file", ("sha256", "rounds", "verdict", "findings", "answers", "accepted")
+        )
+        artefact = job / f"inputs/artefacts/{kind}.md"
+        if not isinstance(data["sha256"], str) or not re.fullmatch(r"[0-9a-f]{64}", data["sha256"]):
+            raise DataError("sha256 is not a sha256")
+        try:
+            laid_out = hashlib.sha256(artefact.read_bytes()).hexdigest()
+        except OSError as exc:
+            raise DataError(f"sha256 binds no artefact, as inputs/artefacts/{kind}.md does not read: {exc}") from exc
+        if data["sha256"] != laid_out:
+            raise DataError(f"sha256 is of another revision than inputs/artefacts/{kind}.md")
+        rounds = review_count(data["rounds"], "rounds", 1)
+        if data["verdict"] not in ("pass", "changes_required"):
+            raise DataError("verdict is neither pass nor changes_required")
+        return {
+            "rounds": rounds,
+            "verdict": data["verdict"],
+            "findings": review_counts(data["findings"], "findings", SEVERITIES),
+            "answers": review_counts(data["answers"], "answers", ANSWERS),
+            "accepted": review_accepted(data["accepted"], rounds),
+        }
+    except DataError as exc:
+        raise DataError(f"the review file {path}: {exc}") from exc
+
+
 # --- the design package -------------------------------------------------------
 
 
@@ -712,9 +813,10 @@ def design_data(job: Path, base: str, values: dict, data_file: Path) -> dict:
         data,
         questions=[question_data(q) for q in frontmatter.get("questions") or []],
         urls=values["urls"],
-        glossary=glossary_data(frontmatter.get("glossary") or {}, base),
+        glossary=glossary_data(job / "inputs/artefacts/design.md", base),
         related=related_data(frontmatter.get("related")),
         commands=values["commands"],
+        review=review_data(job, "design"),
     )
 
 
@@ -769,6 +871,7 @@ def decomposition_data(job: Path, values: dict) -> dict:
         "related": related_data(frontmatter.get("related")),
         "remark": remark,
         "commands": values["commands"],
+        "review": review_data(job, "decomposition"),
     }
 
 
@@ -858,6 +961,8 @@ def main(argv: list) -> int:
             return emit(design_data(Path(args[0]), args[1], load_json(Path(args[2])), Path(args[3])))
         elif command == "decomposition" and len(args) == 2:
             return emit(decomposition_data(Path(args[0]), load_json(Path(args[1]))))
+        elif command == "review" and len(args) == 2 and args[1] in REVIEW_KINDS:
+            review_data(Path(args[0]), args[1])
         elif command == "pr" and len(args) == 3:
             return emit(pr_data(Path(args[0]), load_json(Path(args[1])), Path(args[2])))
         elif command == "check" and len(args) == 2:

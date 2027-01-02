@@ -12,9 +12,13 @@
 #   binding list of the decomposition's and the analysis's binding lines, the keeper's
 #   `decomposition approved` record, the release, the children and `implementing` (Session
 #   procedure, step 11). The children are filed by `mintswarm-server tool file-tickets`, the plane's
-#   file_tickets built-in, as the keeper; each `fact` line it prints is recorded with `tool fact
-#   append`, whatever its exit. Its exit 3 (partial) runs it again, three rounds in all; any other
-#   non-zero exit, or a third partial, leaves the issue escalated. Last, the package's
+#   file_tickets built-in, as the keeper, with --config the plane settings (msw_plane_settings),
+#   whose database stores the link_changed fact of each link it adds; nothing here records them.
+#   Its exit 3 (partial) runs it again, three rounds in all; its exit 5 (partial with a fact not
+#   recorded) runs it again as a partial does and ends the run fact-not-recorded, since no later
+#   round records those facts. Its exit 4 (a fact not recorded) counts as filed: implementing and
+#   the facts below follow, and the run ends fact-not-recorded. Any other non-zero exit, or a third
+#   partial of either code, leaves the issue escalated. Last, the package's
 #   decision_requested, the record's decision_taken by a delegated actor and the root of the
 #   decomposed issue, ending at the record's created_at.
 # The sha256 of the decomposition goes to outputs/assessment.decomposition.sha256 once the floor has run:
@@ -23,11 +27,17 @@
 # An assessment belongs to the decomposition it was first given for: outputs/assessment.decompositions
 #   keeps a line for each, the sha256 of the assessment without its white space and the decomposition's.
 #   Given again for another decomposition, it is refused, with the saved assessment and its binding kept.
+# Right after the analysis record's check, `package.py review` checks outputs/review-line.json, the
+#   review file the session writes when the decomposition's review rounds end: a missing file, a
+#   malformed one or one of another decomposition fails, naming the file, before the assessment is
+#   saved, the floor runs or anything is published, so no package, record or child. The package shows
+#   it as its review line.
 # A package that does not render exits 2 naming the template, before the keeper's record and before any
 #   child is filed.
 # Before the floor, msw_decomposition_verdicts returns an unsafe decomposition to the decompose stage
 #   (unsafe-verdict), at most three times, and asks for one rerun of assess-decomposition for a missing
 #   verdict (missing-verdict); past either limit the check below refuses and it goes to a person.
+# A plane settings file that does not exist exits 2 naming its path, before anything is published.
 # Refuses factory-branch first; no-job-dir; unsafe-verdict while a return of the decomposition is open;
 #   document-invalid; digest-mismatch for the assessment of another decomposition; on a failed check
 #   passes its refusal code through, having published nothing; fact-not-recorded at the end when a
@@ -47,6 +57,11 @@ base="$(msw_job_base "$job")"
 decomposition="$job/inputs/artefacts/decomposition.md"
 [ -f "$decomposition" ] || msw_fail "no inputs/artefacts/decomposition.md in the job"
 [ -f "$job/inputs/artefacts/analysis.result.json" ] || msw_fail "no inputs/artefacts/analysis.result.json in the job"
+review="$(python3 -I "$(msw_helper package.py)" review "$job" decomposition 2>&1)" ||
+    msw_fail "the decomposition is not approved: ${review#package.py: }"
+settings="$(msw_plane_settings)"
+[ -f "$settings" ] ||
+    msw_fail "no plane settings at $settings, whose database stores the filing's link facts: provide them (MSW_PLANE_SETTINGS, else ~/.config/mintswarm/mintswarm.yaml) and run it again"
 msw_refuse_open_return "$issue" "$slug" decomposition
 bound="$job/outputs/assessment.decomposition.sha256"
 tmp="$(mktemp -d)"
@@ -104,18 +119,20 @@ artefact="$(msw_binding_number "$DECOMPOSITION_BINDING")" || msw_fail "the publi
 round=1
 while :; do
     filed=0
-    output="$(msw_tool --server --head "origin/$MSW_WORK_BRANCH" tool file-tickets "$issue" --repo "$MSW_REPO" \
-        --setup "$MSW_DOGFOOD/project-setup.yaml" --project-setup "$MSW_DOGFOOD/project-setup.yaml" --base "$work" --record-url "$record" --artefact "$artefact")" ||
+    msw_tool --server --head "origin/$MSW_WORK_BRANCH" tool file-tickets "$issue" --repo "$MSW_REPO" \
+        --setup "$MSW_DOGFOOD/project-setup.yaml" --config "$settings" --base "$work" --record-url "$record" --artefact "$artefact" ||
         filed=$?
-    printf '%s\n' "$output"
-    while read -r kind target fact; do
-        [ "$kind" = fact ] || continue
-        msw_fact append --issue "$target" --json "$fact"
-    done <<<"$output"
-    if [ "$filed" != 3 ] || [ "$round" -ge 3 ]; then break; fi
+    if [ "$filed" = 5 ]; then
+        printf 'fact not recorded: tool file-tickets lost link_changed facts in a partial round (exit 5)\n' >&2
+        MSW_FACT_FAILED=1
+    fi
+    if { [ "$filed" != 3 ] && [ "$filed" != 5 ]; } || [ "$round" -ge 3 ]; then break; fi
     round=$((round + 1))
 done
-if [ "$filed" != 0 ]; then
+if [ "$filed" = 4 ]; then
+    printf 'fact not recorded: tool file-tickets stored not every link_changed fact (exit 4); the filing stands\n' >&2
+    MSW_FACT_FAILED=1
+elif [ "$filed" != 0 ]; then
     msw_state "$issue" escalated
     msw_fail "filing stopped with exit $filed after $round round(s); #$issue is escalated until a person looks (step 11, item 6)"
 fi

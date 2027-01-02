@@ -30,6 +30,8 @@ The script publishes the job's artefacts from their result records through the p
 
 What a text or a remark may not hold is what `msw-plan-package` lists for its remark.
 
+**The review line:** both packages show the review line from `outputs/review-line.json` of the job, which the session writes when the artefact's review rounds end (Session procedure, step 23, "The review line"), bound by its `sha256` to the laid-out `inputs/artefacts/design.md` or `decomposition.md`. Right after the result-record checks, `package.py review JOB KIND` checks it: when it is missing, malformed or of another revision, the script fails naming the file, before the fetch, with nothing published or posted. Write the file from the published rounds, then run the script again.
+
 **Run it for a decomposition** only after `msw-judged-decomposition`: that skill saves the assessment, runs the floor and binds both to the laid-out decomposition. The package shows that assessment's confidence and doubts, and the floor's result from `outputs/floor.json`, or says that the floor gave none.
 
 **Wording:** the packages' text and order are the templates `design.md` and `decomposition.md` under `.mintswarm/pipelines/templates/packages/` of this checkout, with the shared blocks in `parts.md`; edit them to change the next package. The script writes the lines the plane reads: those down to the end of the binding list, and the Commands section `mintswarm-server approvals commands` prints, whose wording is the template `commands.md` under `.mintswarm/pipelines/templates/messages/` of this checkout, or the default built into the binary without one.

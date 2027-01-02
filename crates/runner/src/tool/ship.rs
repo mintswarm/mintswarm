@@ -52,8 +52,7 @@
 //!    kept round is at HEAD already; without it, nothing.
 //! 9. `push`: `tool push` of the branch.
 //! 10. `pr`: opens the draft PR with the body and the closing line, or finds the branch's open
-//!     one, and records `pr_opened` for the issue with the config at `origin/<work branch>`, as
-//!     `tool pr open` does.
+//!     one, as `tool pr open` does.
 //! 11. `handoff-artefact`: publishes the handoff as the issue's `handoff` artefact through
 //!     `tool artefact`'s verifying publisher, from its result record when the handoff step saved
 //!     one and with its kind given otherwise, under its rendered name, and prints its binding
@@ -411,24 +410,9 @@ impl Ship<'_> {
         )
     }
 
-    /// Step 10: opens the draft PR, or finds the branch's open one, and records it.
+    /// Step 10: opens the draft PR, or finds the branch's open one.
     fn pr(&mut self) -> StepResult {
         let number = self.open_pr()?;
-        let core = &self.core;
-        let checkout = core.checkout()?;
-        let base = core.work_head(&checkout)?;
-        let recorded = pr::recorded_with(
-            &core.top,
-            &base.0,
-            &core.common.repo,
-            core.common.issue,
-            number,
-            core.env,
-            core.settings.api_base,
-            &core.runtime,
-        );
-        recorded
-            .map_err(|error| Stop::Failed(format!("pr: {}", pr::not_recorded(number, &error))))?;
         Ok(format!("PR #{number}"))
     }
 

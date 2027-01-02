@@ -1,8 +1,9 @@
 {#- The design approval package, over the data `package.py design` builds (package; design.example.json
-    shows every key). The shared blocks are in parts.md. The script writes the marker, the digest line
-    and the binding list above the text. Print through `raw` only `decision`, `decisions`, `summary`,
-    `revision` and `commands`, which code checks, each in a paragraph or list item of its own. A block
-    needs a blank line after its summary. -#}
+    shows every key). `review` is the review file's data, which parts.review prints as the review line
+    above the design's link. The shared blocks are in parts.md. The script writes the marker, the digest
+    line and the binding list above the text. Print through `raw` only `decision`, `decisions`,
+    `summary`, `revision` and `commands`, which code checks, each in a paragraph or list item of its
+    own. A block needs a blank line after its summary. -#}
 {%- import 'pipelines/templates/packages/parts.md' as parts -%}
 ## Approval package: design
 
@@ -24,6 +25,7 @@ The design leaves no question open.
 - {{ text | raw }}
 {% endfor %}
 
+{{ parts.review(package.review) }}
 [Read the design]({{ package.urls.design }})
 
 {% if package.questions %}

@@ -14,6 +14,7 @@ use mintswarm_core::watch::{Retention, WatchError};
 use mintswarm_core::{migrations, plane, plane_source};
 use mintswarm_domain::auth::SecretRef;
 use mintswarm_domain::process_log;
+use mintswarm_domain::project::AppRole;
 use mintswarm_domain::tracker::Login;
 use mintswarm_github::{
     CheckRunState, Clock, GITHUB_API, GITHUB_WEB, KeyStore, KeyStoreEnv, RetryPolicy, Tools,
@@ -41,6 +42,7 @@ use mintswarm_server::secret;
 use mintswarm_server::serve::{self, ServeSettings};
 use mintswarm_server::setup;
 use mintswarm_server::setup_apps;
+use mintswarm_server::setup_apps_webhook;
 use mintswarm_server::setup_landing;
 use mintswarm_server::setup_memories;
 use mintswarm_server::setup_ownership;
@@ -204,16 +206,37 @@ struct HostSetupArgs {
 #[derive(Debug, Subcommand)]
 enum HostSetupAction {
     /// Create the installation's sign-in, keeper and bee Apps through GitHub's manifest flow, in
-    /// that order, each role whose apps entry is not set: check that the SecretStore opens, apply
-    /// the migrations and probe the store's writes, then for each App serve a page that posts its
-    /// manifest (also written to setup-apps-page.html beside the settings file), take the code
-    /// from GitHub's redirect or pasted at the prompt, convert it once, store the App's private
-    /// key and webhook secret, with the sign-in App's client secret, in the SecretStore, and add
-    /// apps.sign-in, apps.keeper or apps.bee with only their references to the settings file.
-    /// Last, walk through turning on Device Flow on the sign-in App until a device-code request
-    /// succeeds. With every apps entry already set it only runs that check. Exit 0 when done, 2
-    /// for a refusal before anything is created, 1 after
+    /// that order, each role whose apps entry is not set, with a report for each creation step:
+    /// check each App's manifest against its role's spec, check that the SecretStore opens, apply
+    /// the migrations and probe the store's writes, check that the settings can take each apps
+    /// entry and whether a public App holds each name; then for each App serve a page that posts
+    /// its manifest (also written to setup-apps-page.html beside the settings file), take the
+    /// code from GitHub's redirect or pasted at the prompt, convert it once, store the App's
+    /// private key and webhook secret, with the sign-in App's client secret, in the SecretStore,
+    /// add apps.sign-in, apps.keeper or apps.bee with only their references to the settings file,
+    /// and compare the App's permissions and events with the spec. Last, walk through turning on
+    /// Device Flow on the sign-in App until a device-code request succeeds. With every apps entry
+    /// already set it only runs that check. With --recover --client-id ID [--key PEM_PATH] it
+    /// finishes the first of those Apps, in that order, whose apps entry is not set, which exists
+    /// without stored credentials or settings: checks the key with GET /app, reuses the stored
+    /// entries or, for the sign-in App, asks for a new client secret, and writes the rest as
+    /// creation does, then creates the Apps still missing. Exit 0 when done, 2 for a refusal
+    /// before anything is created or changed, 1 after. `setup apps webhook` sets or checks each
+    /// App's own webhook instead
     Apps(SetupAppsArgs),
+    /// Print one App creation step's report, the same lines setup apps prints, for a tool that
+    /// is not Rust: STEP and STATE are ids (STATE is done, waiting or one of the step's outcomes),
+    /// and the options are the report's facts, none of them secret. Reads no stdin. Exit 0 with
+    /// the report on stdout, 2 for an unknown step or state, a state the step does not have, or
+    /// a missing fact the outcome needs
+    AppReport(SetupAppReportArgs),
+    /// Print, one per line, the fields a manifest invalid or permissions differ report lists,
+    /// from the checks setup apps runs, for a tool that is not Rust: manifest MANIFEST gives the
+    /// fields a loopback manifest is refused for, and differences MANIFEST the permissions and
+    /// events that differ from the manifest's, reading the App record's permissions and events
+    /// as JSON on stdin. Exit 0 with the fields, none when it passes, 3 when the record lists them
+    /// in another shape, 2 for a manifest or record that is not JSON of the expected shape
+    AppFields(SetupAppFieldsArgs),
     /// Choose the installation's ownership policy: show the rules of the config repository's
     /// default branch, and of a separate settings branch, read from their rulesets as the keeper
     /// (classic branch protection is not read), or ask for them where they cannot be read; ask
@@ -233,22 +256,153 @@ struct SetupOwnershipArgs {
     config: PathBuf,
 }
 
-/// The `setup apps` options.
+/// The `setup apps` options: the sign-in, keeper and bee Apps' creation, or the `webhook`
+/// subcommand.
 #[derive(Debug, Args)]
+#[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
 struct SetupAppsArgs {
+    #[command(subcommand)]
+    action: Option<SetupAppsAction>,
     /// The plane's settings file, which gains apps.sign-in, apps.keeper and apps.bee
     #[arg(long, default_value = DEFAULT_CONFIG)]
     config: PathBuf,
     /// The installation's base name, such as mintswarm-acme, which the sign-in, keeper and bee
     /// App names are built from
-    #[arg(long, value_name = "NAME", value_parser = NonEmptyStringValueParser::new())]
-    base_name: String,
+    #[arg(long, value_name = "NAME", required = true, value_parser = NonEmptyStringValueParser::new())]
+    base_name: Option<String>,
     /// The organisation that owns the Apps; without it, the signed-in person does
     #[arg(long, value_name = "ORG")]
     owner: Option<String>,
     /// Where the page that posts the manifest listens
     #[arg(long, value_name = "ADDR", default_value = setup_apps::DEFAULT_PAGE_LISTEN)]
     page_listen: SocketAddr,
+    /// Finish the first App, in the order sign-in, keeper, bee, whose apps entry is not set and
+    /// which exists on GitHub without stored credentials or settings, then create the rest
+    #[arg(long, requires = "client_id")]
+    recover: bool,
+    /// With --recover: the App's client id, from its settings page
+    #[arg(long, value_name = "ID", requires = "recover", value_parser = NonEmptyStringValueParser::new())]
+    client_id: Option<String>,
+    /// With --recover: a private key downloaded from the App's settings page; without it, the
+    /// stored one is used
+    #[arg(long, value_name = "PEM_PATH", requires = "recover")]
+    key: Option<PathBuf>,
+}
+
+/// The `setup app-report` arguments: the step, the state and the report's facts.
+#[derive(Debug, Args)]
+struct SetupAppReportArgs {
+    /// The step's id, such as manifest, conversion or bot-user
+    step: String,
+    /// done, waiting, or one of the step's outcome ids, such as spent
+    state: String,
+    /// The App's name
+    #[arg(long, value_name = "NAME")]
+    name: String,
+    /// The organisation that owns the App
+    #[arg(long, value_name = "ORG")]
+    owner: Option<String>,
+    /// GitHub's web address
+    #[arg(long, value_name = "URL", default_value = mintswarm_github::app_creation::DEFAULT_WEB)]
+    web: String,
+    /// The App's id
+    #[arg(long, value_name = "ID")]
+    id: Option<u64>,
+    /// GitHub's HTTP status
+    #[arg(long, value_name = "STATUS")]
+    status: Option<u16>,
+    /// An item the report lists, such as a refused or differing field; repeatable
+    #[arg(long = "field", value_name = "FIELD")]
+    fields: Vec<String>,
+    /// The page file
+    #[arg(long, value_name = "PATH")]
+    page_file: Option<String>,
+    /// The page's address
+    #[arg(long, value_name = "URL")]
+    page_url: Option<String>,
+    /// The command that runs the step again
+    #[arg(long, value_name = "COMMAND")]
+    rerun: Option<String>,
+    /// The command that recovers the App
+    #[arg(long, value_name = "COMMAND")]
+    recover: Option<String>,
+    /// The command that deletes what a failed run put in the key store
+    #[arg(long, value_name = "COMMAND")]
+    cleanup: Option<String>,
+    /// Our own words for the cause of a local failure
+    #[arg(long, value_name = "TEXT")]
+    detail: Option<String>,
+    /// The App is kept without a key or secrets: only its key-less config is stored
+    #[arg(long)]
+    keyless: bool,
+}
+
+/// The `setup app-fields` arguments.
+#[derive(Debug, Args)]
+struct SetupAppFieldsArgs {
+    /// manifest or differences
+    kind: AppFieldsKind,
+    /// The manifest file
+    manifest: PathBuf,
+}
+
+/// Which fields `setup app-fields` prints.
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum AppFieldsKind {
+    /// The fields the manifest is refused for
+    Manifest,
+    /// The permissions and events that differ from the manifest's
+    Differences,
+}
+
+/// The `setup apps` subcommands.
+#[derive(Debug, Subcommand)]
+enum SetupAppsAction {
+    /// Set each App's own webhook, with the App's JWT signed from the key its apps entry names in
+    /// the SecretStore: PATCH /app/hook/config with installation.webhook_url of its role and the
+    /// webhook secret its apps entry names, never recreating the App, then print the one manual
+    /// step, ticking Active in the App's settings, since GitHub's API cannot. It acts on --role,
+    /// or on every role with an apps entry. With --check it only reads GET /app/hook/config and
+    /// reports whether the URL matches, writing nothing. It prints no URL or secret. Exit 0 when
+    /// every App was set or matches, 2 for a refusal before GitHub, 1 for a GitHub failure or a
+    /// mismatch
+    Webhook(SetupAppsWebhookArgs),
+}
+
+/// The `setup apps webhook` options.
+#[derive(Debug, Args)]
+struct SetupAppsWebhookArgs {
+    /// The plane's settings file, only read
+    #[arg(long, default_value = DEFAULT_CONFIG)]
+    config: PathBuf,
+    /// The one App to act on; without it, every role with an apps entry
+    #[arg(long, value_enum)]
+    role: Option<WebhookRole>,
+    /// Only read each App's hook and compare its URL with installation.webhook_url
+    #[arg(long)]
+    check: bool,
+}
+
+/// An App role, by its `apps` key.
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum WebhookRole {
+    /// The bee's App.
+    Bee,
+    /// The keeper's App.
+    Keeper,
+    /// The sign-in App, the envoy.
+    #[value(name = "sign-in")]
+    SignIn,
+}
+
+impl From<WebhookRole> for AppRole {
+    fn from(role: WebhookRole) -> Self {
+        match role {
+            WebhookRole::Bee => Self::Bee,
+            WebhookRole::Keeper => Self::Keeper,
+            WebhookRole::SignIn => Self::SignIn,
+        }
+    }
 }
 
 /// The `secret` options.
@@ -367,11 +521,15 @@ enum ToolAction {
     /// Run the file_tickets built-in for parent N as the keeper, with the config MSW_KEEPER_CONFIG
     /// names: file the children of the decomposition the approval record at --record-url binds,
     /// each with its type and labels, as a sub-issue of N, with the blocked-by links it names,
-    /// and print a `ticket` line per child, a `fact` line per link added and `outcome: done` or
-    /// `outcome: partial`. Exit 0 for done, 3 for partial (run it again), 1 for a parent that is
-    /// neither a plan nor a design issue or a failure reaching GitHub before any write, 2 for a
-    /// bad argument, setup, config, artefact, record or decomposition, or a refusal before GitHub
-    /// is reached
+    /// append one link_changed plane fact per link added to the facts table of the database the
+    /// plane's settings at --config name, and print a `ticket` line per child and
+    /// `outcome: done` or `outcome: partial`, with no `fact` line. It takes --config, never
+    /// --project-setup. Exit 0 for done, 3 for partial (run it again), 4 for done with a fact not
+    /// recorded (the filing stands), 5 for partial with a fact not recorded (run it again, and
+    /// report the lost facts), 1 for a parent that is neither a plan nor a design issue or
+    /// a failure reaching GitHub before any write, 2 for a bad argument, a missing --config,
+    /// settings, setup, config, artefact, record or decomposition, or a refusal before GitHub is
+    /// reached
     FileTickets(FileTicketsArgs),
     /// Land pull request PR as the keeper, with the config MSW_KEEPER_CONFIG names, through the
     /// keeper's land operation: at the head --sha the maintainer approved, on its approval steer,
@@ -1673,6 +1831,12 @@ fn main() -> ExitCode {
             action: HostSetupAction::Apps(args),
         }) => run_setup_apps(args),
         Command::Setup(HostSetupArgs {
+            action: HostSetupAction::AppReport(args),
+        }) => run_setup_app_report(args),
+        Command::Setup(HostSetupArgs {
+            action: HostSetupAction::AppFields(args),
+        }) => run_setup_app_fields(args),
+        Command::Setup(HostSetupArgs {
             action: HostSetupAction::Ownership(args),
         }) => run_setup_ownership(args),
         Command::Migrate(args) => run_migrate(args),
@@ -1781,9 +1945,10 @@ fn run_project_fields(action: FieldsAction) -> ExitCode {
     ExitCode::from(code)
 }
 
-/// Runs `tool file-tickets` against GitHub's API with the process's environment and a real
-/// pause: exit 0 for done and 3 for partial, with its lines on stdout, or one line on stderr and
-/// exit 2 or 1 as the subcommand's help says.
+/// Runs `tool file-tickets` against GitHub's API with the process's environment, a real pause
+/// and the store's default lock wait for the facts' append: exit 0 for done, 3 for partial, 4
+/// for a fact not recorded and 5 for partial with a fact not recorded, with its lines on stdout, or one line on stderr and exit 2 or 1 as
+/// the subcommand's help says.
 fn run_file_tickets(args: FileTicketsArgs) -> ExitCode {
     let Ok(runtime) = runtime() else {
         eprintln!("mintswarm-server tool file-tickets: cannot start the runtime");
@@ -1797,6 +1962,7 @@ fn run_file_tickets(args: FileTicketsArgs) -> ExitCode {
         record_url: args.record_url,
         artefact: args.artefact,
         records: args.records,
+        fact_lock_wait: mintswarm_core::facts::DEFAULT_LOCK_WAIT,
     };
     let source = MintSource {
         api_base: GITHUB_API.to_owned(),
@@ -2037,15 +2203,28 @@ fn run_secret_set(args: SecretSetArgs) -> ExitCode {
 /// Runs `setup apps` on the settings at `--config`, with stdin, stdout and stderr: exit 0 when
 /// done, 2 for a refusal before anything is created, 1 after.
 fn run_setup_apps(args: SetupAppsArgs) -> ExitCode {
+    if let Some(SetupAppsAction::Webhook(args)) = args.action {
+        return run_setup_apps_webhook(args);
+    }
+    // Required by clap whenever no subcommand is given.
+    let Some(base_name) = args.base_name else {
+        eprintln!("mintswarm-server setup apps: --base-name is required");
+        return ExitCode::from(setup_apps::REFUSED);
+    };
     let Ok(runtime) = runtime() else {
         eprintln!("mintswarm-server setup apps: cannot start the runtime");
         return ExitCode::from(setup_apps::REFUSED);
     };
+    let recovery = args.recover.then(|| setup_apps::Recovery {
+        client_id: args.client_id.unwrap_or_default(),
+        key: args.key,
+    });
     let request = setup_apps::Request {
         config: args.config,
-        base_name: args.base_name,
+        base_name,
         owner: args.owner,
         page_listen: args.page_listen,
+        recovery,
     };
     let host = setup_apps::HostEnv {
         lookup: |name: &str| std::env::var_os(name),
@@ -2071,6 +2250,87 @@ fn run_setup_apps(args: SetupAppsArgs) -> ExitCode {
     });
     // The stdin thread may still wait on a line; it ends with the process.
     runtime.shutdown_timeout(RUNTIME_STOP);
+    ExitCode::from(code)
+}
+
+/// Runs `setup app-report`: the report on stdout and exit 0, or exit 2.
+fn run_setup_app_report(args: SetupAppReportArgs) -> ExitCode {
+    let mut facts = mintswarm_github::app_creation::Facts::new(args.name);
+    facts.owner = args.owner;
+    facts.web = args.web;
+    facts.id = args.id;
+    facts.status = args.status;
+    facts.fields = args.fields;
+    facts.page_file = args.page_file;
+    facts.page_url = args.page_url;
+    facts.rerun = args.rerun;
+    facts.recover = args.recover;
+    facts.cleanup = args.cleanup;
+    facts.detail = args.detail;
+    facts.keyless = args.keyless;
+    let request = setup_apps::report::ReportRequest {
+        step: args.step,
+        state: args.state,
+        facts,
+    };
+    ExitCode::from(setup_apps::report::run(
+        &request,
+        &mut std::io::stdout(),
+        &mut std::io::stderr(),
+    ))
+}
+
+/// Runs `setup app-fields`: the manifest from its file and, for differences, the App record
+/// from stdin.
+fn run_setup_app_fields(args: SetupAppFieldsArgs) -> ExitCode {
+    let Ok(manifest) = std::fs::read_to_string(&args.manifest) else {
+        eprintln!(
+            "mintswarm-server setup app-fields: cannot read {}",
+            args.manifest.display()
+        );
+        return ExitCode::from(setup_apps::REFUSED);
+    };
+    let (kind, record) = match args.kind {
+        AppFieldsKind::Manifest => (setup_apps::report::FieldsKind::Manifest, String::new()),
+        AppFieldsKind::Differences => {
+            let mut record = String::new();
+            if std::io::Read::read_to_string(&mut std::io::stdin(), &mut record).is_err() {
+                eprintln!("mintswarm-server setup app-fields: cannot read the App record on stdin");
+                return ExitCode::from(setup_apps::REFUSED);
+            }
+            (setup_apps::report::FieldsKind::Differences, record)
+        }
+    };
+    ExitCode::from(setup_apps::report::fields(
+        kind,
+        &manifest,
+        &record,
+        &mut std::io::stdout(),
+        &mut std::io::stderr(),
+    ))
+}
+
+/// Runs `setup apps webhook` on the settings at `--config`, with stdout and stderr: exit 0 when
+/// every App was set or matches, 2 for a refusal before GitHub, 1 for a GitHub failure or a
+/// mismatch.
+fn run_setup_apps_webhook(args: SetupAppsWebhookArgs) -> ExitCode {
+    let Ok(runtime) = runtime() else {
+        eprintln!("mintswarm-server setup apps webhook: cannot start the runtime");
+        return ExitCode::from(setup_apps_webhook::REFUSED);
+    };
+    let request = setup_apps_webhook::Request {
+        config: args.config,
+        role: args.role.map(AppRole::from),
+        check: args.check,
+    };
+    let code = runtime.block_on(setup_apps_webhook::run(
+        &request,
+        |name: &str| std::env::var_os(name),
+        &Tools::default(),
+        KeyStoreEnv::from_process(),
+        &mut std::io::stdout(),
+        &mut std::io::stderr(),
+    ));
     ExitCode::from(code)
 }
 
@@ -3035,7 +3295,10 @@ impl Stop {
 mod tests {
     use std::process::ExitCode;
 
-    use super::{Cli, MainError, exit_code, login_tokens};
+    use super::{
+        AppRole, Cli, Command, HostSetupAction, HostSetupArgs, MainError, SetupAppsAction,
+        exit_code, login_tokens,
+    };
     use clap::error::ErrorKind;
     use clap::{CommandFactory, Parser};
     use mintswarm_server::webhooks::ServeError;
@@ -3043,6 +3306,48 @@ mod tests {
     #[test]
     fn command_definition_is_valid() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn setup_apps_keeps_its_flags_and_takes_webhook() {
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(
+                ["mintswarm-server", "setup", "apps"]
+                    .iter()
+                    .chain(args)
+                    .copied(),
+            )
+        };
+        let apps = |cli: Cli| match cli.command {
+            Command::Setup(HostSetupArgs {
+                action: HostSetupAction::Apps(args),
+            }) => args,
+            other => panic!("not setup apps: {other:?}"),
+        };
+        let create = apps(parse(&["--base-name", "x"]).unwrap());
+        assert!(create.action.is_none());
+        assert_eq!(create.base_name.as_deref(), Some("x"));
+        assert_eq!(
+            parse(&[]).unwrap_err().kind(),
+            ErrorKind::MissingRequiredArgument
+        );
+
+        let webhook = apps(parse(&["webhook", "--role", "keeper", "--check"]).unwrap());
+        let Some(SetupAppsAction::Webhook(args)) = webhook.action else {
+            panic!("not setup apps webhook: {webhook:?}");
+        };
+        assert!(args.check);
+        assert_eq!(args.role.map(AppRole::from), Some(AppRole::Keeper));
+        let sign_in = apps(parse(&["webhook", "--role", "sign-in"]).unwrap());
+        let Some(SetupAppsAction::Webhook(args)) = sign_in.action else {
+            panic!("not setup apps webhook: {sign_in:?}");
+        };
+        assert!(!args.check);
+        assert_eq!(args.role.map(AppRole::from), Some(AppRole::SignIn));
+
+        assert!(parse(&["webhook", "--base-name", "x"]).is_err());
+        assert!(parse(&["--base-name", "x", "webhook"]).is_err());
+        assert!(parse(&["webhook", "--role", "envoy"]).is_err());
     }
 
     #[test]

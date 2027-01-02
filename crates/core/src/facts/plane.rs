@@ -11,8 +11,9 @@
 //! - **Fact.** [`plane_fact`] has the caller make the fact from the item and
 //!   [`plane_provenance`], checks that the item and the provenance's kind and source are kept,
 //!   the caller free to add gaps, and encodes it with the caller's
-//!   [`Origin`], such as one [`plane_origin`] per process. The fact's time is the caller's: the
-//!   builder reads no clock.
+//!   [`Origin`], such as one [`plane_origin`] per process, or for a one-shot plane tool one
+//!   [`one_shot_origin`] per run, each run its own writer instance. The fact's time is the
+//!   caller's: the builder reads no clock.
 
 use mintswarm_domain::facts::catalogue::{Provenance, ProvenanceKind, ProvenanceSource};
 use mintswarm_domain::facts::ids::{ItemKey, ItemKeyError};
@@ -59,6 +60,13 @@ pub fn plane_origin(instance_id: impl Into<String>, host_name: impl Into<String>
         instance_id: instance_id.into(),
         host_name: host_name.into(),
     }
+}
+
+/// A one-shot plane tool's run as a writer: [`plane_origin`] with a fresh UUIDv7 as its
+/// instance id, so each call names a writer instance of its own, and the machine's `host_name`,
+/// the caller's.
+pub fn one_shot_origin(host_name: impl Into<String>) -> Origin {
+    plane_origin(uuid::Uuid::now_v7().to_string(), host_name)
 }
 
 /// The provenance of every plane fact: `live`, from the `plane`, with no gaps.
