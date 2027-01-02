@@ -430,15 +430,27 @@ impl World {
         holder
     }
 
-    /// Waits until a session of the test database waits on a lock.
-    async fn until_waiting(&self) {
-        until("a session waiting on a lock", async || {
-            self.count(
-                "SELECT count(*) FROM pg_stat_activity \
-                 WHERE datname = current_database() AND wait_event_type = 'Lock'",
-            )
+    /// Waits until a session of the test database waits on a lock `holder` holds, such as the
+    /// row [`World::hold`] took: a wait on any other lock, as on the queue's between two of the
+    /// executor's own transactions, does not count.
+    async fn until_blocked_by(&self, holder: &Client) {
+        let pid: i32 = holder
+            .query_one("SELECT pg_backend_pid()", &[])
             .await
-                > 0
+            .expect("the holder answers")
+            .get(0);
+        until("a session waiting on the held row", async || {
+            let blocked: i64 = self
+                .admin
+                .query_one(
+                    "SELECT count(*) FROM pg_stat_activity \
+                     WHERE datname = current_database() AND $1 = ANY(pg_blocking_pids(pid))",
+                    &[&pid],
+                )
+                .await
+                .expect("the test database answers")
+                .get(0);
+            blocked > 0
         })
         .await;
     }
@@ -642,7 +654,7 @@ async fn pull_facts_follow_the_row_locks_and_precede_the_job_log_head() {
     let holder = world.hold(FACTS_HEAD_ROW).await;
     let _executor = world.executor(true);
     world.plan(40).await;
-    world.until_waiting().await;
+    world.until_blocked_by(&holder).await;
     assert!(
         held(&world.admin, RECONCILE_PULL_ROWS).await,
         "the job's row is locked"
@@ -757,7 +769,7 @@ async fn an_unread_team_failure_stores_pr_opened_in_fail_s_transaction_once() {
     let holder = world.hold(FACTS_HEAD_ROW).await;
     let _executor = world.executor(true);
     world.plan(50).await;
-    world.until_waiting().await;
+    world.until_blocked_by(&holder).await;
     assert!(
         held(&world.admin, RECONCILE_PULL_ROWS).await,
         "the failing attempt holds the job's row"
