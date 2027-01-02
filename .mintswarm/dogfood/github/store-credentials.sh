@@ -34,16 +34,20 @@
 #       The role, the config path and MSW_MANIFEST_TIMEOUT are refused with
 #       their own lines: the role's config must not exist yet and must not be
 #       another role's, and MSW_MANIFEST_TIMEOUT (seconds, default 600) must be
-#       valid. Before anything is shown it then checks the manifest (a plain
-#       name, public false, redirect_url http://127.0.0.1:PORT/ with PORT from
-#       1024 to 65535; manifest invalid, exit 2, names each field), for the bee
+#       valid. Before anything is shown it then checks the manifest with
+#       mintswarm-server setup app-fields manifest, the Rust check (a name of at
+#       most 34 letters, digits and -, absolute URLs, public false, redirect_url
+#       http://127.0.0.1:PORT/ with PORT from 1024 to 65535; manifest invalid,
+#       exit 2, names each field as that check gives it), for the bee
 #       and the keeper that a key store is available, and, with GET
 #       /apps/NAME and no credential, that no public App holds the name (name
 #       taken, exit 2; a private App cannot be seen). It then writes
 #       ~/.config/mintswarm/create-NAME.html (removed on exit), which posts the
 #       manifest to GitHub with a random state, and starts manifest-listener.py
-#       on 127.0.0.1:PORT. Once the listener says it is listening, open the page
-#       it names in a browser signed in as an owner of the organisation. The
+#       on 127.0.0.1:PORT; a port it cannot bind (its exit 3) is page
+#       not-served, exit 2, with nothing created. Once the listener says it is
+#       listening, open the page it names in a browser signed in as an owner of
+#       the organisation. The
 #       listener takes the first redirect whose state matches and hands the code over on a pipe; curl
 #       exchanges it, once, for the App's credentials, reading the URL from its
 #       stdin (-K -): a code is never sent again, and a 404 (conversion spent),
@@ -62,7 +66,10 @@
 #       not-found with the bot-id command to run next, and still exits 0, since
 #       the key and the config are stored and usable. Permissions or events
 #       GitHub created other than the manifest's are reported as permissions
-#       differ, naming each, and create still exits 0. A stop after the page
+#       differ, naming each as setup app-fields differences compares them from
+#       the answer's permissions and events alone, or as permissions
+#       uncompared when the answer lists them in another shape; create still
+#       exits 0. A stop after the page
 #       prints the current step's stopped report. The client secret and webhook secret are
 #       discarded. For the envoy, no key store is checked or touched and no bot
 #       user is looked up: the private key, client secret and webhook secret
@@ -234,16 +241,20 @@ report_run() {  # report_run ARGS...: mintswarm-server ARGS, through the reporte
   fi
 }
 
+reporter_failed() {  # reporter_failed STEP SUBCOMMAND RC: the reporter's failure; before any report, exit 2
+  if [ "$REPORTED" = 0 ]; then
+    printf '%s\n' "store-credentials.sh: cannot print the step reports: $REPORTER_TRIED setup $2 exited $3; nothing was created" >&2
+    exit 2
+  fi
+  printf '%s\n' "store-credentials.sh: the $1 report could not be printed: setup $2 exited $3" >&2
+}
+
 msw_report() {  # msw_report STEP STATE [FACTS...]: STEP's report, done and waiting on stdout, failed on stderr
   local step="$1" state="$2" out rc=0
   shift 2
   out="$(report_run setup app-report "$step" "$state" --name "$REPORT_NAME" --owner "$MSW_REPO_OWNER" "$@" </dev/null)" || rc=$?
   if [ "$rc" -ne 0 ]; then
-    if [ "$REPORTED" = 0 ]; then
-      printf '%s\n' "store-credentials.sh: cannot print the step reports: $REPORTER_TRIED setup app-report exited $rc; nothing was created" >&2
-      exit 2
-    fi
-    printf '%s\n' "store-credentials.sh: the $step report could not be printed: setup app-report exited $rc" >&2
+    reporter_failed "$step" app-report "$rc"
     return 0
   fi
   REPORTED=1
@@ -291,8 +302,8 @@ on_exit() {
 create() {
   local role="$1" manifest="$2"
   local name redirect port cfg other timeout state compact service label status field
-  local code conv id slug owner client_id pem differ store owner_ok recover
-  local -a invalid facts
+  local code conv id slug owner client_id pem differ differ_rc store owner_ok recover rc fields
+  local -a facts
 
   # Everything that can fail before GitHub is involved fails here.
   case "$role" in
@@ -302,24 +313,7 @@ create() {
   [ -f "$manifest" ] || msw_die "no such manifest: $manifest"
   jq -e 'type == "object"' "$manifest" >/dev/null 2>&1 || msw_die "$manifest is not a JSON object"
 
-  # The manifest's own checks, reported together as the manifest step's fields.
-  invalid=()
   name="$(jq -r '.name // empty | strings' "$manifest")"
-  case "$name" in
-    ''|*[!A-Za-z0-9-]*) invalid+=("name: '$name' is not a slug (letters, digits and -)") ;;
-  esac
-  redirect="$(jq -r '.redirect_url // empty | strings' "$manifest")"
-  port=""
-  case "$redirect" in
-    http://127.0.0.1:*/) port="${redirect#http://127.0.0.1:}"; port="${port%/}" ;;
-  esac
-  case "$port" in
-    ''|0*|*[!0-9]*) invalid+=("redirect_url: must be http://127.0.0.1:PORT/") ;;
-    *)
-      { [ "${#port}" -le 5 ] && [ "$port" -ge 1024 ] && [ "$port" -le 65535 ]; } \
-        || invalid+=("redirect_url: the port must be from 1024 to 65535") ;;
-  esac
-  jq -e '.public == false' "$manifest" >/dev/null || invalid+=("public: must be false")
 
   cfg="$MSW_PROFILE_CONFIG"
   case "$role" in
@@ -343,16 +337,28 @@ create() {
     ''|0*|*[!0-9]*) msw_die "MSW_MANIFEST_TIMEOUT must be a whole number of seconds above 0" ;;
   esac
 
-  # The first report, before the page and before any code exists: a reporter that cannot run
-  # stops create here.
+  # The manifest step, before the page and before any code exists: its fields come from the
+  # Rust check (setup app-fields manifest), and a reporter that cannot run stops create here.
   REPORT_NAME="${name:-$(basename "$manifest" .json)}"
   msw_reporter
-  if [ "${#invalid[@]}" -gt 0 ]; then
+  rc=0
+  fields="$(report_run setup app-fields manifest "$manifest" </dev/null)" || rc=$?
+  [ "$rc" = 0 ] || reporter_failed manifest app-fields "$rc"
+  if [ -n "$fields" ]; then
     facts=()
-    for field in "${invalid[@]}"; do facts+=(--field "$field"); done
+    while [ -n "$fields" ]; do
+      field="${fields%%$'\n'*}"
+      fields="${fields#"$field"}"
+      fields="${fields#$'\n'}"
+      facts+=(--field "$field")
+    done
     fail_step 2 manifest invalid "${facts[@]}"
   fi
   msw_report manifest "done"
+  # The check passed, so redirect_url is http://127.0.0.1:PORT/.
+  redirect="$(jq -r .redirect_url "$manifest")"
+  port="${redirect#http://127.0.0.1:}"
+  port="${port%/}"
   service="$name-private-key"
   label="$(key_label "$name")"
 
@@ -399,13 +405,18 @@ create() {
   chmod 600 "$PAGE"
   msw_report page "done"
   msw_report form waiting
-  printf '%s\n' "signed in as an owner of the $MSW_REPO_OWNER organisation; it waits up to $timeout seconds for GitHub's redirect to $redirect"
+  printf '%s\n' "it waits up to $timeout seconds for GitHub's redirect to $redirect"
 
   # From here GitHub may hold the App: an exit reports the step create is at.
   PENDING=1
   at_step redirect
-  code="$(printf '%s\n' "$state" | python3 -I "$MSW_HERE/manifest-listener.py" "$port" "$timeout" "$PAGE")" \
-    || fail_step 1 redirect no-redirect --detail "the listener stopped without a code"
+  rc=0
+  code="$(printf '%s\n' "$state" | python3 -I "$MSW_HERE/manifest-listener.py" "$port" "$timeout" "$PAGE")" || rc=$?
+  case "$rc" in
+    0) ;;
+    3) fail_step 2 page not-served --detail "cannot listen on 127.0.0.1:$port" ;;
+    *) fail_step 1 redirect no-redirect --detail "the listener stopped without a code" ;;
+  esac
   state=""
   rm -f "$PAGE"
   PAGE=""
@@ -440,14 +451,11 @@ create() {
   if [ "$role" != envoy ]; then
     pem="$(printf '%s' "$conv" | jq -r '.pem // empty' 2>/dev/null)" || pem=""
   fi
-  # The permissions and events GitHub created that differ from the manifest's, as report fields.
-  differ="$(printf '%s' "$conv" | jq -r --slurpfile m "$manifest" '
-    (.permissions // {}) as $g | ($m[0].default_permissions // {}) as $w |
-    ((([$g, $w] | map(keys) | add | unique)[] | select($g[.] != $w[.]) | "permission:\(.)=\($g[.] // "none")"),
-     ((.events // []) as $ge | ($m[0].default_events // []) as $we |
-      (($ge + $we | unique)[] | select((($ge | index(.)) != null) != (($we | index(.)) != null))
-       | if ($ge | index(.)) == null then "event:\(.)=none" else "event:\(.)=subscribed" end)))' 2>/dev/null)" \
-    || differ=""
+  # The permissions and events GitHub created that differ from the manifest's, from the Rust
+  # comparison (setup app-fields differences), which is given only those two parts of the answer.
+  differ_rc=0
+  differ="$(printf '%s' "$conv" | jq -c '{permissions, events}' 2>/dev/null \
+    | report_run setup app-fields differences "$manifest")" || differ_rc=$?
   conv=""
   case "$id" in ''|*[!0-9]*) pem=""; fail_step 1 conversion malformed-answer ;; esac
   case "$slug" in ''|*[!A-Za-z0-9._-]*) pem=""; fail_step 1 conversion malformed-answer --id "$id" ;; esac
@@ -476,7 +484,7 @@ create() {
     fi
     PENDING=""
     msw_report settings "done" --id "$id"
-    report_permissions "$id" "$differ"
+    report_permissions "$id" "$differ" "$differ_rc"
     printf '%s\n' "created: app $slug (id $id, client $client_id)"
     printf '%s\n' "identifiers: $cfg"
     printf '%s\n' "the private key, client secret and webhook secret GitHub returned were discarded, never stored: the key stays registered on the App, but nobody holds it, and GitHub keeps at least one key per App"
@@ -516,7 +524,7 @@ create() {
   fi
   PENDING=""
   msw_report settings "done" --id "$id"
-  report_permissions "$id" "$differ"
+  report_permissions "$id" "$differ" "$differ_rc"
   if [ -n "$BOT_USER_ID" ]; then
     msw_report bot-user "done" --id "$id"
   else
@@ -541,9 +549,15 @@ create() {
   print_use "$role" "$cfg"
 }
 
-report_permissions() {  # report_permissions ID DIFFER: the permissions report, from the newline-separated fields in DIFFER
+report_permissions() {  # report_permissions ID DIFFER RC: the permissions report, from setup app-fields differences'
+                         # newline-separated fields DIFFER and its exit code RC (3: they cannot be compared)
   local id="$1" rest="$2" field
   local -a facts=()
+  case "$3" in
+    0) ;;
+    3) msw_report permissions uncompared --id "$id"; return 0 ;;
+    *) reporter_failed permissions app-fields "$3"; return 0 ;;
+  esac
   while [ -n "$rest" ]; do
     field="${rest%%$'\n'*}"
     rest="${rest#"$field"}"

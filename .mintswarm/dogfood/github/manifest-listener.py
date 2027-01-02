@@ -38,9 +38,10 @@ without writing bytecode), `manifest-listener.py: internal error: unexpected
 CLASS`, never a traceback, and exits 1.
 
 Exits 0 with the code on stdout; 1 on timeout ("no matching redirect within N
-seconds"), when the port cannot be bound, when stdin cannot be read or on an
-unexpected exception, with nothing on stdout; 2 on bad usage, a malformed state
-or when errors.py cannot be loaded; 130 when interrupted. Standard library
+seconds"), when stdin cannot be read or on an unexpected exception, with
+nothing on stdout; 2 on bad usage, a malformed state or when errors.py cannot
+be loaded; 3 when the port cannot be bound, before anything is shown, so the
+caller knows no redirect can have been taken; 130 when interrupted. Standard library
 only; Python 3.9 or later.
 """
 
@@ -81,6 +82,7 @@ E = load_errors()
 CODE = re.compile(r"[A-Za-z0-9._-]{1,256}")
 STATE = re.compile(r"[0-9a-f]{32}")
 REQUEST_TIMEOUT = 10
+BIND_FAILED = 3  # the exit code when the port cannot be bound
 REJECTED = b"rejected\n"
 RECEIVED = b"received; return to the terminal\n"
 
@@ -218,7 +220,7 @@ def main(argv):
         server = Server(port, expected.encode("ascii"), deadline)
     except OSError:
         say("cannot listen on 127.0.0.1:%d: is it in use? After an earlier run, wait a minute and retry" % port)
-        return 1
+        return BIND_FAILED
     try:
         host, bound = server.socket.getsockname()[:2]
         say("listening on %s:%d; open %s in the browser" % (host, bound, page))

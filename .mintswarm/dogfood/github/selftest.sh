@@ -123,7 +123,7 @@ unset MSW_REPO MSW_TOKEN MSW_PUSH_URL GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN 
       GIT_ASKPASS SSH_ASKPASS GIT_SSL_NO_VERIFY GIT_SSL_CAINFO GIT_SSL_CAPATH \
       MSW_KEY_STORE DBUS_SESSION_BUS_ADDRESS PASSWORD_STORE_DIR GNUPGHOME CREDENTIALS_DIRECTORY \
       MSW_STUB_UNAME MSW_STUB_SYSTEMD_VERSION MSW_STUB_SECRET_TOOL_HANG MSW_KEY_STORE_TIMEOUT \
-      MSW_KEEPER_CONFIG MSW_MANIFEST_TIMEOUT MSW_STUB_CONV_SLUG MSW_STUB_CONV_OWNER MSW_STUB_CONV_MANIFEST MSW_STUB_CONV_STATUS MSW_STUB_CURL_FAIL \
+      MSW_KEEPER_CONFIG MSW_MANIFEST_TIMEOUT MSW_STUB_CONV_SLUG MSW_STUB_CONV_OWNER MSW_STUB_CONV_MANIFEST MSW_STUB_CONV_STATUS MSW_STUB_CONV_PERMISSIONS MSW_STUB_CURL_FAIL \
       MSW_STUB_BOT_LOGIN MSW_STUB_BOT_TYPE MSW_STUB_BOT_ID MSW_STUB_BOT_FAIL \
       MSW_ENVOY_CONFIG MSW_STUB_APP_PUBLIC MSW_STUB_APP_ID MSW_STUB_APP_SLUG MSW_STUB_APP_CLIENT_ID \
       MSW_STUB_SECURITY_READ_FAIL MSW_STUB_SECURITY_WRITE_FAIL MSW_LAND_RETRY_DELAY
@@ -395,7 +395,8 @@ cat > "$stubs/curl" <<'EOF'
 # $MSW_STUB_APP_PUBLIC is set and no Authorization header is sent, on stdin or in
 # argv; otherwise it answers 404, as GitHub does for a private App. The conversion
 # answers the status $MSW_STUB_CONV_STATUS (201 by default), with GitHub's error body
-# for any other status. With -w the answer is written as curl writes it without -f:
+# for any other status, and the permissions $MSW_STUB_CONV_PERMISSIONS, a string, when set.
+# With -w the answer is written as curl writes it without -f:
 # the body (to the -o file, when given), then the -w format with %{http_code}.
 import json, os, re, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -448,6 +449,8 @@ def converted():
         manifest = json.load(open(os.environ["MSW_STUB_CONV_MANIFEST"]))
         conv["permissions"] = manifest["default_permissions"]
         conv["events"] = manifest["default_events"]
+    if os.environ.get("MSW_STUB_CONV_PERMISSIONS"):
+        conv["permissions"] = os.environ["MSW_STUB_CONV_PERMISSIONS"]
     return conv
 
 
@@ -1355,20 +1358,46 @@ check "create refuses a manifest that is not an object" refused_early "is not a 
 check "create without a role is bad usage" exits_2 "$S" create "$here/manifests/mintswarm-dev-bee.json"
 check "create refuses an unknown role" \
   refused_early "no profile for the role 'mintswarm-dev-bee'" "$S" create mintswarm-dev-bee "$(manifest_copy mintswarm-dev-bee)"
+# The manifest's fields come from the Rust check, setup app-fields manifest, never from the script.
+loopback_refusal="redirect_url: not http://127.0.0.1:PORT/ with PORT from 1024 to 65535"
 check "create refuses an App name that is not a slug" \
-  refused_early "name: 'mintswarm_other' is not a slug" "$S" create bee "$(manifest_copy mintswarm-dev-bee '.name = "mintswarm_other"')"
+  refused_early "name: not made of letters, digits and -" "$S" create bee "$(manifest_copy mintswarm-dev-bee '.name = "mintswarm_other"')"
 check "with the manifest step's report, the name its field" reported "$sandbox/fails.out" manifest invalid mintswarm_other \
-  --field "name: 'mintswarm_other' is not a slug (letters, digits and -)"
+  --field "name: not made of letters, digits and -"
+check "create refuses an App name longer than 34 characters" \
+  refused_early "name: longer than 34 characters" "$S" create bee "$(manifest_copy mintswarm-dev-bee '.name = "mintswarm-dev-bee-with-a-name-too-long"')"
 check "create refuses a localhost redirect_url" \
-  refused_early "must be http://127.0.0.1:PORT/" "$S" create bee "$(manifest_copy mintswarm-dev-bee '.redirect_url = "http://localhost:8765/"')"
+  refused_early "$loopback_refusal" "$S" create bee "$(manifest_copy mintswarm-dev-bee '.redirect_url = "http://localhost:8765/"')"
 check "create refuses an https redirect_url" \
-  refused_early "must be http://127.0.0.1:PORT/" "$S" create bee "$(manifest_copy mintswarm-dev-bee '.redirect_url = "https://127.0.0.1:8765/"')"
+  refused_early "$loopback_refusal" "$S" create bee "$(manifest_copy mintswarm-dev-bee '.redirect_url = "https://127.0.0.1:8765/"')"
 check "create refuses a redirect_url without a port" \
-  refused_early "must be http://127.0.0.1:PORT/" "$S" create bee "$(manifest_copy mintswarm-dev-bee '.redirect_url = "http://127.0.0.1/"')"
+  refused_early "$loopback_refusal" "$S" create bee "$(manifest_copy mintswarm-dev-bee '.redirect_url = "http://127.0.0.1/"')"
 check "create refuses a redirect port below 1024" \
-  refused_early "from 1024 to 65535" "$S" create bee "$(manifest_copy mintswarm-dev-bee '.redirect_url = "http://127.0.0.1:80/"')"
+  refused_early "$loopback_refusal" "$S" create bee "$(manifest_copy mintswarm-dev-bee '.redirect_url = "http://127.0.0.1:80/"')"
 check "create refuses a public App" \
-  refused_early "public: must be false" "$S" create bee "$(manifest_copy mintswarm-dev-bee '.public = true')"
+  refused_early "public: not false" "$S" create bee "$(manifest_copy mintswarm-dev-bee '.public = true')"
+manifest_fields_are_rust_s() {  # a manifest refused on several fields lists exactly setup app-fields manifest's, in order
+  local m want
+  m="$(manifest_copy mintswarm-dev-bee '.name = "x_y" | .public = true | .redirect_url = "http://127.0.0.1:80/"')"
+  want="$("$server_bin" setup app-fields manifest "$m")" || return 1
+  fails_saying "manifest: failed: " "$S" create bee "$m" || return 1
+  eq "$want" "name: not made of letters, digits and -
+$loopback_refusal
+public: not false" || return 1
+  reported_fields "$sandbox/fails.out" x_y "$want"
+}
+reported_fields() {  # reported_fields FILE NAME FIELDS: FILE holds manifest invalid for NAME with each line of FIELDS as a --field
+  local file="$1" name="$2" rest="$3" field
+  local -a args=()
+  while [ -n "$rest" ]; do
+    field="${rest%%$'\n'*}"
+    rest="${rest#"$field"}"
+    rest="${rest#$'\n'}"
+    args+=(--field "$field")
+  done
+  reported "$file" manifest invalid "$name" "${args[@]}"
+}
+check "the refused fields are those of the Rust check, in its order" manifest_fields_are_rust_s
 check "with the manifest step's report, exiting 2" \
   exits_2 "$S" create bee "$(manifest_copy mintswarm-dev-bee '.public = true')"
 check "create refuses an invalid MSW_MANIFEST_TIMEOUT" \
@@ -1408,7 +1437,9 @@ check "the page posts to the organisation's new-App form with a random state" pa
 check "the page carries the manifest, submits itself and has a button" \
   eq "$(jq -c --slurpfile m "$m_dev" '[.manifest == $m[0], .autosubmit, .button]' "$sandbox/page-dev.json")" '[true,true,true]'
 check "the create output says an owner of the organisation must be signed in" \
-  present "signed in as an owner of the mintswarm organisation" "$create_out.out"
+  present "signed in to GitHub as an owner of mintswarm, and confirm the form" "$create_out.out"
+check "and how long it waits for GitHub's redirect, on a line of its own" \
+  grep -qx "it waits up to 600 seconds for GitHub's redirect to http://127.0.0.1:$lport/" "$create_out.out"
 check "the state is in no argv" absent "$state" "$argv_log"
 check "the matching redirect is accepted" accept dev
 check "create mintswarm-dev-bee succeeds" created
@@ -1615,6 +1646,19 @@ check "and reports that the permissions differ, naming the fields" reported "$cr
   --field event:sub_issues=subscribed
 check "and writes its config" test -f "$sandbox/warn/bee-app.json"
 
+# Permissions of another shape in the answer: the App is stored all the same, and reported.
+m_unc="$(manifest_copy mintswarm-dev-bee)"
+lport="$(port_of "$m_unc")"
+check "create with permissions GitHub lists as a string: the listener starts" \
+  start_create c-unc env MSW_APP_CONFIG="$sandbox/unc/bee-app.json" MSW_STUB_CONV_MANIFEST="$m_unc" \
+  MSW_STUB_CONV_PERMISSIONS=all "$S" create bee "$m_unc"
+state="$(create_state)" || state=""
+check "its redirect is accepted" accept unc
+check "it succeeds" created
+check "and reports that the permissions cannot be compared" reported "$create_out.err" \
+  permissions uncompared mintswarm-dev-bee --id 5874301
+check "and writes its config" test -f "$sandbox/unc/bee-app.json"
+
 # Failures after the conversion say what is left behind.
 m_put="$(manifest_copy mintswarm-dev-keeper)"
 lport="$(port_of "$m_put")"
@@ -1802,13 +1846,16 @@ time.sleep(600)' "$held_port" > "$sandbox/held.out" 2>&1 &
   done
 }
 check "another socket holds a port" hold_port "$m_held"
-held_refused() {  # create fails before listening, reporting no redirect, with only the name check sent and no page left
-  local calls
+held_refused() {  # create exits 2 before listening with page not-served, only the name check sent and no page left
+  local calls rc=0
   calls="$(curl_calls)"
-  fails_saying "cannot listen on 127.0.0.1:$held_port" env MSW_MANIFEST_TIMEOUT=2 MSW_KEEPER_CONFIG="$sandbox/held/keeper-app.json" \
-    "$S" create keeper "$m_held" || return 1
+  env MSW_MANIFEST_TIMEOUT=2 MSW_KEEPER_CONFIG="$sandbox/held/keeper-app.json" \
+    "$S" create keeper "$m_held" > "$sandbox/fails.out" 2>&1 || rc=$?
+  cat "$sandbox/fails.out"
+  eq "$rc" 2 || return 1
+  grep -qF "manifest-listener.py: cannot listen on 127.0.0.1:$held_port" "$sandbox/fails.out" || return 1
   if grep -qF 'listening on' "$sandbox/fails.out"; then echo "it listened"; return 1; fi
-  reported "$sandbox/fails.out" redirect no-redirect mintswarm-dev-keeper --detail "the listener stopped without a code" || return 1
+  reported "$sandbox/fails.out" page not-served mintswarm-dev-keeper --detail "cannot listen on 127.0.0.1:$held_port" || return 1
   eq "$(curl_calls)" "$((calls + 1))" || return 1
   eq "$(find "$sandbox" -name 'create-*.html' | wc -l | tr -d ' ')" 0
 }
@@ -2133,18 +2180,20 @@ reporter_at_base() {
   : > "$sandbox/reporter.log"
   reporter_run at-base MSW_FAKE_REPORTER_LOG="$sandbox/reporter.log" MSW_FAKE_SERVER="$server_bin" || return 1
   eq "$(jq -s --arg top "$rp_tree" 'map(.pwd == $top) | all' "$sandbox/reporter.log")" true || return 1
-  eq "$(head -n 1 "$sandbox/reporter.log" | jq -c '.argv[0:7]')" \
+  eq "$(head -n 1 "$sandbox/reporter.log" | jq -c '.argv[0:6]')" \
+     '["--server","--head","origin/develop","setup","app-fields","manifest"]' || return 1
+  eq "$(sed -n 2p "$sandbox/reporter.log" | jq -c '.argv[0:7]')" \
      '["--server","--head","origin/develop","setup","app-report","manifest","done"]'
 }
 check "with neither, create runs runner-at-base.sh --server --head origin/<work branch> from the repository root" reporter_at_base
 printf '%s\n' '#!/bin/sh' 'exit 1' > "$sandbox/failing-server"
 chmod +x "$sandbox/failing-server"
 check "an envoy create whose reporter fails stops before the page, exiting 2 with one line naming it" \
-  refused_early "store-credentials.sh: cannot print the step reports: $sandbox/failing-server setup app-report exited 1; nothing was created" \
+  refused_early "store-credentials.sh: cannot print the step reports: $sandbox/failing-server setup app-fields exited 1; nothing was created" \
   env MSW_SERVER_BIN="$sandbox/failing-server" MSW_ENVOY_CONFIG="$sandbox/rp-envoy/envoy-app.json" \
   "$S" create envoy "$(manifest_copy mintswarm-dev-envoy)"
 check "and that one line is all it prints" \
-  eq "$(cat "$sandbox/fails.out")" "store-credentials.sh: cannot print the step reports: $sandbox/failing-server setup app-report exited 1; nothing was created"
+  eq "$(cat "$sandbox/fails.out")" "store-credentials.sh: cannot print the step reports: $sandbox/failing-server setup app-fields exited 1; nothing was created"
 check "and writes no config" test ! -e "$sandbox/rp-envoy"
 
 # Across every run of create.
