@@ -16,7 +16,9 @@
 //! [`HandoffData`], its verification rows, into [`KindFrontmatter::Handoff`]; a merge triage
 //! reads [`MergeTriageData`], its verdict and points, into [`KindFrontmatter::MergeTriage`]; an
 //! external triage reads [`ExternalTriageData`], its verdict and points, into
-//! [`KindFrontmatter::ExternalTriage`];
+//! [`KindFrontmatter::ExternalTriage`]; a memory assessment reads [`MemoryAssessmentData`], its
+//! score and its reason, hard triggers and the memories it supersedes or conflicts with, into
+//! [`KindFrontmatter::MemoryAssessment`];
 //! [`KindFrontmatter::related`] gives the related list of those and of a decomposition, and
 //! [`KindFrontmatter::glossary`] the glossary changes of an analysis, a design or a plan. A kind
 //! whose [`ArtefactKind::has_frontmatter`] is false has no frontmatter.
@@ -61,6 +63,7 @@ use mintswarm_domain::decomposition::DecompositionData;
 use mintswarm_domain::design::DesignData;
 use mintswarm_domain::glossary::Changes;
 use mintswarm_domain::handoff::{HandoffData, VerificationRow};
+use mintswarm_domain::memory_assessment::MemoryAssessmentData;
 use mintswarm_domain::plan::PlanData;
 use mintswarm_domain::related::RelatedItem;
 use mintswarm_domain::review::{
@@ -354,6 +357,8 @@ pub enum KindFrontmatter {
     MergeTriage(Frontmatter<MergeTriageData>),
     /// An external triage, with its verdict and points.
     ExternalTriage(Frontmatter<ExternalTriageData>),
+    /// A memory assessment, with its score and its reason, hard triggers and the memories it names.
+    MemoryAssessment(Frontmatter<MemoryAssessmentData>),
 }
 
 impl KindFrontmatter {
@@ -382,6 +387,7 @@ impl KindFrontmatter {
             Self::Handoff(frontmatter) => &frontmatter.header,
             Self::MergeTriage(frontmatter) => &frontmatter.header,
             Self::ExternalTriage(frontmatter) => &frontmatter.header,
+            Self::MemoryAssessment(frontmatter) => &frontmatter.header,
         }
     }
 
@@ -399,7 +405,8 @@ impl KindFrontmatter {
             | Self::Address(_)
             | Self::Handoff(_)
             | Self::MergeTriage(_)
-            | Self::ExternalTriage(_) => None,
+            | Self::ExternalTriage(_)
+            | Self::MemoryAssessment(_) => None,
         }
     }
 
@@ -418,7 +425,8 @@ impl KindFrontmatter {
             | Self::Address(_)
             | Self::Handoff(_)
             | Self::MergeTriage(_)
-            | Self::ExternalTriage(_) => None,
+            | Self::ExternalTriage(_)
+            | Self::MemoryAssessment(_) => None,
         }
     }
 
@@ -437,7 +445,8 @@ impl KindFrontmatter {
             | Self::Address(_)
             | Self::Handoff(_)
             | Self::MergeTriage(_)
-            | Self::ExternalTriage(_) => None,
+            | Self::ExternalTriage(_)
+            | Self::MemoryAssessment(_) => None,
         }
     }
 
@@ -456,7 +465,8 @@ impl KindFrontmatter {
             | Self::Address(_)
             | Self::Handoff(_)
             | Self::MergeTriage(_)
-            | Self::ExternalTriage(_) => None,
+            | Self::ExternalTriage(_)
+            | Self::MemoryAssessment(_) => None,
         }
     }
 
@@ -475,7 +485,8 @@ impl KindFrontmatter {
             | Self::Address(_)
             | Self::Handoff(_)
             | Self::MergeTriage(_)
-            | Self::ExternalTriage(_) => None,
+            | Self::ExternalTriage(_)
+            | Self::MemoryAssessment(_) => None,
         }
     }
 
@@ -541,6 +552,14 @@ impl KindFrontmatter {
             _ => None,
         }
     }
+
+    /// The data of a memory assessment, its score, its reason and lists; `None` for any other kind.
+    pub fn memory_assessment(&self) -> Option<&MemoryAssessmentData> {
+        match self {
+            Self::MemoryAssessment(frontmatter) => Some(&frontmatter.data),
+            _ => None,
+        }
+    }
 }
 
 /// Reads `value` as the frontmatter of a `kind` document, with the data type the kind needs.
@@ -555,7 +574,8 @@ impl KindFrontmatter {
 /// analysis data that [`AnalysisData::problem`] refuses, for design data that
 /// [`DesignData::problem`] refuses, for plan data that [`PlanData::problem`] refuses, for review, address, handoff, merge triage and external triage data that
 /// [`ReviewData::problem`], [`AddressData::problem`], [`HandoffData::problem`],
-/// [`MergeTriageData::problem`] and [`ExternalTriageData::problem`] refuse, and otherwise what [`Frontmatter::from_value`] refuses, such as
+/// [`MergeTriageData::problem`] and [`ExternalTriageData::problem`] refuse, for memory assessment
+/// data that [`MemoryAssessmentData::problem`] refuses, and otherwise what [`Frontmatter::from_value`] refuses, such as
 /// [`FrontmatterError::NoFrontmatter`] for a kind without frontmatter. Before any of these, an
 /// analysis, a design or a plan whose `glossary` holds a `\r` or a `\n` anywhere is refused with
 /// [`FrontmatterError::LineBreak`], since a stage result's values never span lines, though the
@@ -600,6 +620,14 @@ pub fn read_kind(kind: ArtefactKind, value: Value) -> Result<KindFrontmatter, Fr
             let read: Frontmatter<ExternalTriageData> = Frontmatter::from_value(kind, value)?;
             data_problem(&read.header, |failed| read.data.problem(failed))?;
             Ok(KindFrontmatter::ExternalTriage(read))
+        }
+        ArtefactKind::MemoryAssessment => {
+            let read: Frontmatter<MemoryAssessmentData> = Frontmatter::from_value(kind, value)?;
+            let complete = read.header.status() == StageStatus::Complete;
+            if let Some(problem) = read.data.problem(complete) {
+                return Err(FrontmatterError::Data(problem));
+            }
+            Ok(KindFrontmatter::MemoryAssessment(read))
         }
         ArtefactKind::Design => {
             glossary_single_line(&value)?;
@@ -1344,6 +1372,10 @@ mod tests {
             value["verdict"] = json!("clean");
             value["points"] = json!([]);
         }
+        if kind == ArtefactKind::MemoryAssessment {
+            value["score"] = json!(80);
+            value["score_reason"] = json!("A lesson about the gates.");
+        }
         if matches!(kind, ArtefactKind::Assessment | ArtefactKind::Landing) {
             value["envelope"] = json!({
                 "confidence": 72,
@@ -1421,6 +1453,12 @@ mod tests {
                             verdict: Some(ExternalTriageVerdict::Clean),
                             points: Some(Vec::new()),
                         }),
+                        "{kind:?}"
+                    );
+                } else if kind == ArtefactKind::MemoryAssessment {
+                    assert_eq!(
+                        frontmatter.memory_assessment().and_then(|data| data.score),
+                        Some(80),
                         "{kind:?}"
                     );
                 } else if kind == ArtefactKind::Design {
@@ -2581,6 +2619,58 @@ mod tests {
             object.remove("points");
         })
         .expect("a failed merge triage reads without its data");
+    }
+
+    #[test]
+    fn a_memory_assessment_reads_its_score_its_reason_and_lists() {
+        let read = judged(ArtefactKind::MemoryAssessment, |value| {
+            value["score"] = json!(-40);
+            value["hard_triggers"] = json!(["secret"]);
+            value["supersedes"] = json!(["stage/implement/gates.md"]);
+            value["conflicts_with"] = json!(null);
+        })
+        .expect("the memory assessment reads");
+        let data = read.memory_assessment().expect("memory assessment data");
+        assert_eq!(data.score, Some(-40));
+        assert_eq!(
+            data.score_reason.as_deref(),
+            Some("A lesson about the gates.")
+        );
+        assert_eq!(data.hard_triggers, ["secret"]);
+        assert_eq!(data.supersedes, ["stage/implement/gates.md"]);
+        assert!(data.conflicts_with.is_empty());
+        assert_eq!(read.kind(), ArtefactKind::MemoryAssessment);
+    }
+
+    #[test]
+    fn read_kind_refuses_what_the_memory_assessment_data_refuses() {
+        let cases: [(&str, fn(&mut Value)); 3] = [
+            ("no score", |value| {
+                value.as_object_mut().expect("an object").remove("score");
+            }),
+            ("no score reason", |value| {
+                value
+                    .as_object_mut()
+                    .expect("an object")
+                    .remove("score_reason");
+            }),
+            ("a score of 101", |value| value["score"] = json!(101)),
+        ];
+        for (name, change) in cases {
+            let read = judged(ArtefactKind::MemoryAssessment, change);
+            assert!(
+                matches!(read, Err(FrontmatterError::Data(_))),
+                "{name}: {read:?}"
+            );
+        }
+        judged(ArtefactKind::MemoryAssessment, |value| {
+            value["status"] = json!("failed");
+            value["reason"] = json!("An input is missing.");
+            let object = value.as_object_mut().expect("an object");
+            object.remove("score");
+            object.remove("score_reason");
+        })
+        .expect("a failed memory assessment reads without its score");
     }
 
     #[test]

@@ -11,13 +11,14 @@
 //! writes only a small keyword subset: `type`, `enum`, `properties`,
 //! `additionalProperties` (always `false`), `items`, `minimum` and `maximum`,
 //! and in the [`Naming::Serde`] mode also `required`, `pattern` and
-//! `minLength`. A
+//! `minLength`. An `int32`, `sint32` or `sfixed32` is an integer from
+//! `i32::MIN` to `i32::MAX`, a
 //! `uint32` or `fixed32` is an integer from 0 to `u32::MAX`, and in
 //! [`Naming::Serde`] only a `uint64` or `fixed64` is one from 0 to
 //! `u64::MAX`; either starts from 1 when the field is marked with the
 //! [`POSITIVE`] option. Enums list their value names without the zero value.
 //! Field kinds the subset cannot say exactly, such as maps, real oneofs,
-//! well-known types, signed integers, 64-bit integers in
+//! well-known types, signed 64-bit integers, 64-bit integers in
 //! [`Naming::ProtoJson`] (which writes them as strings), floats and bytes,
 //! enums with negative values, and recursive messages are refused with an
 //! [`Error`], so a proto change that needs more keywords fails generation
@@ -902,7 +903,9 @@ fn field_schema(
                 None => walk_message(&descriptor, naming, stack)?,
             }
         }
-        Kind::Int32 | Kind::Sint32 | Kind::Sfixed32 => return Err(unsupported("int32")),
+        Kind::Int32 | Kind::Sint32 | Kind::Sfixed32 => {
+            json!({ "type": "integer", "minimum": i32::MIN, "maximum": i32::MAX })
+        }
         Kind::Uint32 | Kind::Fixed32 => {
             let minimum = u32::from(positive);
             json!({ "type": "integer", "minimum": minimum, "maximum": u32::MAX })

@@ -34,7 +34,10 @@
 //! both refuse an unknown verdict, a point without `fix`, an unknown key in a point and a line
 //! break in a point; the domain alone refuses an absent `verdict` or `points` on a reply that is
 //! not failed, a `clean` verdict with points, a `decline` verdict without one, and a blank or
-//! repeated point id.
+//! repeated point id. A memory assessment's score, score reason and lists read the same way in
+//! both, and both refuse an unknown key, a line break in the score reason, a score reason that is
+//! not a string and a fractional score; the domain alone refuses an absent score or score reason
+//! on a complete reply, a blank score reason and a score outside -100 to 100.
 //!
 //! The data-only `plan_data`, `analysis_data`, `decomposition_data` and `design_data` kinds are
 //! evidence over the very `PlanData`, `AnalysisData`, `DecompositionData` and `DesignData` messages
@@ -193,7 +196,8 @@ fn loop_list(kind: ArtefactKind) -> Option<&'static str> {
 /// decomposition, an envelope for an assessment or a landing document, a split, a size and a
 /// short title for an analysis, a footprint and a size for a plan, empty glossary changes for an
 /// analysis, a design and a plan, an empty list for a review, an address round and a handoff,
-/// and a `clean` verdict with no point for a merge triage and an external triage.
+/// a `clean` verdict with no point for a merge triage and an external triage, and a score and its
+/// reason for a memory assessment.
 fn minimal(kind: ArtefactKind) -> String {
     let sample = format!(
         "status: complete\nartefact: {}\nreason: \"\"\npr_title: \"feat(api): a title\"\ncommit: null\n",
@@ -219,6 +223,8 @@ fn minimal(kind: ArtefactKind) -> String {
         ArtefactKind::MergeTriage | ArtefactKind::ExternalTriage
     ) {
         sample + "verdict: clean\npoints: []\n"
+    } else if kind == ArtefactKind::MemoryAssessment {
+        sample + "score: 80\nscore_reason: A lesson about the gates.\n"
     } else {
         sample
     }
@@ -2241,6 +2247,108 @@ fn only_the_domain_refuses_the_external_triage_divergences() {
         assert!(
             matches!(
                 domain(ArtefactKind::ExternalTriage, &value),
+                Err(FrontmatterError::Data(_))
+            ),
+            "{name}"
+        );
+    }
+}
+
+/// A memory assessment sample with its three lists, and the kind's parsed schema.
+fn memory_assessment() -> (Value, Value) {
+    let (_, schema) = kinds()
+        .into_iter()
+        .find(|(kind, _)| *kind == ArtefactKind::MemoryAssessment)
+        .expect("the memory assessment has a schema");
+    let sample = minimal(ArtefactKind::MemoryAssessment)
+        + "hard_triggers: [secret]\n\
+           supersedes: [stage/implement/gates.md]\n\
+           conflicts_with: [\"tenet:small-prs\"]\n";
+    (yaml(&sample), schema)
+}
+
+#[test]
+fn both_readers_accept_a_memory_assessment() {
+    let (value, schema) = memory_assessment();
+    assert_eq!(problems(&value, &schema), Vec::<String>::new());
+    let read = domain(ArtefactKind::MemoryAssessment, &value).expect("the assessment reads");
+    let data = read.memory_assessment().expect("memory assessment data");
+    assert_eq!(data.score, Some(80));
+    assert_eq!(
+        data.score_reason.as_deref(),
+        Some("A lesson about the gates.")
+    );
+    assert_eq!(data.hard_triggers, ["secret"]);
+    assert_eq!(data.supersedes, ["stage/implement/gates.md"]);
+    assert_eq!(data.conflicts_with, ["tenet:small-prs"]);
+    let minimal = yaml(&minimal(ArtefactKind::MemoryAssessment));
+    assert_eq!(problems(&minimal, &schema), Vec::<String>::new());
+    let read = domain(ArtefactKind::MemoryAssessment, &minimal).expect("the minimal one reads");
+    assert!(
+        read.memory_assessment()
+            .is_some_and(|data| data.hard_triggers.is_empty())
+    );
+}
+
+#[test]
+fn both_readers_refuse_the_memory_assessment_mutations() {
+    let mutations: [TriageMutation; 4] = [
+        ("an unknown key", |value| {
+            value["extra"] = Value::Bool(true);
+        }),
+        ("a line break in the score reason", |value| {
+            value["score_reason"] = Value::from("one\ntwo");
+        }),
+        ("a score reason that is a number", |value| {
+            value["score_reason"] = Value::from(3);
+        }),
+        ("a fractional score", |value| {
+            value["score"] = Value::from(1.5);
+        }),
+    ];
+    for (name, mutate) in mutations {
+        let (mut value, schema) = memory_assessment();
+        mutate(&mut value);
+        assert!(
+            !problems(&value, &schema).is_empty(),
+            "the schema accepts {name}"
+        );
+        domain(ArtefactKind::MemoryAssessment, &value).expect_err(name);
+    }
+}
+
+/// The divergences of the memory assessment: the generated schema cannot require an `optional`
+/// field, bound an integer or refuse a blank string, so the domain alone refuses a complete reply
+/// without a score or a score reason, a score outside -100 to 100 and a blank score reason.
+#[test]
+fn only_the_domain_refuses_the_memory_assessment_divergences() {
+    let mutations: [TriageMutation; 5] = [
+        ("a complete assessment without a score", |value| {
+            value.as_object_mut().expect("a mapping").remove("score");
+        }),
+        ("a complete assessment without a score reason", |value| {
+            value
+                .as_object_mut()
+                .expect("a mapping")
+                .remove("score_reason");
+        }),
+        ("a score of 101", |value| {
+            value["score"] = Value::from(101);
+        }),
+        ("a score of -101", |value| {
+            value["score"] = Value::from(-101);
+        }),
+        ("a blank score reason", |value| {
+            value["score_reason"] = Value::from(" ");
+        }),
+    ];
+    for (name, mutate) in mutations {
+        let (mut value, schema) = memory_assessment();
+        mutate(&mut value);
+        assert_eq!(problems(&value, &schema), Vec::<String>::new(), "{name}");
+        assert!(
+            matches!(
+                domain(ArtefactKind::MemoryAssessment, &value),
                 Err(FrontmatterError::Data(_))
             ),
             "{name}"

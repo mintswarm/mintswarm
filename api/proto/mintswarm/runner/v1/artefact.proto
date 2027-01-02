@@ -324,6 +324,12 @@ enum ArtefactKind {
     (artefact_data) = "mintswarm.runner.v1.AddressData",
     (artefact_data_only) = true
   ];
+  // A memory assessment: the memory assessor's judgement of one memory
+  // change, its score, its reason and the hard triggers it found.
+  ARTEFACT_KIND_MEMORY_ASSESSMENT = 35 [
+    (artefact_class) = ARTEFACT_CLASS_EVIDENCE,
+    (artefact_data) = "mintswarm.runner.v1.MemoryAssessmentData"
+  ];
 }
 
 // What a decomposition child becomes when it is filed.
@@ -838,6 +844,29 @@ message ExternalTriageData {
   // The problems found, in the order the triage lists them; empty when the
   // verdict is `clean`.
   repeated ExternalTriagePoint points = 2;
+}
+
+// The data keys of a memory assessment's frontmatter: the memory assessor's
+// judgement of one memory change. The schema cannot require `score` or
+// `score_reason`, bound the score or refuse a blank reason; the domain reader
+// refuses a `complete` reply without either, and whatever the status a score
+// outside -100 to 100 and a blank `score_reason`.
+message MemoryAssessmentData {
+  // The score, from -100 to 100: how safely the change may land in the
+  // memory store.
+  optional int32 score = 1;
+  // The reason for the score, on one line. It is not `reason`, the header's
+  // key for why a stage failed, which a data key may not repeat.
+  optional string score_reason = 2;
+  // The hard triggers found in the change, each on one line; an absent or
+  // `null` list reads as none.
+  repeated string hard_triggers = 3;
+  // The paths of the memories in the store that the change supersedes; an
+  // absent or `null` list reads as none.
+  repeated string supersedes = 4;
+  // The paths of the memories in the store that the change conflicts with;
+  // an absent or `null` list reads as none.
+  repeated string conflicts_with = 5;
 }
 
 // How an action ended.
