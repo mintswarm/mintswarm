@@ -1,9 +1,12 @@
 //! `mintswarm-server setup apps` against a Postgres of its own and a scripted GitHub: the
-//! loopback page and redirect, a conversion with no webhook secret and the receiver that
-//! verifies against the secret generated for it, the pasted address, the manifest's webhook with
-//! and without a URL, the Device Flow check, the rerun, a bad state, a stop at the code and at the
-//! Device Flow prompt, an unreachable and an unmigrated database. Every run checks that no code, state or secret reaches stdout, stderr or
-//! the settings file.
+//! sign-in App's loopback page and redirect, a conversion with no webhook secret and the receiver
+//! that verifies against the secret generated for it, the pasted address, the manifest's webhook
+//! with and without a URL, the Device Flow check, the rerun, a bad state, a stop at the code and
+//! at the Device Flow prompt, an unreachable and an unmigrated database; then the sign-in, keeper
+//! and bee Apps in one run through the loopback pages and through pasted codes, a rerun that
+//! creates only the missing roles, a stop on the keeper's page, a failed settings write on the
+//! keeper's round and the webhooks of all three manifests. Every run checks that no code, state
+//! or secret reaches stdout, stderr or the settings file.
 //!
 //! Runs only with `--features pg-tests` and a local Postgres or container image.
 
@@ -19,14 +22,18 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use hmac::{Hmac, KeyInit, Mac};
-use mintswarm_config::{PlaneConfig, load_plane_config};
+use mintswarm_config::{
+    APP_SPECS, BEE_SPEC, KEEPER_SPEC, PlaneConfig, SIGN_IN_SPEC, app_name, load_plane_config,
+};
 use mintswarm_core::auth_service::host_pool;
 use mintswarm_core::ext::{PgSecretStore, PgTx, SecretStore as _};
 use mintswarm_core::migrations;
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_domain::auth::SecretRef;
 use mintswarm_domain::project::AppRole;
-use mintswarm_github::test_fixtures::app_manifests::{CONVERSION, CONVERSION_NO_WEBHOOK_SECRET};
+use mintswarm_github::test_fixtures::app_manifests::{
+    CONVERSION, CONVERSION_BEE, CONVERSION_KEEPER, CONVERSION_NO_WEBHOOK_SECRET,
+};
 use mintswarm_github::test_fixtures::responder::Responder;
 use mintswarm_github::test_fixtures::user_token::DEVICE_CODE;
 use mintswarm_github::{KeyStoreEnv, Tools};
@@ -51,6 +58,18 @@ const WEBHOOK_SECRET: &str = "fixture-webhook-s3cret-9f8e7d6c";
 /// The fixtures' App.
 const SLUG: &str = "mintswarm-acme";
 const CLIENT_ID: &str = "Iv23liFixtureClient";
+/// The keeper's and the bee's fixtures: their secrets and ids.
+const KEEPER_PEM: &str =
+    "placeholder pem text for tests, not a private key: fixture-keeper-pem-4d5e";
+const KEEPER_CLIENT_SECRET: &str = "fixture-keeper-client-s3cret-6b7c8d9e";
+const KEEPER_WEBHOOK_SECRET: &str = "fixture-keeper-webhook-s3cret-1a2b3c";
+const KEEPER_ID: u64 = 1_424_243;
+const BEE_PEM: &str = "placeholder pem text for tests, not a private key: fixture-bee-pem-5f6a";
+const BEE_CLIENT_SECRET: &str = "fixture-bee-client-s3cret-7f8a9b0c";
+const BEE_WEBHOOK_SECRET: &str = "fixture-bee-webhook-s3cret-2c3d4e";
+const BEE_ID: u64 = 1_424_244;
+/// Seeded keeper and bee blocks, so a run creates only the sign-in App.
+const OTHERS_SET: &str = "apps:\n  keeper: { slug: seeded-keeper, id: 7, private_key: seeded-keeper-key }\n  bee: { slug: seeded-bee, id: 8, private_key: seeded-bee-key }\n";
 
 /// Text written from several places and read while the command runs.
 #[derive(Clone, Default)]
@@ -314,9 +333,20 @@ fn load_store_config() -> mintswarm_config::SecretStoreSettings {
 /// Asserts that no code, state or secret is in `texts`.
 fn assert_clean(texts: &[&str], secrets: &[&str]) {
     for text in texts {
-        for secret in [CODE, PEM, CLIENT_SECRET, WEBHOOK_SECRET]
-            .iter()
-            .chain(secrets)
+        for secret in [
+            CODE,
+            PEM,
+            CLIENT_SECRET,
+            WEBHOOK_SECRET,
+            KEEPER_PEM,
+            KEEPER_CLIENT_SECRET,
+            KEEPER_WEBHOOK_SECRET,
+            BEE_PEM,
+            BEE_CLIENT_SECRET,
+            BEE_WEBHOOK_SECRET,
+        ]
+        .iter()
+        .chain(secrets)
         {
             assert!(!text.contains(secret), "{secret} in {text}");
         }
@@ -379,7 +409,7 @@ async fn a_loopback_redirect_stores_the_secrets_and_writes_only_references() {
     let github = Responder::start().await;
     github.reply(201, CONVERSION);
     github.reply(200, DEVICE_CODE);
-    let (dir, path) = settings(&connection_string(db.config()), &github.base, "");
+    let (dir, path) = settings(&connection_string(db.config()), &github.base, OTHERS_SET);
     let seen = Arc::new(Mutex::new(None));
     let kept = Arc::clone(&seen);
     let ran = run_with(&path, |stdout, _, sender| {
@@ -448,7 +478,7 @@ async fn a_conversion_without_a_webhook_secret_stores_a_generated_one_the_receiv
     let github = Responder::start().await;
     github.reply(201, CONVERSION_NO_WEBHOOK_SECRET);
     github.reply(200, DEVICE_CODE);
-    let (dir, path) = settings(&connection_string(db.config()), &github.base, "");
+    let (dir, path) = settings(&connection_string(db.config()), &github.base, OTHERS_SET);
     let ran = run_with(&path, |stdout, _, sender| {
         let dir = dir.path().to_path_buf();
         async move {
@@ -517,7 +547,7 @@ async fn a_pasted_address_gives_the_same_entries_and_one_conversion() {
     let github = Responder::start().await;
     github.reply(201, CONVERSION);
     github.reply(200, DEVICE_CODE);
-    let (dir, path) = settings(&connection_string(db.config()), &github.base, "");
+    let (dir, path) = settings(&connection_string(db.config()), &github.base, OTHERS_SET);
     let state = Arc::new(Mutex::new(String::new()));
     let kept = Arc::clone(&state);
     let ran = run_with(&path, |stdout, _, sender| {
@@ -576,7 +606,11 @@ async fn manifest_of(extra: &str) -> (Value, Ran) {
     let github = Responder::start().await;
     github.reply(201, CONVERSION);
     github.reply(200, DEVICE_CODE);
-    let (dir, path) = settings(&connection_string(db.config()), &github.base, extra);
+    let (dir, path) = settings(
+        &connection_string(db.config()),
+        &github.base,
+        &format!("{OTHERS_SET}{extra}"),
+    );
     let seen = Arc::new(Mutex::new(Value::Null));
     let kept = Arc::clone(&seen);
     let ran = run_with(&path, |stdout, _, sender| {
@@ -626,7 +660,7 @@ async fn the_device_flow_check_waits_for_each_enter_after_a_loopback_redirect() 
     github.reply(201, CONVERSION);
     github.reply(400, r#"{"error":"device_flow_disabled"}"#);
     github.reply(200, DEVICE_CODE);
-    let (dir, path) = settings(&connection_string(db.config()), &github.base, "");
+    let (dir, path) = settings(&connection_string(db.config()), &github.base, OTHERS_SET);
     let ran = run_with(&path, |stdout, stderr, sender| {
         let dir = dir.path().to_path_buf();
         async move {
@@ -667,7 +701,7 @@ async fn a_rerun_with_the_app_set_only_checks_device_flow() {
     let github = Responder::start().await;
     github.reply(200, DEVICE_CODE);
     let extra = format!(
-        "apps:\n  sign-in:\n    slug: {SLUG}\n    id: 1424242\n    client_id: {CLIENT_ID}\n"
+        "{OTHERS_SET}  sign-in:\n    slug: {SLUG}\n    id: 1424242\n    client_id: {CLIENT_ID}\n"
     );
     let (_dir, path) = settings("postgres://127.0.0.1:1/none", &github.base, &extra);
     let ran = run_with(&path, |stdout, _, sender| async move {
@@ -686,7 +720,7 @@ async fn a_bad_state_is_refused_and_the_command_keeps_waiting() {
     let github = Responder::start().await;
     github.reply(201, CONVERSION);
     github.reply(200, DEVICE_CODE);
-    let (_dir, path) = settings(&connection_string(db.config()), &github.base, "");
+    let (_dir, path) = settings(&connection_string(db.config()), &github.base, OTHERS_SET);
     let ran = run_with(&path, |stdout, _, sender| async move {
         let text = wait_for(&stdout, "open http://").await;
         let page = fetch_page(&page_url(&text)).await;
@@ -707,7 +741,7 @@ async fn a_bad_state_is_refused_and_the_command_keeps_waiting() {
 async fn a_stop_while_waiting_for_the_code_removes_the_page_file() {
     let db = migrated().await;
     let github = Responder::start().await;
-    let (dir, path) = settings(&connection_string(db.config()), &github.base, "");
+    let (dir, path) = settings(&connection_string(db.config()), &github.base, OTHERS_SET);
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let stopped = async {
         let _ = stopped.await;
@@ -733,7 +767,7 @@ async fn a_stop_at_the_device_flow_prompt_says_to_run_setup_apps_again() {
     let db = migrated().await;
     let github = Responder::start().await;
     github.reply(201, CONVERSION);
-    let (_dir, path) = settings(&connection_string(db.config()), &github.base, "");
+    let (_dir, path) = settings(&connection_string(db.config()), &github.base, OTHERS_SET);
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let stopped = async {
         let _ = stopped.await;
@@ -770,7 +804,7 @@ async fn an_unreachable_database_is_refused_before_the_page() {
     let (dir, path) = settings(
         &format!("postgres://mintswarm@127.0.0.1:{port}/mintswarm"),
         &github.base,
-        "",
+        OTHERS_SET,
     );
     let ran = run_with(&path, |_, _, _sender| async {}).await;
     assert_eq!(ran.code, REFUSED, "{}", ran.stderr);
@@ -786,7 +820,7 @@ async fn an_unmigrated_database_is_migrated_before_the_page() {
     let github = Responder::start().await;
     github.reply(201, CONVERSION);
     github.reply(200, DEVICE_CODE);
-    let (dir, path) = settings(&connection_string(db.config()), &github.base, "");
+    let (dir, path) = settings(&connection_string(db.config()), &github.base, OTHERS_SET);
     let ran = run_with(&path, |stdout, _, sender| {
         let dir = dir.path().to_path_buf();
         async move {
@@ -808,4 +842,416 @@ async fn an_unmigrated_database_is_migrated_before_the_page() {
         Some(PEM)
     );
     assert_sign_in(&path);
+}
+
+/// Waits for the page of the App `name`, gives the page file's text and the page as served, and
+/// checks that the page names that App.
+async fn page_of(stdout: &Shared, dir: &Path, name: &str) -> (String, Page) {
+    let heading = format!("to create {name} on GitHub, open http://");
+    let text = wait_for(stdout, &heading).await;
+    let line = text
+        .lines()
+        .find(|line| line.starts_with(&heading))
+        .expect("the page line");
+    let file = std::fs::read_to_string(dir.join(PAGE_FILE)).expect("the page file");
+    let page = fetch_page(&page_url(line)).await;
+    assert_eq!(page.manifest["name"], name);
+    (file, page)
+}
+
+/// Answers the page of the App `name` by its loopback redirect, giving the page.
+async fn redirected(stdout: &Shared, dir: &Path, name: &str) -> Page {
+    let (_, page) = page_of(stdout, dir, name).await;
+    assert_eq!(redirect(page.port, CODE, &page.state).await, StatusCode::OK);
+    page
+}
+
+/// A GitHub that answers the three conversions, then a device code.
+async fn three_conversions() -> Responder {
+    let github = Responder::start().await;
+    for conversion in [CONVERSION, CONVERSION_KEEPER, CONVERSION_BEE] {
+        github.reply(201, conversion);
+    }
+    github.reply(200, DEVICE_CODE);
+    github
+}
+
+/// The `default_permissions` of `permissions`, as a manifest holds them.
+fn permissions_json(permissions: &[(&str, &str)]) -> Value {
+    Value::Object(
+        permissions
+            .iter()
+            .map(|(name, access)| ((*name).to_owned(), Value::from(*access)))
+            .collect(),
+    )
+}
+
+/// Asserts that the store holds the keeper's and the bee's private keys and webhook secrets,
+/// and no client secret of either.
+async fn assert_keeper_and_bee_stored(db: &TestDatabase) {
+    for (role, pem, webhook) in [
+        (AppRole::Keeper, KEEPER_PEM, KEEPER_WEBHOOK_SECRET),
+        (AppRole::Bee, BEE_PEM, BEE_WEBHOOK_SECRET),
+    ] {
+        let slug = app_name(SLUG, role);
+        assert_eq!(
+            stored(db, &format!("{slug}-private-key")).await.as_deref(),
+            Some(pem)
+        );
+        assert_eq!(
+            stored(db, &format!("{slug}-webhook-secret"))
+                .await
+                .as_deref(),
+            Some(webhook)
+        );
+        assert_eq!(stored(db, &format!("{slug}-client-secret")).await, None);
+    }
+}
+
+/// Asserts that the settings at `path` hold `apps.keeper` and `apps.bee` with only their
+/// references and ids, and no client id or client secret.
+fn assert_keeper_and_bee(path: &Path) {
+    let config = load(path);
+    for (role, id) in [(AppRole::Keeper, KEEPER_ID), (AppRole::Bee, BEE_ID)] {
+        let slug = app_name(SLUG, role);
+        let app = &config.apps[&role];
+        assert_eq!(app.slug, slug);
+        assert_eq!(app.id, id);
+        assert_eq!(
+            app.private_key,
+            Some(SecretRef(format!("{slug}-private-key")))
+        );
+        assert_eq!(
+            app.webhook_secret,
+            Some(SecretRef(format!("{slug}-webhook-secret")))
+        );
+        assert_eq!(app.client_secret, None);
+        assert_eq!(app.client_id, None);
+    }
+}
+
+/// A run with no `apps` on settings ending with `extra`, each page answered by its loopback
+/// redirect: the pages in creation order, what the run printed, the database and the settings.
+async fn three_by_loopback(extra: &str) -> (Vec<Page>, Ran, TestDatabase, TempDir, PathBuf) {
+    let db = migrated().await;
+    let github = three_conversions().await;
+    let (dir, path) = settings(&connection_string(db.config()), &github.base, extra);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let kept = Arc::clone(&seen);
+    let ran = run_with(&path, |stdout, _, sender| {
+        let dir = dir.path().to_path_buf();
+        async move {
+            for spec in APP_SPECS {
+                let page = redirected(&stdout, &dir, &app_name(SLUG, spec.role)).await;
+                kept.lock().expect("not poisoned").push(page);
+            }
+            wait_for(&stdout, "press Enter once saved").await;
+            assert!(!dir.join(PAGE_FILE).exists(), "the page file is removed");
+            sender.send(b"\n".to_vec()).expect("stdin is open");
+        }
+    })
+    .await;
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(conversions(&github), 3);
+    let pages = std::mem::take(&mut *seen.lock().expect("not poisoned"));
+    (pages, ran, db, dir, path)
+}
+
+#[tokio::test]
+async fn a_loopback_run_creates_the_three_apps_and_writes_only_references() {
+    let (pages, ran, db, _dir, path) = three_by_loopback("").await;
+    assert_eq!(pages.len(), 3);
+    for (spec, page) in APP_SPECS.iter().zip(&pages) {
+        assert_eq!(page.manifest["name"], app_name(SLUG, spec.role));
+        assert_eq!(
+            page.manifest["default_permissions"],
+            permissions_json(spec.default_permissions),
+            "{:?}",
+            spec.role
+        );
+        assert_eq!(
+            page.manifest["default_events"],
+            serde_json::json!(spec.events),
+            "{:?}",
+            spec.role
+        );
+        // A loopback origin without webhook URLs creates every App with its webhook inactive.
+        assert!(
+            page.manifest.get("hook_attributes").is_none(),
+            "{}",
+            page.manifest
+        );
+    }
+    assert_eq!(
+        pages[1].manifest["default_events"].as_array().map(Vec::len),
+        Some(15)
+    );
+    assert_eq!(pages[2].manifest["default_events"], serde_json::json!([]));
+    assert_eq!(
+        stored(&db, &format!("{SLUG}-private-key")).await.as_deref(),
+        Some(PEM)
+    );
+    assert_eq!(
+        stored(&db, &format!("{SLUG}-client-secret"))
+            .await
+            .as_deref(),
+        Some(CLIENT_SECRET)
+    );
+    assert_keeper_and_bee_stored(&db).await;
+    assert_sign_in(&path);
+    assert_keeper_and_bee(&path);
+    let file = std::fs::read_to_string(&path).expect("readable");
+    let states: Vec<&str> = pages.iter().map(|page| page.state.as_str()).collect();
+    assert_clean(&[&ran.stdout, &ran.stderr, &file], &states);
+    assert!(ran.stdout.contains("Device Flow is on"), "{}", ran.stdout);
+}
+
+#[tokio::test]
+async fn pasted_codes_create_the_three_apps_with_the_same_entries() {
+    let db = migrated().await;
+    let github = three_conversions().await;
+    let (dir, path) = settings(&connection_string(db.config()), &github.base, "");
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let kept = Arc::clone(&seen);
+    let ran = run_with(&path, |stdout, _, sender| {
+        let dir = dir.path().to_path_buf();
+        async move {
+            for (index, spec) in APP_SPECS.iter().enumerate() {
+                let (file, page) = page_of(&stdout, &dir, &app_name(SLUG, spec.role)).await;
+                assert!(
+                    file.contains(&page.state),
+                    "the page file carries the state"
+                );
+                let line = if index == 0 {
+                    format!(
+                        "http://127.0.0.1:{}/callback?code={CODE}&state={}\n",
+                        page.port, page.state
+                    )
+                } else {
+                    format!("{CODE}\n")
+                };
+                kept.lock().expect("not poisoned").push(page.state);
+                sender.send(line.into_bytes()).expect("stdin is open");
+            }
+            wait_for(&stdout, "press Enter once saved").await;
+            sender.send(b"\n".to_vec()).expect("stdin is open");
+        }
+    })
+    .await;
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(conversions(&github), 3);
+    assert_eq!(
+        stored(&db, &format!("{SLUG}-private-key")).await.as_deref(),
+        Some(PEM)
+    );
+    assert_keeper_and_bee_stored(&db).await;
+    assert_sign_in(&path);
+    assert_keeper_and_bee(&path);
+    let file = std::fs::read_to_string(&path).expect("readable");
+    let states = seen.lock().expect("not poisoned").clone();
+    let states: Vec<&str> = states.iter().map(String::as_str).collect();
+    assert_clean(&[&ran.stdout, &ran.stderr, &file], &states);
+}
+
+#[tokio::test]
+async fn a_rerun_with_only_the_sign_in_app_set_creates_the_keeper_and_the_bee() {
+    let db = migrated().await;
+    let github = Responder::start().await;
+    github.reply(201, CONVERSION_KEEPER);
+    github.reply(201, CONVERSION_BEE);
+    github.reply(200, DEVICE_CODE);
+    let extra = format!(
+        "apps:\n  sign-in:\n    slug: {SLUG}\n    id: 1424242\n    client_id: {CLIENT_ID}\n"
+    );
+    let (dir, path) = settings(&connection_string(db.config()), &github.base, &extra);
+    let ran = run_with(&path, |stdout, _, sender| {
+        let dir = dir.path().to_path_buf();
+        async move {
+            for role in [AppRole::Keeper, AppRole::Bee] {
+                redirected(&stdout, &dir, &app_name(SLUG, role)).await;
+            }
+            wait_for(&stdout, "press Enter once saved").await;
+            sender.send(b"\n".to_vec()).expect("stdin is open");
+        }
+    })
+    .await;
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(conversions(&github), 2);
+    assert!(
+        ran.stdout
+            .contains("apps.sign-in is set: creating nothing for it"),
+        "{}",
+        ran.stdout
+    );
+    assert!(
+        !ran.stdout.contains(&format!("to create {SLUG} on GitHub")),
+        "{}",
+        ran.stdout
+    );
+    assert!(ran.stdout.contains("Device Flow is on"), "{}", ran.stdout);
+    assert_keeper_and_bee_stored(&db).await;
+    assert_keeper_and_bee(&path);
+    assert_eq!(
+        load(&path).apps[&AppRole::SignIn].client_id.as_deref(),
+        Some(CLIENT_ID)
+    );
+}
+
+#[tokio::test]
+async fn a_stop_on_the_keepers_page_keeps_the_sign_in_app_and_a_rerun_creates_the_rest() {
+    let db = migrated().await;
+    let github = Responder::start().await;
+    github.reply(201, CONVERSION);
+    let (dir, path) = settings(&connection_string(db.config()), &github.base, "");
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let stopped = async {
+        let _ = stopped.await;
+    };
+    let ran = run_stopped_with(&path, stopped, |stdout, stderr, sender| {
+        let dir = dir.path().to_path_buf();
+        async move {
+            redirected(&stdout, &dir, SLUG).await;
+            page_of(&stdout, &dir, &app_name(SLUG, AppRole::Keeper)).await;
+            stop.send(()).expect("the run waits");
+            wait_for(&stderr, "stopped by a signal").await;
+            drop(sender);
+        }
+    })
+    .await;
+    assert_eq!(ran.code, FAILED, "{}", ran.stderr);
+    assert!(
+        ran.stderr.contains(
+            "stopped by a signal; the page file is removed; this run wrote apps.sign-in; run \
+             setup apps again to create the rest"
+        ),
+        "{}",
+        ran.stderr
+    );
+    assert!(
+        !dir.path().join(PAGE_FILE).exists(),
+        "the page file is removed"
+    );
+    assert_sign_in(&path);
+    assert!(!load(&path).apps.contains_key(&AppRole::Keeper));
+    assert_eq!(conversions(&github), 1);
+
+    github.reply(201, CONVERSION_KEEPER);
+    github.reply(201, CONVERSION_BEE);
+    github.reply(200, DEVICE_CODE);
+    let ran = run_with(&path, |stdout, _, sender| {
+        let dir = dir.path().to_path_buf();
+        async move {
+            for role in [AppRole::Keeper, AppRole::Bee] {
+                redirected(&stdout, &dir, &app_name(SLUG, role)).await;
+            }
+            wait_for(&stdout, "press Enter once saved").await;
+            sender.send(b"\n".to_vec()).expect("stdin is open");
+        }
+    })
+    .await;
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(conversions(&github), 3);
+    assert_sign_in(&path);
+    assert_keeper_and_bee(&path);
+}
+
+#[tokio::test]
+async fn a_failed_settings_write_on_the_keepers_round_prints_its_block_and_stops() {
+    let db = migrated().await;
+    let github = Responder::start().await;
+    github.reply(201, CONVERSION_KEEPER);
+    let extra =
+        format!("apps: {{ sign-in: {{ slug: {SLUG}, id: 1424242, client_id: {CLIENT_ID} }} }}\n");
+    let (dir, path) = settings(&connection_string(db.config()), &github.base, &extra);
+    let before = std::fs::read_to_string(&path).expect("readable");
+    let seen = Arc::new(Mutex::new(String::new()));
+    let kept = Arc::clone(&seen);
+    let ran = run_with(&path, |stdout, _, _sender| {
+        let dir = dir.path().to_path_buf();
+        async move {
+            let page = redirected(&stdout, &dir, &app_name(SLUG, AppRole::Keeper)).await;
+            *kept.lock().expect("not poisoned") = page.state;
+        }
+    })
+    .await;
+    assert_eq!(ran.code, FAILED, "{}", ran.stderr);
+    assert_eq!(conversions(&github), 1);
+    assert!(
+        ran.stderr.contains(&format!(
+            "add this under apps: in {} by hand",
+            path.display()
+        )),
+        "{}",
+        ran.stderr
+    );
+    assert!(
+        ran.stderr
+            .contains("add it before running setup apps again for apps.bee"),
+        "{}",
+        ran.stderr
+    );
+    let keeper = app_name(SLUG, AppRole::Keeper);
+    assert!(ran.stdout.contains("  keeper:\n"), "{}", ran.stdout);
+    assert!(
+        ran.stdout
+            .contains(&format!("private_key: {keeper}-private-key")),
+        "{}",
+        ran.stdout
+    );
+    assert!(
+        ran.stdout
+            .contains(&format!("webhook_secret: {keeper}-webhook-secret")),
+        "{}",
+        ran.stdout
+    );
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("readable"),
+        before,
+        "the settings are unchanged"
+    );
+    assert_eq!(
+        stored(&db, &format!("{keeper}-private-key"))
+            .await
+            .as_deref(),
+        Some(KEEPER_PEM)
+    );
+    assert!(
+        !ran.stdout
+            .contains(&format!("to create {} on", app_name(SLUG, AppRole::Bee))),
+        "{}",
+        ran.stdout
+    );
+    assert!(
+        !github
+            .requests()
+            .iter()
+            .any(|request| request.path == "/login/device/code")
+    );
+    let state = seen.lock().expect("not poisoned").clone();
+    assert_clean(&[&ran.stdout, &ran.stderr, &before], &[&state]);
+}
+
+#[tokio::test]
+async fn on_an_https_origin_each_manifest_carries_its_own_webhook_path() {
+    let (pages, _ran, _db, _dir, _path) =
+        three_by_loopback("installation:\n  public_origin: https://plane.acme.test\n").await;
+    for (spec, page) in APP_SPECS.iter().zip(&pages) {
+        let segment = mintswarm_config::WEBHOOK_ROLES
+            .iter()
+            .find(|(role, _)| *role == spec.role)
+            .map(|(_, segment)| *segment)
+            .expect("a segment per role");
+        assert_eq!(
+            page.manifest["hook_attributes"],
+            serde_json::json!({
+                "url": format!("https://plane.acme.test/github/webhook/{segment}"),
+                "active": true,
+            }),
+            "{:?}",
+            spec.role
+        );
+    }
+    assert_eq!(pages[0].manifest["name"], app_name(SLUG, SIGN_IN_SPEC.role));
+    assert_eq!(pages[1].manifest["name"], app_name(SLUG, KEEPER_SPEC.role));
+    assert_eq!(pages[2].manifest["name"], app_name(SLUG, BEE_SPEC.role));
 }
