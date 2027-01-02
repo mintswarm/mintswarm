@@ -8,6 +8,7 @@ use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use structured_proxy::hooks::{AuthDecider, Decision, RequestParts};
 
 use crate::origins::{OriginRule, permission_denied};
+use crate::proxy_header::{self, ProxyHeader};
 
 /// The content type every gRPC and gRPC-Web request starts with.
 const GRPC: &str = "application/grpc";
@@ -88,36 +89,48 @@ pub fn only_cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     }
 }
 
-/// The decider every request is judged by: the origin rule, then the session-cookie step when
-/// one is set.
+/// The decider every request is judged by: the origin rule, then the proxy-header step when a
+/// header is configured, then the session-cookie step when one is set.
 pub(crate) struct Gate {
     /// The origin rule.
     pub(crate) origins: std::sync::Arc<OriginRule>,
+    /// The configured proxy headers, empty when the step does not run.
+    pub(crate) proxies: Vec<ProxyHeader>,
     /// The session-cookie step, if any.
     pub(crate) cookie: Option<SessionCookie>,
+}
+
+/// `decision` with the headers `next` injects added to those `decision` injects, or the first
+/// denial.
+fn then(decision: Decision, next: impl FnOnce() -> Decision) -> Decision {
+    match decision {
+        Decision::Allow { inject_headers } => match next() {
+            Decision::Allow {
+                inject_headers: added,
+            } => {
+                let mut merged = inject_headers;
+                merged.extend(added);
+                Decision::Allow {
+                    inject_headers: merged,
+                }
+            }
+            denied => denied,
+        },
+        decision => decision,
+    }
 }
 
 #[tonic::async_trait]
 impl AuthDecider for Gate {
     async fn decide(&self, request: &RequestParts<'_>) -> Decision {
-        let decision = self.origins.decide(request).await;
-        match (decision, &self.cookie) {
-            (Decision::Allow { inject_headers }, Some(cookie)) => {
-                // The origin rule's headers are kept, and the cookie step's are added to them.
-                match cookie.decide(request.method, request.headers) {
-                    Decision::Allow {
-                        inject_headers: added,
-                    } => {
-                        let mut merged = inject_headers;
-                        merged.extend(added);
-                        Decision::Allow {
-                            inject_headers: merged,
-                        }
-                    }
-                    denied => denied,
-                }
-            }
-            (decision, _) => decision,
+        // Each step's headers are kept, and the next step's are added to them.
+        let mut decision = self.origins.decide(request).await;
+        if !self.proxies.is_empty() {
+            decision = then(decision, || proxy_header::decide(&self.proxies, request));
         }
+        if let Some(cookie) = &self.cookie {
+            decision = then(decision, || cookie.decide(request.method, request.headers));
+        }
+        decision
     }
 }
