@@ -1021,12 +1021,14 @@ terms:
 
   - term: "memory output check"
     definition: >-
-      The runner's check of a memory before it is written to the memory store: its format, the
-      shape and path of its scope, and a scan for secrets. A memory that fails it is refused
-      with the reason format, scope or secret.
+      The check of a memory change before it is written to the memory store and again before it
+      merges: the format, the shape and path of its scope, and a scan for secrets and private
+      details. The runner runs it before the bee pushes, and the plane before the keeper merges
+      or the envoy opens a change. A memory that fails it is refused with the reason format,
+      scope or secret.
     kind: "project"
-    see: ["memory", "memory store"]
-    refs: ["crates/runner/src/memory/check.rs"]
+    see: ["memory", "memory store", "memory change"]
+    refs: ["docs/architecture/job-tools.md#the-memory-layout"]
 
   - term: "credential target"
     definition: >-
@@ -5500,3 +5502,13 @@ terms:
     kind: "domain"
     see: ["webhook secret", "App role"]
     refs: ["docs/architecture/authentication.md#forwarding-github-webhooks-to-a-local-plane"]
+
+  - term: "memory change"
+    definition: >-
+      One change proposed to the memory store, touching one path: an add of a new file, an edit
+      giving an existing path a new text, or a remove of an existing path. It is keyed by its
+      kind, its path and its subject, the sha256 of the new text for an add or an edit and of
+      the removed file's text at the base for a remove.
+    kind: "project"
+    see: ["memory", "memory store", "memory change branch", "memory output check"]
+    refs: ["https://github.com/mintswarm/mintswarm/issues/694"]
