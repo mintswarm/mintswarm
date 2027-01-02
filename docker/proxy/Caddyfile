@@ -1,0 +1,46 @@
+# The example authenticating reverse proxy of docker/compose.proxy.yaml, on http://localhost:8080.
+# Basic auth admits the one user MINTSWARM_PROXY_USER, whose bcrypt hash, from
+# `caddy hash-password`, is MINTSWARM_PROXY_PASSWORD_HASH; both come from the environment.
+{
+	admin off
+	auto_https off
+}
+
+:8080 {
+	# GitHub's webhook deliveries and the probes reach the plane without authentication. A
+	# client's X-Forwarded-User is removed, so it never reaches serve from this trusted address.
+	@open path /github/webhook /github/webhook/* /healthz /readyz
+	handle @open {
+		reverse_proxy serve:8787 {
+			header_up -X-Forwarded-User
+		}
+	}
+
+	handle {
+		basic_auth {
+			{$MINTSWARM_PROXY_USER} {$MINTSWARM_PROXY_PASSWORD_HASH}
+		}
+
+		# The HTTP edge, with the signed-in user, over any value the client sent.
+		handle /auth/* {
+			reverse_proxy serve:8787 {
+				header_up X-Forwarded-User {http.auth.user.id}
+			}
+		}
+
+		# The API listener, streaming the watch unbuffered.
+		handle /v1/* {
+			reverse_proxy serve:8788 {
+				flush_interval -1
+				header_up X-Forwarded-User {http.auth.user.id}
+			}
+		}
+
+		# The UI build, with index.html for a path that names no file.
+		handle {
+			root * /srv/ui
+			try_files {path} /index.html
+			file_server
+		}
+	}
+}

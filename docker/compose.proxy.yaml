@@ -1,0 +1,72 @@
+# An override of docker/compose.yaml: an example authenticating reverse proxy in front of the
+# plane, for a proxy login provider. Start it with
+#   docker compose -f docker/compose.yaml -f docker/compose.proxy.yaml up -d serve proxy
+# and open http://localhost:8080; crates/server/README.md says more, under "Running it with
+# compose".
+#
+# proxy: Caddy, on the proxy network alone at the fixed address 172.30.87.2, so serve always sees
+#   it from that address. It serves the UI build, and sends /auth/ to listen and /v1/ to the API
+#   listener, each behind basic auth, setting X-Forwarded-User to the signed-in user over any
+#   value the client sent. The webhook receiver's routes, /healthz and /readyz go to listen with
+#   no authentication and with X-Forwarded-User removed. docker/proxy/Caddyfile holds the routes;
+#   the basic auth's user and bcrypt hash come from MINTSWARM_PROXY_USER and
+#   MINTSWARM_PROXY_PASSWORD_HASH in the environment, never from a file.
+# serve: also on the proxy network, at 172.30.87.3, beside the default network, where postgres
+#   is, and with the API listener on 0.0.0.0:8788, which only the proxy reaches.
+#
+# The settings directory's mintswarm.yaml names the proxy's address as the one trusted proxy
+# address. A reverse proxy on the host reaches serve from the bridge's gateway address, never
+# 127.0.0.1, so only this fixed address can be trusted, and a direct call to the published
+# 127.0.0.1:8787 carries no trusted header:
+#
+#   installation:
+#     public_origin: http://localhost:8080
+#   providers:
+#     proxy:
+#       kind: proxy
+#       header: X-Forwarded-User
+#       trusted_proxies: [172.30.87.2]
+
+services:
+  serve:
+    # compose replaces a command from an override rather than merging it, and --api-listen has no
+    # environment variable, so the base file's command is restated in full here; when the base
+    # command changes, change this one with it.
+    command:
+      - serve
+      - --config
+      - /home/msw/.config/mintswarm/mintswarm.yaml
+      - --api-listen
+      - "0.0.0.0:8788"
+    # A service's networks in an override replace the base file's implicit default, so default is
+    # named again.
+    networks:
+      default: {}
+      proxy:
+        ipv4_address: 172.30.87.3
+
+  proxy:
+    image: caddy:2
+    restart: unless-stopped
+    depends_on: [serve]
+    # Passed on from the environment as they are: a bcrypt hash holds `$`, which compose would
+    # otherwise read as a variable.
+    environment:
+      - MINTSWARM_PROXY_USER
+      - MINTSWARM_PROXY_PASSWORD_HASH
+    volumes:
+      - ./proxy/Caddyfile:/etc/caddy/Caddyfile:ro
+      # The UI build, which `pnpm --dir web build` writes.
+      - ../build/web/ui:/srv/ui:ro
+    networks:
+      proxy:
+        ipv4_address: 172.30.87.2
+    # The proxy, on the host's loopback only.
+    ports:
+      - 127.0.0.1:8080:8080
+
+networks:
+  proxy:
+    ipam:
+      config:
+        - subnet: 172.30.87.0/24
