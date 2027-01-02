@@ -1,4 +1,5 @@
-//! Tests of the Claude Code launch: its environment holds only the allowlisted variables, the
+//! Tests of the Claude Code launch: its environment holds only the allowlisted variables and the
+//! fixed ones that keep native harness memory off, the
 //! session reads nothing from standard input, the MCP file and the setting sources keep outside
 //! configuration out, and the stage's tools are offered with `--tools` and nothing allowed.
 
@@ -17,7 +18,7 @@ use tempfile::TempDir;
 
 use crate::harness::adapter::{HarnessAdapter, Launch, LaunchError, StageLaunch};
 use crate::harness::claude::adapter::ClaudeAdapter;
-use crate::harness::claude::launch::{ENVIRONMENT, MCP_FILE};
+use crate::harness::claude::launch::{ENVIRONMENT, FIXED_ENVIRONMENT, MCP_FILE};
 use crate::harness::claude::pins::Pins;
 
 /// The variables a hostile parent holds beside the allowlisted ones.
@@ -144,6 +145,10 @@ fn the_environment_holds_only_the_allowlisted_variables() {
     tool_first.push(":");
     tool_first.push(world.parent_path());
     let expected: BTreeMap<OsString, OsString> = [
+        (
+            OsString::from("CLAUDE_CODE_DISABLE_AUTO_MEMORY"),
+            OsString::from("1"),
+        ),
         (OsString::from("HOME"), world.path("home").into_os_string()),
         (OsString::from("PATH"), tool_first),
     ]
@@ -170,11 +175,37 @@ async fn the_session_sees_none_of_the_parent_secrets() {
     }
     for key in &keys {
         assert!(
-            *key == "PATH" || ENVIRONMENT.contains(key) || SHELL_OWN.contains(key),
+            *key == "PATH"
+                || ENVIRONMENT.contains(key)
+                || FIXED_ENVIRONMENT.iter().any(|(name, _)| name == key)
+                || SHELL_OWN.contains(key),
             "{key} is not allowlisted"
         );
     }
     assert!(keys.contains(&"PATH") && keys.contains(&"HOME"));
+    assert!(
+        text.lines()
+            .any(|line| line == "CLAUDE_CODE_DISABLE_AUTO_MEMORY=1"),
+        "native harness memory is not off in {text:?}"
+    );
+}
+
+#[test]
+fn native_harness_memory_is_off_whatever_the_parent_holds() {
+    let world = World::new();
+    world.claude("exit 0\n");
+    let mut parent: BTreeMap<OsString, OsString> = BTreeMap::new();
+    parent.insert("HOME".into(), world.path("home").into());
+    parent.insert("PATH".into(), world.parent_path());
+    parent.insert("CLAUDE_CODE_DISABLE_AUTO_MEMORY".into(), "0".into());
+    let adapter = ClaudeAdapter::new(parent);
+    let first = adapter
+        .launch(&world.stage(vec![Capability::Read]))
+        .unwrap();
+    let name = OsStr::new("CLAUDE_CODE_DISABLE_AUTO_MEMORY");
+    assert_eq!(first.env.get(name), Some(&OsString::from("1")));
+    let corrective = adapter.correct(&first, "s-first", "Give the result block.");
+    assert_eq!(corrective.env.get(name), Some(&OsString::from("1")));
 }
 
 /// Not a test of its own: [`the_session_reads_nothing_from_standard_input`] runs it in a child
