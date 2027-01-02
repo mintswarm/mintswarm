@@ -26,8 +26,8 @@ export interface LoginPageProps {
 
 /**
  * The login page: every provider `ListProviders` returns, by its display name. A github provider
- * signs in at the edge's start route and an oidc provider at the oidc start route; any other
- * kind signs in from the CLI.
+ * signs in at the edge's start route, an oidc provider at the oidc start route and a proxy
+ * provider at the proxy start route; any other kind signs in from the CLI.
  */
 export function LoginPage({
   auth,
@@ -81,7 +81,9 @@ export function LoginPage({
               ? auth.startUrl.bind(auth)
               : provider.kind === "PROVIDER_KIND_OIDC"
                 ? auth.oidcStartUrl.bind(auth)
-                : undefined;
+                : provider.kind === "PROVIDER_KIND_PROXY"
+                  ? auth.proxyStartUrl.bind(auth)
+                  : undefined;
           return (
             <li key={id}>
               {start !== undefined ? (

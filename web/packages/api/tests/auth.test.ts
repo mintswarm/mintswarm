@@ -120,6 +120,17 @@ describe("createAuthClient", () => {
     );
   });
 
+  it("encodes the proxy start route's query as the github one's", () => {
+    const auth = createAuthClient({ baseUrl });
+
+    expect(auth.proxyStartUrl("proxy", "/items?state=open#top")).toBe(
+      `${baseUrl}/auth/proxy/start?provider=proxy&return_to=%2Fitems%3Fstate%3Dopen%23top`,
+    );
+    expect(createAuthClient({ baseUrl: "" }).proxyStartUrl("a b", "/")).toBe(
+      "/auth/proxy/start?provider=a%20b&return_to=%2F",
+    );
+  });
+
   it("appends the purpose when it is given", () => {
     const auth = createAuthClient({ baseUrl });
 
