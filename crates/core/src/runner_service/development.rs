@@ -1,5 +1,6 @@
 //! The relaxed development `RunnerService`: one project, no registry, and no writes but the
-//! pushed heads runners report and the `Telemetry` samples they send. Its `RegisterResponse` and `HelloAccepted` both carry the
+//! pushed heads runners report and the `Telemetry` samples they send. A `MemoryAssessed` is
+//! answered `recorded: false`, since the development service records no memory assessment. Its `RegisterResponse` and `HelloAccepted` both carry the
 //! project's repositories, memory store, and definitions and settings locations; see the parent
 //! module's "The development service".
 
@@ -17,10 +18,10 @@ use mintswarm_proto::runner::v1::runner_service_server::RunnerService;
 use mintswarm_proto::runner::v1::{
     AuthenticateRequest, AuthenticateResponse, ClaimResult, ConnectRequest, ConnectResponse,
     CredentialRequest, GetBlobRequest, GetBlobResponse, HeadPushed, HeadRecorded, HeartbeatAck,
-    HelloAccepted, HelloAck, MemoryStoreLocation, NoWork, ProjectLocation, ProjectRepository,
-    PutBlobRequest, PutBlobResponse, Reauthenticated, RegisterRequest, RegisterResponse,
-    SessionLimits, SessionTimings, StatBlobsRequest, StatBlobsResponse, claim_result,
-    connect_request, connect_response, hello_ack,
+    HelloAccepted, HelloAck, MemoryAssessmentRecorded, MemoryStoreLocation, NoWork,
+    ProjectLocation, ProjectRepository, PutBlobRequest, PutBlobResponse, Reauthenticated,
+    RegisterRequest, RegisterResponse, SessionLimits, SessionTimings, StatBlobsRequest,
+    StatBlobsResponse, claim_result, connect_request, connect_response, hello_ack,
 };
 use mintswarm_proto::runner::v1::{CredentialFence, PushBinding, Telemetry};
 use tokio::sync::mpsc::{self, UnboundedSender};
@@ -57,6 +58,11 @@ pub const METRICS_SECONDS: u32 = 30;
 
 /// How long a claim would wait for work, in seconds; a development claim gets `NoWork` at once.
 pub const CLAIM_WAIT_SECONDS: u32 = 30;
+
+/// The `detail` of the `MemoryAssessmentRecorded` a development stream answers every
+/// `MemoryAssessed` with: it writes nothing.
+pub const MEMORY_ASSESSMENT_UNRECORDED: &str =
+    "the development service records no memory assessment";
 
 /// How far after now a `Reauthenticate` is answered to expire: ten years.
 pub const REAUTHENTICATED_LIFETIME: Duration = Duration::from_secs(10 * 365 * 24 * 3600);
@@ -360,6 +366,17 @@ impl Session {
             Body::CredentialRequest(request) => self.on_credential(request),
             Body::HeadPushed(pushed) => self.on_head_pushed(pushed),
             Body::Telemetry(telemetry) => self.on_telemetry(runner_id, &telemetry),
+            Body::MemoryAssessed(assessed) => {
+                self.send(connect_response::Body::MemoryAssessmentRecorded(
+                    MemoryAssessmentRecorded {
+                        request_id: assessed.request_id,
+                        recorded: false,
+                        detail: MEMORY_ASSESSMENT_UNRECORDED.to_owned(),
+                        record_id: String::new(),
+                    },
+                ));
+                true
+            }
             Body::Events(_)
             | Body::Capabilities(_)
             | Body::CancelClaim(_)

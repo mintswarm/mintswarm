@@ -5,7 +5,7 @@
 //! GitHub on loopback, with no token in any captured span or event; and a `HeadPushed` recorded
 //! in the head shapes store, or answered not recorded for an unknown repo key or a failed write;
 //! and a `Telemetry` stored as one sample of the stream's `dev-` runner, a failed write leaving
-//! the stream open.
+//! the stream open; and a `MemoryAssessed` answered not recorded, with nothing written.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
 
@@ -44,10 +44,11 @@ use mintswarm_proto::runner::v1::{
     AuthenticateRequest, AuthenticateResponse, Claim, ConnectRequest, ConnectResponse,
     CredentialDenialReason, CredentialFence, CredentialRequest, CredentialTarget, FetchBinding,
     Goodbye, GoodbyeReason, HeadPushed, Heartbeat, Hello, HelloAccepted, LoadSummary, LocationRole,
-    LocationTarget, MemoryStoreTarget, OpenPullRequestBinding, ProjectLocation, PushBinding,
-    RegisterRequest, RegisterResponse, RunnerMode, RunnerState, StatBlobsRequest, Telemetry,
-    claim_result, connect_request, connect_response, credential_request, credential_response,
-    credential_target, hello_ack,
+    LocationTarget, MemoryApprovalMode, MemoryAssessed, MemoryAssessmentOutcome, MemoryChange,
+    MemoryChangeKind, MemoryProvenance, MemoryStoreTarget, OpenPullRequestBinding, ProjectLocation,
+    PushBinding, RegisterRequest, RegisterResponse, RunnerMode, RunnerState, StatBlobsRequest,
+    Telemetry, claim_result, connect_request, connect_response, credential_request,
+    credential_response, credential_target, hello_ack, memory_provenance,
 };
 use mintswarm_proto::test_fixtures::metrics_export;
 use tokio::net::TcpListener;
@@ -493,6 +494,7 @@ fn push() -> credential_request::Binding {
         commit: COMMIT.to_owned(),
         expected_remote_head: None,
         changes_bundle_sha256: "ab".repeat(32),
+        memory_change: None,
     })
 }
 
@@ -1321,6 +1323,55 @@ impl TelemetrySink for Failing {
             ))
         })
     }
+}
+
+#[tokio::test]
+async fn a_memory_assessed_is_answered_not_recorded() {
+    let mut running = start(
+        project(Some(BEE)),
+        BeeTokens::Unavailable(MintError::KeyEnv(KeyStoreError::NoHome)),
+    )
+    .await;
+    let mut stream = Stream::accepted(&mut running).await;
+    stream.send(connect_request::Body::MemoryAssessed(MemoryAssessed {
+        request_id: "m-1".to_owned(),
+        store: Some(MemoryStoreTarget {}),
+        change: Some(MemoryChange {
+            kind: MemoryChangeKind::Add.into(),
+            path: "stage/implement/gates.md".to_owned(),
+            text_sha256: "ab".repeat(32),
+        }),
+        provenance: Some(MemoryProvenance {
+            source: Some(memory_provenance::Source::Session(
+                memory_provenance::Session {},
+            )),
+        }),
+        mode: MemoryApprovalMode::Shadow.into(),
+        threshold: 50,
+        hard_triggers: Vec::new(),
+        outcome: MemoryAssessmentOutcome::Pass.into(),
+        definitions_commit: "c".repeat(40),
+        attempt_id: "0194c1a2-0000-7000-8000-000000000001".to_owned(),
+        usage: None,
+        document_sha256: "cd".repeat(32),
+    }));
+    match stream.next().await {
+        connect_response::Body::MemoryAssessmentRecorded(recorded) => {
+            assert_eq!(recorded.request_id, "m-1");
+            assert!(!recorded.recorded, "{recorded:?}");
+            assert_eq!(
+                recorded.detail,
+                "the development service records no memory assessment"
+            );
+            assert!(recorded.record_id.is_empty());
+        }
+        other => panic!("not a MemoryAssessmentRecorded: {other:?}"),
+    }
+    stream.send(connect_request::Body::Heartbeat(heartbeat()));
+    assert!(matches!(
+        stream.next().await,
+        connect_response::Body::HeartbeatAck(_)
+    ));
 }
 
 /// A `HeadPushed` of the job branch from `previous` to `head` of the repository keyed `key`.

@@ -26,7 +26,9 @@
 //!   only logged, and a stop drops it. A `HeadPushed` has its repo key resolved to the repository's
 //!   `owner/name` in the project record and is written as a row of the head shapes store, then
 //!   answered `HeadRecorded` with `recorded: true`, or with `recorded: false` and a detail for a
-//!   repo key the record does not name or a write that fails;
+//!   repo key the record does not name or a write that fails. A `MemoryAssessed` is answered
+//!   `MemoryAssessmentRecorded` with `recorded: false`, no record id and the detail
+//!   [`development::MEMORY_ASSESSMENT_UNRECORDED`], and nothing is written;
 //! - `StatBlobs`, `PutBlob` and `GetBlob` answer `UNIMPLEMENTED`.
 //!
 //! When its stop signal fires, every open `Connect` stream ends with `UNAVAILABLE`, and the

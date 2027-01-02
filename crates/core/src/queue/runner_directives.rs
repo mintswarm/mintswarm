@@ -70,6 +70,7 @@ fn kind_columns(
         }
         directive::Kind::Drain(_) => ("drain", None),
         directive::Kind::Upgrade(_) => ("upgrade", None),
+        directive::Kind::ProposeMemoryRemoval(_) => ("propose_memory_removal", None),
     })
 }
 
