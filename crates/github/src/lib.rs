@@ -257,7 +257,7 @@ mod writes;
 pub use admin::{OrgAdmin, RepoAdmin, SettingsWrites};
 pub use app_manifest::{
     APP_ENDPOINT, AppCallError, AppOwner, AppPermissions, AuthenticatedApp, CONVERSION_ENDPOINT,
-    ConversionError, ConvertedApp, HOOK_CONFIG_ENDPOINT, ManifestCode, PUBLIC_APP_ENDPOINT,
+    ConversionError, ConvertedApp, Grants, HOOK_CONFIG_ENDPOINT, ManifestCode, PUBLIC_APP_ENDPOINT,
     PublicApp, authenticated_app, convert_manifest, public_app, set_webhook_secret,
 };
 pub use assignees::{AssignedEvent, releasable};

@@ -98,10 +98,27 @@ pub struct ConvertedApp {
     pub client_secret: SecretBytes,
     /// The App's webhook secret, `None` when GitHub sent none.
     pub webhook_secret: Option<SecretBytes>,
-    /// The permissions GitHub created the App with; empty when the answer lists none.
+    /// The permissions and events GitHub created the App with, or `None` when the answer lists
+    /// them in another shape: the App and its secrets are kept all the same, since a code
+    /// converts once.
+    pub grants: Option<Grants>,
+}
+
+/// The permissions and events of an App, as GitHub lists them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Grants {
+    /// The permissions; empty when the answer lists none.
     pub permissions: AppPermissions,
-    /// The events GitHub subscribed the App to; empty when the answer lists none.
+    /// The events; empty when the answer lists none.
     pub events: Vec<String>,
+}
+
+impl Grants {
+    /// The `permissions` and `events` of an App record `body`, as GitHub's answers list them,
+    /// each empty when absent or `null`; `None` when either has another shape.
+    pub fn from_record(body: &Value) -> Option<Self> {
+        grants(body)
+    }
 }
 
 impl fmt::Debug for ConvertedApp {
@@ -111,8 +128,7 @@ impl fmt::Debug for ConvertedApp {
             .field("slug", &self.slug)
             .field("client_id", &self.client_id)
             .field("owner", &self.owner)
-            .field("permissions", &self.permissions)
-            .field("events", &self.events)
+            .field("grants", &self.grants)
             .finish_non_exhaustive()
     }
 }
@@ -196,7 +212,6 @@ fn converted(body: &Value) -> Option<ConvertedApp> {
         Some(Value::String(_)) => secret("webhook_secret"),
         Some(_) => return None,
     };
-    let (permissions, events) = grants(body)?;
     Some(ConvertedApp {
         id: body.get("id")?.as_u64().filter(|id| *id > 0)?,
         slug: text("slug")?.to_owned(),
@@ -205,14 +220,13 @@ fn converted(body: &Value) -> Option<ConvertedApp> {
         pem: secret("pem")?,
         client_secret: secret("client_secret")?,
         webhook_secret,
-        permissions,
-        events,
+        grants: grants(body),
     })
 }
 
 /// The `permissions` and `events` of an App record `body`, each empty when absent or `null`;
 /// `None` when either has another shape.
-fn grants(body: &Value) -> Option<(AppPermissions, Vec<String>)> {
+fn grants(body: &Value) -> Option<Grants> {
     let permissions = match body.get("permissions") {
         None | Some(Value::Null) => AppPermissions::new(),
         Some(Value::Object(map)) => map
@@ -229,7 +243,10 @@ fn grants(body: &Value) -> Option<(AppPermissions, Vec<String>)> {
             .collect::<Option<_>>()?,
         Some(_) => return None,
     };
-    Some((permissions, events))
+    Some(Grants {
+        permissions,
+        events,
+    })
 }
 
 /// The owner of an App record `body`.
@@ -406,7 +423,10 @@ pub async fn authenticated_app(
             .filter(|t| !t.is_empty())
             .map(str::to_owned)
     };
-    let (permissions, events) = grants(&body).ok_or_else(malformed)?;
+    let Grants {
+        permissions,
+        events,
+    } = grants(&body).ok_or_else(malformed)?;
     Ok(AuthenticatedApp {
         id: body
             .get("id")

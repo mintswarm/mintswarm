@@ -91,30 +91,57 @@ async fn a_null_webhook_secret_is_none() {
 }
 
 #[tokio::test]
+async fn grants_of_another_shape_keep_the_converted_app() {
+    let mut body: serde_json::Value = serde_json::from_str(CONVERSION).expect("the fixture");
+    body["permissions"] = serde_json::json!("all");
+    body["events"] = serde_json::json!({ "push": true });
+    let github = Responder::start().await;
+    github.reply(201, body.to_string());
+    let app = convert_manifest(&github.base, &code())
+        .await
+        .expect("the conversion succeeds, the code being spent");
+    assert!(app.grants.is_none());
+    assert_eq!(app.client_secret.expose(), CLIENT_SECRET.as_bytes());
+}
+
+#[tokio::test]
 async fn the_conversion_gives_the_permissions_and_events_github_created() {
     let github = Responder::start().await;
     github.reply(201, CONVERSION);
     let app = convert_manifest(&github.base, &code())
         .await
         .expect("the conversion succeeds");
-    assert_eq!(app.permissions.len(), 11);
+    let grants = app.grants.expect("the grants read");
+    assert_eq!(grants.permissions.len(), 11);
     assert_eq!(
-        app.permissions
+        grants
+            .permissions
             .get("organization_projects")
             .map(String::as_str),
         Some("write")
     );
-    assert_eq!(app.events.len(), 8);
-    assert!(app.events.iter().any(|event| event == "projects_v2_item"));
+    assert_eq!(grants.events.len(), 8);
+    assert!(
+        grants
+            .events
+            .iter()
+            .any(|event| event == "projects_v2_item")
+    );
 
     let github = Responder::start().await;
     github.reply(201, CONVERSION_201_DIFFERS);
     let app = convert_manifest(&github.base, &code())
         .await
         .expect("the conversion succeeds");
-    assert_eq!(app.permissions.len(), 5);
-    assert!(!app.permissions.contains_key("pull_requests"));
-    assert!(!app.events.iter().any(|event| event == "projects_v2_item"));
+    let grants = app.grants.clone().expect("the grants read");
+    assert_eq!(grants.permissions.len(), 5);
+    assert!(!grants.permissions.contains_key("pull_requests"));
+    assert!(
+        !grants
+            .events
+            .iter()
+            .any(|event| event == "projects_v2_item")
+    );
     assert_no_secret(&format!("{app:?}"));
 }
 
