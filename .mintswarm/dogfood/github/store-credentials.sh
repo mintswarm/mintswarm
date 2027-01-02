@@ -44,8 +44,10 @@
 #       taken, exit 2; a private App cannot be seen). It then writes
 #       ~/.config/mintswarm/create-NAME.html (removed on exit), which posts the
 #       manifest to GitHub with a random state, and starts manifest-listener.py
-#       on 127.0.0.1:PORT; a port it cannot bind (its exit 3) is page
-#       not-served, exit 2, with nothing created. Once the listener says it is
+#       on 127.0.0.1:PORT; the port is checked first (manifest-listener.py
+#       --check-port), before the page is shown, and a port it cannot bind
+#       (exit 3) is page not-served, exit 2, with nothing created. The
+#       envoy's permissions report says only its key-less config is stored. Once the listener says it is
 #       listening, open the page it names in a browser signed in as an owner of
 #       the organisation. The
 #       listener takes the first redirect whose state matches and hands the code over on a pipe; curl
@@ -312,6 +314,8 @@ create() {
   esac
   [ -f "$manifest" ] || msw_die "no such manifest: $manifest"
   jq -e 'type == "object"' "$manifest" >/dev/null 2>&1 || msw_die "$manifest is not a JSON object"
+  # Absolute, since the reporter may run from the repository root (runner-at-base.sh --server).
+  manifest="$(cd "$(dirname "$manifest")" && pwd -P)/$(basename "$manifest")"
 
   name="$(jq -r '.name // empty | strings' "$manifest")"
 
@@ -379,6 +383,11 @@ create() {
     [1-9][0-9][0-9]) msw_report name waiting --status "$status" ;;
     *) msw_report name waiting ;;
   esac
+
+  # The listener's port, checked before the page is shown, as setup apps binds first.
+  rc=0
+  python3 -I "$MSW_HERE/manifest-listener.py" --check-port "$port" || rc=$?
+  [ "$rc" = 0 ] || fail_step 2 page not-served --detail "cannot listen on 127.0.0.1:$port"
 
   # The page that posts the manifest, with a state held only here and in it.
   state="$(openssl rand -hex 16)"
@@ -484,7 +493,7 @@ create() {
     fi
     PENDING=""
     msw_report settings "done" --id "$id"
-    report_permissions "$id" "$differ" "$differ_rc"
+    report_permissions "$id" "$differ" "$differ_rc" --keyless
     printf '%s\n' "created: app $slug (id $id, client $client_id)"
     printf '%s\n' "identifiers: $cfg"
     printf '%s\n' "the private key, client secret and webhook secret GitHub returned were discarded, never stored: the key stays registered on the App, but nobody holds it, and GitHub keeps at least one key per App"
@@ -549,14 +558,16 @@ create() {
   print_use "$role" "$cfg"
 }
 
-report_permissions() {  # report_permissions ID DIFFER RC: the permissions report, from setup app-fields differences'
-                         # newline-separated fields DIFFER and its exit code RC (3: they cannot be compared)
-  local id="$1" rest="$2" field
+report_permissions() {  # report_permissions ID DIFFER RC [--keyless]: the permissions report, from setup app-fields
+                         # differences' newline-separated fields DIFFER and its exit code RC (3: they cannot be
+                         # compared); --keyless for an App kept without its key and secrets (the envoy's)
+  local id="$1" rest="$2" field rc="$3"
   local -a facts=()
-  case "$3" in
+  shift 3
+  case "$rc" in
     0) ;;
-    3) msw_report permissions uncompared --id "$id"; return 0 ;;
-    *) reporter_failed permissions app-fields "$3"; return 0 ;;
+    3) msw_report permissions uncompared --id "$id" "$@"; return 0 ;;
+    *) reporter_failed permissions app-fields "$rc"; return 0 ;;
   esac
   while [ -n "$rest" ]; do
     field="${rest%%$'\n'*}"
@@ -565,9 +576,9 @@ report_permissions() {  # report_permissions ID DIFFER RC: the permissions repor
     [ -z "$field" ] || facts+=(--field "$field")
   done
   if [ "${#facts[@]}" -eq 0 ]; then
-    msw_report permissions "done" --id "$id"
+    msw_report permissions "done" --id "$id" "$@"
   else
-    msw_report permissions differ --id "$id" "${facts[@]}"
+    msw_report permissions differ --id "$id" "${facts[@]}" "$@"
   fi
 }
 

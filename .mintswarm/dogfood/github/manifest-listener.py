@@ -2,6 +2,11 @@
 """Catch the redirect of a GitHub App manifest flow on 127.0.0.1 and print its code.
 
     printf '%s\\n' "$state" | python3 -I manifest-listener.py PORT TIMEOUT_SECS PAGE
+    python3 -I manifest-listener.py --check-port PORT
+
+With --check-port it binds 127.0.0.1:PORT as the listener does, closes it at
+once and exits 0, or 3 with the same "cannot listen" line: create runs it
+before it shows the page, so a held port fails before anything is shown.
 
 Run by store-credentials.sh create, which holds the state and gives it on stdin
 as one line of 32 hex digits; PAGE is only named in the message that says where
@@ -200,7 +205,20 @@ def number(text, what, low, high):
     return int(text)
 
 
+def bind_refused(port):
+    """Print the line for a port that cannot be bound, and give the exit code."""
+    say("cannot listen on 127.0.0.1:%d: is it in use? After an earlier run, wait a minute and retry" % port)
+    return BIND_FAILED
+
+
 def main(argv):
+    if len(argv) == 2 and argv[0] == "--check-port":
+        port = number(argv[1], "PORT", 1, 65535)
+        try:
+            socketserver.TCPServer(("127.0.0.1", port), socketserver.BaseRequestHandler).server_close()
+        except OSError:
+            return bind_refused(port)
+        return 0
     if len(argv) != 3 or not argv[2]:
         raise UsageError("usage: manifest-listener.py PORT TIMEOUT_SECS PAGE (the state on stdin)")
     port = number(argv[0], "PORT", 1, 65535)
@@ -219,8 +237,7 @@ def main(argv):
     try:
         server = Server(port, expected.encode("ascii"), deadline)
     except OSError:
-        say("cannot listen on 127.0.0.1:%d: is it in use? After an earlier run, wait a minute and retry" % port)
-        return BIND_FAILED
+        return bind_refused(port)
     try:
         host, bound = server.socket.getsockname()[:2]
         say("listening on %s:%d; open %s in the browser" % (host, bound, page))

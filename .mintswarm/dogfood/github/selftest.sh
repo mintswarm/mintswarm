@@ -1739,7 +1739,8 @@ bc_tree="$sandbox/bad-code"
 mkdir -p "$bc_tree"
 cp -R "$here" "$bc_tree/github"
 cp "$here/../errors.py" "$bc_tree/errors.py"
-printf '%s\n' 'import sys' 'sys.stdin.readline()' 'print("bad/code")' > "$bc_tree/github/manifest-listener.py"
+printf '%s\n' 'import sys' 'if sys.argv[1:2] == ["--check-port"]:' '    sys.exit(0)' 'sys.stdin.readline()' 'print("bad/code")' \
+  > "$bc_tree/github/manifest-listener.py"
 bad_code() {
   local calls rc=0
   calls="$(conversions)"
@@ -1855,6 +1856,7 @@ held_refused() {  # create exits 2 before listening with page not-served, only t
   eq "$rc" 2 || return 1
   grep -qF "manifest-listener.py: cannot listen on 127.0.0.1:$held_port" "$sandbox/fails.out" || return 1
   if grep -qF 'listening on' "$sandbox/fails.out"; then echo "it listened"; return 1; fi
+  if grep -qE '^(page: done|form: waiting): ' "$sandbox/fails.out"; then echo "it showed the page first"; return 1; fi
   reported "$sandbox/fails.out" page not-served mintswarm-dev-keeper --detail "cannot listen on 127.0.0.1:$held_port" || return 1
   eq "$(curl_calls)" "$((calls + 1))" || return 1
   eq "$(find "$sandbox" -name 'create-*.html' | wc -l | tr -d ' ')" 0
@@ -2034,6 +2036,30 @@ check "and names no envoy command" sh -c '! grep -qF "store-credentials.sh envoy
 check "and writes no config" test ! -e "$ec_root/mis"
 check "and calls no key-store command" eq "$(key_store_calls)" "$ec_ks"
 
+# The envoy keeps no key or secret, so its permissions report says only its key-less config is stored.
+m_eunc="$(manifest_copy mintswarm-dev-envoy)"
+lport="$(port_of "$m_eunc")"
+check "create envoy with permissions GitHub lists as a string: the listener starts" \
+  start_create c-env-unc env MSW_ENVOY_CONFIG="$ec_root/unc/envoy-app.json" MSW_STUB_CONV_SLUG=mintswarm-dev-envoy \
+  MSW_STUB_CONV_MANIFEST="$m_eunc" MSW_STUB_CONV_PERMISSIONS=all "$S" create envoy "$m_eunc"
+state="$(create_state)" || state=""
+check "its redirect is accepted" accept env-unc
+check "it succeeds" created
+check "and reports that the permissions cannot be compared, with only the key-less config stored" \
+  reported "$create_out.err" permissions uncompared mintswarm-dev-envoy --id 5874301 --keyless
+check "and never says its credentials are stored" sh -c '! grep -qF "its credentials are stored" "$@"' sh "$sandbox"/c-env-unc.*
+m_edif="$(manifest_copy mintswarm-dev-envoy)"
+lport="$(port_of "$m_edif")"
+check "create envoy whose answer has other permissions: the listener starts" \
+  start_create c-env-dif env MSW_ENVOY_CONFIG="$ec_root/dif/envoy-app.json" MSW_STUB_CONV_SLUG=mintswarm-dev-envoy \
+  MSW_STUB_CONV_MANIFEST="$here/manifests/mintswarm-dev-bee.json" "$S" create envoy "$m_edif"
+state="$(create_state)" || state=""
+check "its redirect is accepted" accept env-dif
+check "it succeeds" created
+check "and its permissions differ report says only the key-less config is stored" \
+  present "here: only its key-less config is stored; its key and secrets were discarded" "$create_out.err"
+check "after naming the differing fields" present "permissions: failed: GitHub created mintswarm-dev-envoy (id 5874301) with permissions or events that differ from the manifest: permission:administration=none" "$create_out.err"
+
 # (g) An adopting project's manifests, in a directory of its own.
 acme="$sandbox/acme-apps"
 mkdir -p "$acme"
@@ -2186,6 +2212,23 @@ reporter_at_base() {
      '["--server","--head","origin/develop","setup","app-report","manifest","done"]'
 }
 check "with neither, create runs runner-at-base.sh --server --head origin/<work branch> from the repository root" reporter_at_base
+reporter_at_base_relative() {  # from another directory, a relative manifest path still reaches the Rust check
+  local m rc=0
+  m="$(manifest_copy mintswarm-dev-keeper)"
+  mkdir -p "$sandbox/elsewhere"
+  : > "$sandbox/reporter.log"
+  (cd "$sandbox/elsewhere" && env -u MSW_SERVER_BIN -u MSW_BIN_DIR MSW_STUB_APP_PUBLIC=1 MSW_REPO=mintswarm/mintswarm \
+    MSW_KEEPER_CONFIG="$sandbox/at-base-rel/keeper-app.json" MSW_FAKE_REPORTER_LOG="$sandbox/reporter.log" \
+    MSW_FAKE_SERVER="$server_bin" "$rp_tree/.mintswarm/dogfood/github/store-credentials.sh" create keeper \
+    "../manifests/$(basename "$m")") > "$sandbox/rp-at-base-rel.out" 2>&1 || rc=$?
+  cat "$sandbox/rp-at-base-rel.out"
+  eq "$rc" 2 || return 1
+  reported "$sandbox/rp-at-base-rel.out" manifest "done" mintswarm-dev-keeper || return 1
+  reported "$sandbox/rp-at-base-rel.out" name taken mintswarm-dev-keeper || return 1
+  eq "$(head -n 1 "$sandbox/reporter.log" | jq -r '.argv[6]')" "$m"
+}
+check "and from another directory, with a relative manifest path, it passes the manifest's absolute path" \
+  reporter_at_base_relative
 printf '%s\n' '#!/bin/sh' 'exit 1' > "$sandbox/failing-server"
 chmod +x "$sandbox/failing-server"
 check "an envoy create whose reporter fails stops before the page, exiting 2 with one line naming it" \
