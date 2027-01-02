@@ -12,6 +12,10 @@
 #   the request and imports the journal.
 #   DATA_FILE is the JSON file with the session's texts, whose keys the skill describes. NOTE_FILE is
 #   an optional remark in Markdown, shown folded; an empty argument or file means none.
+#   After the result-record checks, and before the fetch or any publish, `package.py review` checks
+#   outputs/review-line.json, the review file the session writes when the review rounds end: a missing
+#   file, a malformed one or one of another revision of the artefact fails, naming the file, with
+#   nothing published or posted. The package shows it as its review line.
 #   A file that does not exist fails before anything is published; a text that could break a fold, a
 #   failed render and a failed check exit 2, naming the file or the template, with nothing posted. The
 #   script assigns nobody.
@@ -71,6 +75,8 @@ job="$(msw_job_dir "$issue" "$slug")"
 for record in "$kind" analysis; do
     [ -f "$job/inputs/artefacts/$record.result.json" ] || msw_fail "no inputs/artefacts/$record.result.json in the job"
 done
+review="$(python3 -I "$(msw_helper package.py)" review "$job" "$kind" 2>&1)" ||
+    msw_fail "the $kind package is not posted: ${review#package.py: }"
 if [ "$kind" = decomposition ]; then
     msw_refuse_open_return "$issue" "$slug" decomposition
     decomposition_bound "$job"

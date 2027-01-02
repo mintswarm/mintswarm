@@ -23,6 +23,11 @@
 # An assessment belongs to the decomposition it was first given for: outputs/assessment.decompositions
 #   keeps a line for each, the sha256 of the assessment without its white space and the decomposition's.
 #   Given again for another decomposition, it is refused, with the saved assessment and its binding kept.
+# Right after the analysis record's check, `package.py review` checks outputs/review-line.json, the
+#   review file the session writes when the decomposition's review rounds end: a missing file, a
+#   malformed one or one of another decomposition fails, naming the file, before the assessment is
+#   saved, the floor runs or anything is published, so no package, record or child. The package shows
+#   it as its review line.
 # A package that does not render exits 2 naming the template, before the keeper's record and before any
 #   child is filed.
 # Before the floor, msw_decomposition_verdicts returns an unsafe decomposition to the decompose stage
@@ -47,6 +52,8 @@ base="$(msw_job_base "$job")"
 decomposition="$job/inputs/artefacts/decomposition.md"
 [ -f "$decomposition" ] || msw_fail "no inputs/artefacts/decomposition.md in the job"
 [ -f "$job/inputs/artefacts/analysis.result.json" ] || msw_fail "no inputs/artefacts/analysis.result.json in the job"
+review="$(python3 -I "$(msw_helper package.py)" review "$job" decomposition 2>&1)" ||
+    msw_fail "the decomposition is not approved: ${review#package.py: }"
 msw_refuse_open_return "$issue" "$slug" decomposition
 bound="$job/outputs/assessment.decomposition.sha256"
 tmp="$(mktemp -d)"
