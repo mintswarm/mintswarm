@@ -2,7 +2,9 @@
 //! every other line's bytes kept, the definitions location copied with `--definitions-on-main`
 //! also on a work branch, flow indicators quoted, a named settings location kept, the default
 //! repository settings documents written, never overwritten and loading as repository settings,
-//! nothing written outside the setup file and `--dir` and no request sent, and the refusals.
+//! nothing written outside the setup file and `--dir` and only the code repositories' reads sent,
+//! each answered as a repository that is not a fork, and the refusals. The fork cases are in
+//! `setup_fork.rs`.
 
 mod support;
 
@@ -13,15 +15,19 @@ use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::task::{Context, Poll, Waker};
+use std::time::Duration;
 
 use mintswarm_config::{
     Action, LocationReader, People, Pins, load_project_config, load_project_setup, parse_yaml,
+    read_setup_trackers,
 };
+use mintswarm_core::mint::MintSource;
 use mintswarm_domain::hosting::RepoReadError;
 use mintswarm_domain::ids::{RepoKey, RevId};
 use mintswarm_domain::project::{AppRole, Location, ProjectRecord};
 use mintswarm_domain::vcs::{BranchName, Entry, EntryKind, Listing, RepoPath};
 use mintswarm_github::test_fixtures::responder::Responder;
+use mintswarm_github::{KeyStoreEnv, RetryPolicy, Tools};
 use mintswarm_server::setup::{
     self, DEFAULT_DOCUMENT, REFUSED, Request, SETTINGS_BRANCH, document_path, flow_scalar,
     insert_settings, proposed_location,
@@ -85,14 +91,21 @@ struct Outcome {
     stderr: String,
 }
 
-/// A temporary root with the setup file in `project/` and `--dir` at `settings/`.
+/// A repository reply for a repository that is not a fork.
+const NOT_A_FORK: &str = r#"{"name": "a", "has_issues": true}"#;
+
+/// A temporary root with the setup file in `project/`, `--dir` at `settings/` and the operator's
+/// token in `token`, and the scripted GitHub.
 struct Workspace {
     root: tempfile::TempDir,
+    server: Responder,
 }
 
 impl Workspace {
-    fn new(setup: &[u8]) -> Self {
+    async fn new(setup: &[u8]) -> Self {
         let root = temp_dir();
+        std::fs::write(root.path().join("token"), b"ghp_operatorT0ken\n")
+            .expect("cannot write the token file");
         std::fs::create_dir(root.path().join("project")).expect("cannot create project/");
         std::fs::create_dir(root.path().join("settings")).expect("cannot create settings/");
         std::fs::write(
@@ -100,7 +113,27 @@ impl Workspace {
             setup,
         )
         .expect("cannot write the setup file");
-        Self { root }
+        Self {
+            root,
+            server: Responder::start().await,
+        }
+    }
+
+    fn token_file(&self) -> PathBuf {
+        self.root.path().join("token")
+    }
+
+    /// Scripts one reply of a repository that is not a fork for each code repository the setup
+    /// file names, when it reads.
+    fn script_repositories(&self) {
+        let count = std::fs::read(self.setup())
+            .ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .and_then(|text| read_setup_trackers(&text).ok())
+            .map_or(0, |read| read.repositories.len());
+        for _ in 0..count {
+            self.server.reply(200, NOT_A_FORK);
+        }
     }
 
     fn setup(&self) -> PathBuf {
@@ -120,18 +153,40 @@ impl Workspace {
     }
 
     /// Runs the step through the library.
-    fn run(&self, definitions_on_main: bool) -> Outcome {
+    async fn run(&self, definitions_on_main: bool) -> Outcome {
         self.run_with(self.setup(), self.dir(), definitions_on_main)
+            .await
     }
 
-    fn run_with(&self, setup: PathBuf, dir: PathBuf, definitions_on_main: bool) -> Outcome {
+    async fn run_with(&self, setup: PathBuf, dir: PathBuf, definitions_on_main: bool) -> Outcome {
+        self.script_repositories();
         let request = Request {
             setup,
             dir,
             definitions_on_main,
+            token_file: self.token_file(),
         };
+        let source = MintSource {
+            api_base: self.server.base.clone(),
+            retry: RetryPolicy {
+                attempts: 1,
+                base_delay: Duration::from_millis(1),
+                max_delay: Duration::from_millis(1),
+                ..RetryPolicy::default()
+            },
+            tools: Tools::default(),
+        };
+        let home = self.root.path().to_owned();
         let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
-        let code = setup::run(&request, &mut stdout, &mut stderr);
+        let code = setup::run(
+            &request,
+            &source,
+            |_| None,
+            Ok(KeyStoreEnv::new(home)),
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
         Outcome {
             code,
             stdout: String::from_utf8(stdout).expect("UTF-8 stdout"),
@@ -141,8 +196,10 @@ impl Workspace {
 
     /// Runs the step through the built binary with `vars`.
     fn run_binary(&self, definitions_on_main: bool, vars: &[(&str, &OsString)]) -> Outcome {
+        self.script_repositories();
         let setup = self.setup();
         let dir = self.dir();
+        let token = self.token_file();
         let mut args = vec![
             "project",
             "setup",
@@ -151,6 +208,10 @@ impl Workspace {
             setup.to_str().expect("a UTF-8 path"),
             "--dir",
             dir.to_str().expect("a UTF-8 path"),
+            "--token-file",
+            token.to_str().expect("a UTF-8 path"),
+            "--github-api",
+            &self.server.base,
         ];
         if definitions_on_main {
             args.push("--definitions-on-main");
@@ -184,8 +245,8 @@ fn assert_settings(record: &ProjectRecord, repo: &str, git_ref: &str, path: &str
     assert_eq!(settings.path, path);
 }
 
-#[test]
-fn settings_branch_entry_is_added_and_every_other_line_kept() {
+#[tokio::test(flavor = "multi_thread")]
+async fn settings_branch_entry_is_added_and_every_other_line_kept() {
     let crlf = DOGFOOD.replace('\n', "\r\n");
     let unterminated = DOGFOOD
         .replace("memories: { backend: github-branch, repo: o/a, branch: mintswarm-memories }\ndecision_tracker: issues\n", "decision_tracker: issues\nmemories: { backend: github-branch, repo: o/a, branch: mintswarm-memories }\n")
@@ -199,8 +260,8 @@ fn settings_branch_entry_is_added_and_every_other_line_kept() {
         (NESTED, "\n", "    "),
     ];
     for (text, ending, indent) in cases {
-        let workspace = Workspace::new(text.as_bytes());
-        let outcome = workspace.run(false);
+        let workspace = Workspace::new(text.as_bytes()).await;
+        let outcome = workspace.run(false).await;
         assert_eq!(outcome.code, 0, "stderr {:?}", outcome.stderr);
         assert_eq!(outcome.stderr, "");
         let edited = workspace.setup_string();
@@ -223,10 +284,10 @@ fn settings_branch_entry_is_added_and_every_other_line_kept() {
     }
 }
 
-#[test]
-fn definitions_on_main_copies_the_definitions_location_on_a_work_branch() {
+#[tokio::test(flavor = "multi_thread")]
+async fn definitions_on_main_copies_the_definitions_location_on_a_work_branch() {
     let text = setup_text("repo: o/a, ref: main, path: .mintswarm", None);
-    let workspace = Workspace::new(text.as_bytes());
+    let workspace = Workspace::new(text.as_bytes()).await;
     let outcome = workspace.run_binary(true, &[]);
     assert_eq!(outcome.code, 0, "stderr {:?}", outcome.stderr);
     assert_eq!(outcome.stderr, "");
@@ -261,8 +322,8 @@ fn definitions_on_main_copies_the_definitions_location_on_a_work_branch() {
     );
 }
 
-#[test]
-fn flow_indicators_are_quoted_in_repo_and_ref() {
+#[tokio::test(flavor = "multi_thread")]
+async fn flow_indicators_are_quoted_in_repo_and_ref() {
     assert_eq!(flow_scalar("o/defs"), "o/defs");
     assert_eq!(flow_scalar("main"), "main");
     assert_eq!(flow_scalar(SETTINGS_BRANCH), SETTINGS_BRANCH);
@@ -278,8 +339,8 @@ fn flow_indicators_are_quoted_in_repo_and_ref() {
             None,
         );
         for definitions_on_main in [false, true] {
-            let workspace = Workspace::new(text.as_bytes());
-            let outcome = workspace.run(definitions_on_main);
+            let workspace = Workspace::new(text.as_bytes()).await;
+            let outcome = workspace.run(definitions_on_main).await;
             assert_eq!(outcome.code, 0, "{indicator}: stderr {:?}", outcome.stderr);
             let expected_ref = if definitions_on_main {
                 git_ref.as_str()
@@ -291,15 +352,15 @@ fn flow_indicators_are_quoted_in_repo_and_ref() {
     }
 }
 
-#[test]
-fn named_settings_location_is_kept() {
+#[tokio::test(flavor = "multi_thread")]
+async fn named_settings_location_is_kept() {
     let text = setup_text(
         "repo: o/defs, ref: main, path: .mintswarm",
         Some("{ repo: o/s,   ref: cfg, path: conf }   # kept as written"),
     );
     for definitions_on_main in [false, true] {
-        let workspace = Workspace::new(text.as_bytes());
-        let outcome = workspace.run(definitions_on_main);
+        let workspace = Workspace::new(text.as_bytes()).await;
+        let outcome = workspace.run(definitions_on_main).await;
         assert_eq!(outcome.code, 0, "stderr {:?}", outcome.stderr);
         assert_eq!(workspace.setup_bytes(), text.as_bytes());
         assert_eq!(
@@ -315,10 +376,10 @@ fn named_settings_location_is_kept() {
     }
 }
 
-#[test]
-fn default_documents_for_two_repositories() {
-    let workspace = Workspace::new(DOGFOOD.as_bytes());
-    let outcome = workspace.run(false);
+#[tokio::test(flavor = "multi_thread")]
+async fn default_documents_for_two_repositories() {
+    let workspace = Workspace::new(DOGFOOD.as_bytes()).await;
+    let outcome = workspace.run(false).await;
     assert_eq!(outcome.code, 0, "stderr {:?}", outcome.stderr);
     assert_eq!(document_path(&repo_key("a")), "repository-settings/a.yaml");
     for key in ["a", "b"] {
@@ -408,10 +469,10 @@ fn block_on<F: Future>(future: F) -> F::Output {
     }
 }
 
-#[test]
-fn the_fake_lists_the_files_under_a_directory() {
-    let workspace = Workspace::new(DOGFOOD.as_bytes());
-    assert_eq!(workspace.run(false).code, 0);
+#[tokio::test(flavor = "multi_thread")]
+async fn the_fake_lists_the_files_under_a_directory() {
+    let workspace = Workspace::new(DOGFOOD.as_bytes()).await;
+    assert_eq!(workspace.run(false).await.code, 0);
     let project = record(&workspace.setup_string());
     let mut reader = Reader::default();
     let location = Location {
@@ -441,10 +502,10 @@ fn the_fake_lists_the_files_under_a_directory() {
     assert_eq!(list(&unknown, "absent"), Err(RepoReadError::Inaccessible));
 }
 
-#[test]
-fn default_documents_load_as_repository_settings() {
-    let workspace = Workspace::new(DOGFOOD.as_bytes());
-    let outcome = workspace.run(false);
+#[tokio::test(flavor = "multi_thread")]
+async fn default_documents_load_as_repository_settings() {
+    let workspace = Workspace::new(DOGFOOD.as_bytes()).await;
+    let outcome = workspace.run(false).await;
     assert_eq!(outcome.code, 0, "stderr {:?}", outcome.stderr);
     let project = record(&workspace.setup_string());
     let mut reader = Reader::default();
@@ -493,14 +554,14 @@ fn default_documents_load_as_repository_settings() {
     }
 }
 
-#[test]
-fn existing_document_is_kept() {
-    let workspace = Workspace::new(DOGFOOD.as_bytes());
+#[tokio::test(flavor = "multi_thread")]
+async fn existing_document_is_kept() {
+    let workspace = Workspace::new(DOGFOOD.as_bytes()).await;
     let documents = workspace.dir().join("repository-settings");
     std::fs::create_dir(&documents).expect("cannot create the documents directory");
     let existing = b"not: [valid yaml\n";
     std::fs::write(documents.join("a.yaml"), existing).expect("cannot write a.yaml");
-    let outcome = workspace.run(false);
+    let outcome = workspace.run(false).await;
     assert_eq!(outcome.code, 0, "stderr {:?}", outcome.stderr);
     assert_eq!(
         std::fs::read(documents.join("a.yaml")).expect("a.yaml"),
@@ -518,13 +579,13 @@ fn existing_document_is_kept() {
         DEFAULT_DOCUMENT
     );
 
-    let workspace = Workspace::new(DOGFOOD.as_bytes());
+    let workspace = Workspace::new(DOGFOOD.as_bytes()).await;
     let documents = workspace.dir().join("repository-settings");
     std::fs::create_dir(&documents).expect("cannot create the documents directory");
     let target = workspace.root.path().join("target.yaml");
     std::fs::write(&target, b"target\n").expect("cannot write the target");
     symlink(&target, documents.join("a.yaml")).expect("cannot link a.yaml");
-    let outcome = workspace.run(false);
+    let outcome = workspace.run(false).await;
     assert_eq!(outcome.code, 0, "stderr {:?}", outcome.stderr);
     assert_eq!(std::fs::read(&target).expect("the target"), b"target\n");
     assert!(
@@ -555,15 +616,15 @@ fn snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn writes_only_the_setup_file_and_dir_and_sends_no_request() {
-    let server = Responder::start().await;
-    let workspace = Workspace::new(DOGFOOD.as_bytes());
+async fn writes_only_the_setup_file_and_dir_and_sends_only_repository_reads() {
+    let proxy = Responder::start().await;
+    let workspace = Workspace::new(DOGFOOD.as_bytes()).await;
     let sibling = workspace.root.path().join("sibling");
     std::fs::create_dir(&sibling).expect("cannot create the sibling");
     std::fs::write(sibling.join("file.txt"), b"untouched\n").expect("cannot write the sibling");
     let before = snapshot(workspace.root.path());
 
-    let base = OsString::from(&server.base);
+    let base = OsString::from(&proxy.base);
     let names = [
         "HTTPS_PROXY",
         "HTTP_PROXY",
@@ -572,7 +633,10 @@ async fn writes_only_the_setup_file_and_dir_and_sends_no_request() {
         "http_proxy",
         "all_proxy",
     ];
-    let vars: Vec<(&str, &OsString)> = names.iter().map(|name| (*name, &base)).collect();
+    // Every host but the API's, 127.0.0.1, would go through the proxy.
+    let direct = OsString::from("127.0.0.1");
+    let mut vars: Vec<(&str, &OsString)> = names.iter().map(|name| (*name, &base)).collect();
+    vars.extend([("NO_PROXY", &direct), ("no_proxy", &direct)]);
     let outcome = workspace.run_binary(false, &vars);
     assert_eq!(outcome.code, 0, "stderr {:?}", outcome.stderr);
     assert_eq!(outcome.stderr, "");
@@ -601,11 +665,43 @@ async fn writes_only_the_setup_file_and_dir_and_sends_no_request() {
         );
         assert!(!line.contains("work branch"), "advice in {line:?}");
     }
-    assert!(server.requests().is_empty());
+    // One GET of each code repository, in file order, and nothing through a proxy.
+    let requests: Vec<(String, String)> = workspace
+        .server
+        .requests()
+        .into_iter()
+        .map(|request| (request.method, request.path))
+        .collect();
+    assert_eq!(
+        requests,
+        [
+            ("GET".to_owned(), "/repos/o/a".to_owned()),
+            ("GET".to_owned(), "/repos/o/b".to_owned()),
+        ]
+    );
+    assert!(proxy.requests().is_empty());
 }
 
-#[test]
-fn refusals_write_nothing() {
+#[tokio::test(flavor = "multi_thread")]
+async fn a_token_file_that_cannot_be_read_refuses_before_any_request() {
+    let workspace = Workspace::new(DOGFOOD.as_bytes()).await;
+    std::fs::remove_file(workspace.token_file()).expect("cannot remove the token file");
+    let outcome = workspace.run(false).await;
+    assert_eq!(outcome.code, REFUSED, "stdout {:?}", outcome.stdout);
+    assert_eq!(outcome.stdout, "");
+    assert!(
+        outcome
+            .stderr
+            .starts_with("mintswarm-server project setup settings: cannot read the token file "),
+        "{:?}",
+        outcome.stderr
+    );
+    assert_eq!(workspace.setup_bytes(), DOGFOOD.as_bytes());
+    assert!(workspace.server.requests().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn refusals_write_nothing() {
     let flow = DOGFOOD.replace(
         "locations:\n  definitions: { repo: o/defs, ref: main,   path: .mintswarm }   # where definitions live\n",
         "locations: { definitions: { repo: o/defs, ref: main, path: .mintswarm } }\n",
@@ -644,29 +740,31 @@ fn refusals_write_nothing() {
         ),
         ("a setup file that is not UTF-8", not_utf8),
     ] {
-        let workspace = Workspace::new(&setup);
-        let outcome = workspace.run(false);
+        let workspace = Workspace::new(&setup).await;
+        let outcome = workspace.run(false).await;
         check(&workspace, &setup, outcome, what);
     }
 
-    let workspace = Workspace::new(DOGFOOD.as_bytes());
+    let workspace = Workspace::new(DOGFOOD.as_bytes()).await;
     let missing = workspace.root.path().join("missing");
-    let outcome = workspace.run_with(workspace.setup(), missing.clone(), false);
+    let outcome = workspace
+        .run_with(workspace.setup(), missing.clone(), false)
+        .await;
     check(&workspace, DOGFOOD.as_bytes(), outcome, "a missing --dir");
     assert!(!missing.exists());
 
-    let workspace = Workspace::new(DOGFOOD.as_bytes());
+    let workspace = Workspace::new(DOGFOOD.as_bytes()).await;
     let file = workspace.root.path().join("file");
     std::fs::write(&file, b"").expect("cannot write the file");
-    let outcome = workspace.run_with(workspace.setup(), file, false);
+    let outcome = workspace.run_with(workspace.setup(), file, false).await;
     check(&workspace, DOGFOOD.as_bytes(), outcome, "a file as --dir");
 
-    let workspace = Workspace::new(DOGFOOD.as_bytes());
+    let workspace = Workspace::new(DOGFOOD.as_bytes()).await;
     let elsewhere = workspace.root.path().join("elsewhere");
     std::fs::create_dir(&elsewhere).expect("cannot create elsewhere");
     symlink(&elsewhere, workspace.dir().join("repository-settings"))
         .expect("cannot link repository-settings");
-    let outcome = workspace.run(false);
+    let outcome = workspace.run(false).await;
     check(
         &workspace,
         DOGFOOD.as_bytes(),
@@ -679,7 +777,7 @@ fn refusals_write_nothing() {
 #[test]
 fn insertion_refuses_what_it_cannot_place() {
     let draft = load_project_setup(DOGFOOD).expect("the setup loads");
-    let location = proposed_location(&draft, false);
+    let location = proposed_location(&draft, false, None);
     assert_eq!(location.git_ref, BranchName(SETTINGS_BRANCH.to_owned()));
     assert_eq!(location.path, "");
     assert_eq!(location.repository, "o/defs");

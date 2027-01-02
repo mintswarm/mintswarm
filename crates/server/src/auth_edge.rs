@@ -11,13 +11,17 @@
 //!   identity and sets no session cookie: it only clears the pre-session cookie. So does a
 //!   `purpose=fresh_sign_in` flow's, which opens the signed-in session's admin window and keeps
 //!   its session cookie.
-//! - `GET /auth/oidc/start?return_to=&provider=` starts an oidc provider's browser sign-in: `302`
-//!   to the issuer's authorise URL, setting the pre-session cookie. It takes only the `login`
-//!   purpose.
+//! - `GET /auth/oidc/start?return_to=&provider=&purpose=` starts an oidc provider's browser
+//!   sign-in: `302` to the issuer's authorise URL, setting the pre-session cookie. It takes the
+//!   `login` purpose and, for the session cookie's session through its own oidc provider, the
+//!   `fresh_sign_in` purpose, whose authorise URL asks the issuer for a new login.
 //! - `GET /auth/oidc/callback` completes the issuer's redirect as `/auth/github/callback` completes
 //!   GitHub's: the same pre-session cookie check, which both callbacks share, then the session
-//!   cookie and a `302` to the stored `return_to`. A pre-session sent to the callback of another
-//!   kind's route, or one a loopback login holds, is refused and stays unused.
+//!   cookie and a `302` to the stored `return_to`. A `purpose=fresh_sign_in` flow's callback
+//!   opens the signed-in session's admin window, when the ID token's `auth_time` shows a new
+//!   login, and sets no session cookie: it only clears the pre-session cookie, keeping the
+//!   session cookie. A pre-session sent to the callback of another kind's route, or one a
+//!   loopback login holds, is refused and stays unused.
 //! - `POST /auth/github/device/poll` polls the web device fallback: `{"state":"pending",…}` with
 //!   the user code, or `{"state":"signed_in"}`, setting the session cookie.
 //! - `POST /auth/logout` revokes the session cookie's session and clears the cookie.
@@ -288,12 +292,20 @@ async fn oidc_callback(
         })
         .await;
     match signed {
-        Ok(signed) => {
+        Ok(CallbackOutcome::SignedIn(signed)) => {
             let mut response = match redirect(&signed.location) {
                 Ok(response) => response,
                 Err(refused) => return refusal(&refused),
             };
             signed_in(&mut response, &edge.names, &signed);
+            response
+        }
+        Ok(CallbackOutcome::Linked { location } | CallbackOutcome::WindowOpened { location }) => {
+            let mut response = match redirect(&location) {
+                Ok(response) => response,
+                Err(refused) => return refusal(&refused),
+            };
+            set_cookie(&mut response, &cleared(edge.names.pre_session));
             response
         }
         Err(refused) => refusal(&refused),

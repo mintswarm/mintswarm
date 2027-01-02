@@ -10,6 +10,7 @@ use tokio_postgres::NoTls;
 use super::{ApplyError, apply_within};
 use crate::limited::{AnswerLimit, Unanswered};
 use crate::migrations::{LEDGER_SCHEMA, LEDGER_TABLE};
+use crate::testing::merge_reads::unscripted_floors;
 use crate::testing::pg;
 use crate::testing::pg::silent::{GREETING, Last, Relay, bounded, silent_server};
 
@@ -37,7 +38,13 @@ async fn a_run_against_a_server_that_does_not_answer_ends_within_the_limit() {
         let server = silent_server(greeting).await;
         bounded(async {
             let started = Instant::now();
-            let run = apply_within(server.config(), &[ARMED], AnswerLimit::new(LIMIT)).await;
+            let run = apply_within(
+                server.config(),
+                &[ARMED],
+                AnswerLimit::new(LIMIT),
+                &unscripted_floors(),
+            )
+            .await;
             assert!(
                 matches!(
                     run,
@@ -62,7 +69,7 @@ async fn an_unanswered_ledger_insert_in_a_file_stops_the_run() {
     let relay = Relay::start(db.config(), "armed_file", LEDGER_INSERT, Last::Passed).await;
     bounded(async {
         let limit = AnswerLimit::new(Duration::from_secs(30)).with_silence(relay.silence());
-        let run = apply_within(relay.config(), &[ARMED], limit).await;
+        let run = apply_within(relay.config(), &[ARMED], limit, &unscripted_floors()).await;
         let Err(ApplyError::Unanswered {
             file: Some(file),
             source,
@@ -88,7 +95,7 @@ async fn an_unanswered_commit_or_ledger_insert_outside_a_transaction_is_an_unkno
         let relay = Relay::start(db.config(), arming, trigger, Last::Passed).await;
         bounded(async {
             let limit = AnswerLimit::new(Duration::from_secs(30)).with_silence(relay.silence());
-            let run = apply_within(relay.config(), &[file], limit).await;
+            let run = apply_within(relay.config(), &[file], limit, &unscripted_floors()).await;
             let Err(ApplyError::OutcomeUnknown {
                 file: named,
                 source,
@@ -122,6 +129,7 @@ async fn a_file_that_runs_longer_than_the_limit_is_applied() {
         db.config(),
         tree,
         AnswerLimit::new(Duration::from_millis(200)),
+        &unscripted_floors(),
     ))
     .await
     .expect("both files are applied");

@@ -498,9 +498,12 @@ async fn load_app_keys(db: &pg::TestDatabase) {
     use mintswarm_core::ext::{PgSecretStore, PgTx, SecretStore};
     use mintswarm_domain::auth::SecretRef;
 
-    mintswarm_core::plane::migrate(db.config())
-        .await
-        .expect("the test database is migrated");
+    mintswarm_core::plane::migrate(
+        db.config(),
+        &mintswarm_core::testing::merge_reads::unscripted_floors(),
+    )
+    .await
+    .expect("the test database is migrated");
     let settings = SecretStoreSettings {
         key: KeySource::Given(Secret::new(SECRET_STORE_KEY)),
     };

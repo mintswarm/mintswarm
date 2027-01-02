@@ -9,15 +9,29 @@
 //!   [`AuthError::BadRequest`]; the provider mints `state`, a PKCE verifier and a nonce, sweeps
 //!   the used and expired pre-sessions and stores a `login` pre-session keyed by the SHA-256 of
 //!   `state`, with that `redirect_uri`, in one transaction, and answers the authorise URL.
+//! - **Begin a fresh sign-in.** The same two flows serve `BeginFreshSignIn` on a session of
+//!   this provider, each asking the issuer for a new login (`prompt=login`, `max_age=0`).
+//!   [`OidcProvider::begin_fresh_device`] starts the device grant and stores its device login
+//!   under the hash of a handle the service pairs with a `fresh_sign_in` pre-session, as the
+//!   github provider's device link does. [`OidcProvider::begin_fresh_loopback`] checks the
+//!   `loopback_redirect_uri` as `begin` does and stores a `fresh_sign_in` pre-session bound to
+//!   the calling session, keyed by the SHA-256 of `state`, with the verifier, the nonce and that
+//!   `redirect_uri`, and answers the authorise URL.
 //! - **Complete.** `complete` takes the loopback redirect's `code` and `state`. It uses the
 //!   pre-session of the hash of `state`, which must be unused, unexpired, this provider's, a
 //!   `login` one with a `redirect_uri`, and whose `state` matches in constant time; any refusal
 //!   is [`AuthError::WrongCredentials`] and changes nothing. Once the pre-session is committed
 //!   as used, the code is exchanged with the stored verifier and `redirect_uri`, the ID token is
 //!   checked with the stored nonce, and the claim rule admits.
+//! - **Complete a fresh sign-in.** [`OidcProvider::take_fresh_loopback`] runs the same steps on
+//!   a `fresh_sign_in` pre-session of this provider bound to the calling session, so a login
+//!   pre-session never completes a fresh sign-in, nor a fresh sign-in's a login. It gives the
+//!   checked ID token's claims and the pre-session's creation time, and applies no claim rule:
+//!   the fresh sign-in's core (`auth_service/fresh_sign_in.rs`) checks the claims.
 //! - **Poll.** [`OidcProvider::poll`] polls the token endpoint's device-code grant at most once
 //!   per call over the shared device-login bookkeeping, checks the ID token without a nonce, and
-//!   applies the claim rule.
+//!   applies the claim rule. [`OidcProvider::poll_claims`] is the same poll without the claim
+//!   rule, giving the checked claims, for a device fresh sign-in.
 //! - **The subject.** `<iss>#<sub>`, displayed as `name`, else `preferred_username`, else
 //!   `email`, else `sub`. It has no expiry of its own, and no GitHub facts: an oidc login never
 //!   writes a GitHub link.
@@ -37,7 +51,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use deadpool_postgres::Pool;
 use mintswarm_config::{ClaimRule, OidcSettings};
 use mintswarm_domain::auth::{ClientKindName, PreSession, PreSessionPurpose, SecretRef, TokenHash};
-use mintswarm_domain::ids::ProviderId;
+use mintswarm_domain::ids::{ProviderId, SessionId};
 use mintswarm_proto::auth::v1::complete_login_request::Credentials;
 use mintswarm_proto::auth::v1::{
     BeginLoginRequest, ClientKind, CompleteLoginRequest, DeviceChallenge, Redirect,
@@ -48,6 +62,7 @@ use mintswarm_proto::prost_types;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
+pub(crate) use issuer::LEEWAY;
 pub use issuer::{
     ClientSecret, DeviceAnswer, DeviceGrant, Issuer, IssuerHttp, IssuerHttpError, Metadata,
 };
@@ -184,6 +199,20 @@ pub enum OidcPoll {
     },
 }
 
+/// What one poll of an oidc device login found, before any claim rule.
+#[derive(Debug)]
+pub(crate) enum OidcClaimsPoll {
+    /// The person has not authorised yet; poll again after the interval.
+    Pending,
+    /// The issuer granted: the checked ID token's claims, and the device login's handle hash.
+    Granted {
+        /// The checked ID token's claims.
+        claims: Map<String, Value>,
+        /// The device login's handle hash.
+        handle_hash: TokenHash,
+    },
+}
+
 impl OidcProvider {
     /// The oidc provider `id` set by `settings`, reaching its issuer through `login`, keeping
     /// its flows on `pool` and reading time from `clock`. `None` when `settings` names a client
@@ -248,17 +277,57 @@ impl OidcProvider {
                 AuthError::Refused("the device grant serves cli and console_mcp only".to_owned())
             })?;
         let handle = self.mint()?;
+        let host = Some(request.host.clone()).filter(|host| !host.is_empty());
+        let challenge = self
+            .start_device_login(&handle, client_kind, host, false)
+            .await?;
+        Ok(begin_login_response::Start::Device(challenge))
+    }
+
+    /// Starts the device grant of a fresh sign-in with `handle`, which the service pairs with a
+    /// `fresh_sign_in` pre-session, as the device login's handle, for the calling session's
+    /// `client_kind` and `host`, asking the issuer for a new login. The challenge carries no
+    /// description.
+    ///
+    /// # Errors
+    ///
+    /// [`AuthError::Misconfigured`] when the issuer offers no device grant or refuses the
+    /// plane's client, and [`AuthError::Unavailable`] when the issuer or the database fails.
+    pub(crate) async fn begin_fresh_device(
+        &self,
+        handle: &str,
+        client_kind: ClientKind,
+        host: Option<String>,
+    ) -> Result<DeviceChallenge, AuthError> {
+        let challenge = self
+            .start_device_login(handle, client_kind, host, true)
+            .await?;
+        Ok(DeviceChallenge {
+            description: String::new(),
+            ..challenge
+        })
+    }
+
+    /// Sweeps the expired device logins, starts the issuer's device grant, asking for a new
+    /// login when `fresh`, and stores its device login under the hash of `handle`, for
+    /// `client_kind` and `host`; gives the challenge to show.
+    async fn start_device_login(
+        &self,
+        handle: &str,
+        client_kind: ClientKind,
+        host: Option<String>,
+        fresh: bool,
+    ) -> Result<DeviceChallenge, AuthError> {
         let now = self.now();
         self.devices.sweep(now).await?;
-        let grant = self.issuer.start_device().await?;
+        let grant = self.issuer.start_device(fresh).await?;
         let handle_hash = TokenHash::of(handle.as_bytes());
         let (sealed_code, nonce) = self
             .devices
-            .seal(&handle, &handle_hash, &grant.device_code)
+            .seal(handle, &handle_hash, &grant.device_code)
             .ok_or_else(|| {
                 AuthError::Unavailable("the device code could not be sealed".to_owned())
             })?;
-        let host = Some(request.host.clone()).filter(|host| !host.is_empty());
         let expires_at = now + grant.expires_in;
         let stored = DeviceLogin {
             handle_hash,
@@ -274,14 +343,16 @@ impl OidcProvider {
             shown: None,
         };
         self.devices.insert(&stored).await?;
-        Ok(begin_login_response::Start::Device(DeviceChallenge {
+        Ok(DeviceChallenge {
             user_code: grant.user_code,
             verification_url: grant.verification_uri,
             interval: Some(prost_types::Duration::try_from(grant.interval).unwrap_or_default()),
             expires_at: Some(prost_types::Timestamp::from(expires_at)),
-            handle: Some(Secret { value: handle }),
+            handle: Some(Secret {
+                value: handle.to_owned(),
+            }),
             description: request_description(client_kind, host.as_deref().unwrap_or_default(), now),
-        }))
+        })
     }
 
     /// Starts the loopback redirect of `request`.
@@ -294,23 +365,62 @@ impl OidcProvider {
                 "the issuer offers no device grant, so the login needs a loopback_redirect_uri of the form http://127.0.0.1:<port>/<path>".to_owned(),
             )
         })?;
+        let url = self.start_loopback(redirect_uri, None).await?;
+        Ok(begin_login_response::Start::Redirect(Redirect { url }))
+    }
+
+    /// Starts the loopback redirect of a fresh sign-in of `session` returning to
+    /// `redirect_uri`, asking the issuer for a new login: the authorise URL.
+    ///
+    /// # Errors
+    ///
+    /// [`AuthError::BadRequest`] when `redirect_uri` is not `http://127.0.0.1:<port>/<path>`,
+    /// what the issuer client gives, and [`AuthError::Unavailable`] when the database fails.
+    pub(crate) async fn begin_fresh_loopback(
+        &self,
+        session: &SessionId,
+        redirect_uri: &str,
+    ) -> Result<Redirect, AuthError> {
+        let redirect_uri = loopback_uri(redirect_uri).ok_or_else(|| {
+            AuthError::BadRequest(
+                "the issuer offers no device grant, so the fresh sign-in needs a loopback_redirect_uri of the form http://127.0.0.1:<port>/<path>".to_owned(),
+            )
+        })?;
+        let url = self.start_loopback(redirect_uri, Some(session)).await?;
+        Ok(Redirect { url })
+    }
+
+    /// Mints `state`, a verifier and a nonce, sweeps the used and expired pre-sessions and
+    /// stores the pre-session of a loopback redirect to `redirect_uri` in one transaction: a
+    /// `login` one without `session`, and a `fresh_sign_in` one bound to `session`, whose
+    /// authorise URL asks for a new login. Gives the authorise URL.
+    async fn start_loopback(
+        &self,
+        redirect_uri: &str,
+        session: Option<&SessionId>,
+    ) -> Result<String, AuthError> {
         let state = self.mint()?;
         let verifier = self.mint()?;
         let nonce = self.mint()?;
+        let fresh = session.is_some();
         let url = self
             .issuer
-            .authorise_url(redirect_uri, &state, &nonce, &challenge(&verifier))
+            .authorise_url(redirect_uri, &state, &nonce, &challenge(&verifier), fresh)
             .await?;
         let now = self.now();
         let pre_session = PreSession {
             cookie_hash: TokenHash::of(state.as_bytes()),
             provider: self.id.clone(),
-            purpose: PreSessionPurpose::Login,
+            purpose: if fresh {
+                PreSessionPurpose::FreshSignIn
+            } else {
+                PreSessionPurpose::Login
+            },
             state: Some(state),
             pkce_verifier: Some(verifier),
             nonce: Some(nonce),
             return_to: None,
-            session: None,
+            session: session.cloned(),
             created_at: now,
             used_at: None,
             redirect_uri: Some(redirect_uri.to_owned()),
@@ -327,19 +437,21 @@ impl OidcProvider {
             return Err(AuthError::Unavailable(DATABASE_FAILED.to_owned()));
         }
         tx.commit().await.map_err(unavailable)?;
-        Ok(begin_login_response::Start::Redirect(Redirect { url }))
+        Ok(url)
     }
 
-    /// The authorise URL of a browser's code flow returning to `redirect_uri`.
+    /// The authorise URL of a browser's code flow returning to `redirect_uri`; a fresh sign-in's
+    /// (`fresh`) asks the issuer for a new login.
     pub(super) async fn authorise_url(
         &self,
         redirect_uri: &str,
         state: &str,
         nonce: &str,
         verifier: &str,
+        fresh: bool,
     ) -> Result<String, AuthError> {
         self.issuer
-            .authorise_url(redirect_uri, state, nonce, &challenge(verifier))
+            .authorise_url(redirect_uri, state, nonce, &challenge(verifier), fresh)
             .await
     }
 
@@ -357,15 +469,33 @@ impl OidcProvider {
         redirect_uri: &str,
         nonce: &str,
     ) -> Result<VerifiedSubject, AuthError> {
+        let claims = self
+            .redeem_claims(code, verifier, redirect_uri, nonce)
+            .await?;
+        self.admit(&claims)
+    }
+
+    /// Redeems the authorisation `code` of a code flow as [`OidcProvider::redeem`] does, giving
+    /// the checked ID token's claims without applying the claim rule.
+    ///
+    /// # Errors
+    ///
+    /// [`AuthError::WrongCredentials`] for a refused code or ID token, and what the issuer
+    /// client gives otherwise.
+    pub(super) async fn redeem_claims(
+        &self,
+        code: &str,
+        verifier: &str,
+        redirect_uri: &str,
+        nonce: &str,
+    ) -> Result<Map<String, Value>, AuthError> {
         let id_token = self
             .issuer
             .exchange_code(code, verifier, redirect_uri)
             .await?;
-        let claims = self
-            .issuer
+        self.issuer
             .verify_id_token(&id_token, Some(nonce), self.now())
-            .await?;
-        self.admit(&claims)
+            .await
     }
 
     /// The subject of the checked ID token `claims`, once the claim rule admits them.
@@ -373,13 +503,8 @@ impl OidcProvider {
         if !self.claim_rule().admits(claims) {
             return Err(AuthError::Refused(NOT_ADMITTED.to_owned()));
         }
-        let text = |key: &str| {
-            claims
-                .get(key)
-                .and_then(Value::as_str)
-                .filter(|text| !text.is_empty())
-        };
-        let (Some(iss), Some(sub)) = (text("iss"), text("sub")) else {
+        let text = |key: &str| claim_text(claims, key);
+        let (Some(subject), Some(sub)) = (subject_of(claims), text("sub")) else {
             return Err(AuthError::WrongCredentials);
         };
         let display_name = text("name")
@@ -387,7 +512,7 @@ impl OidcProvider {
             .or_else(|| text("email"))
             .unwrap_or(sub);
         Ok(VerifiedSubject {
-            subject: format!("{iss}#{sub}"),
+            subject,
             display_name: display_name.to_owned(),
             expires_at: None,
         })
@@ -399,9 +524,64 @@ impl OidcProvider {
         code: &str,
         state: &str,
     ) -> Result<VerifiedSubject, AuthError> {
+        let taken = self.take_loopback(code, state, None).await?;
+        let (Some(verifier), Some(nonce), Some(redirect_uri)) = (
+            taken.pkce_verifier.as_deref(),
+            taken.nonce.as_deref(),
+            taken.redirect_uri.as_deref(),
+        ) else {
+            return Err(AuthError::WrongCredentials);
+        };
+        self.redeem(code, verifier, redirect_uri, nonce).await
+    }
+
+    /// Completes the loopback redirect of a fresh sign-in of `session` with `code` and `state`,
+    /// as the module docs say: the checked ID token's claims and the pre-session's creation time.
+    ///
+    /// # Errors
+    ///
+    /// [`AuthError::WrongCredentials`] for a pre-session that is not a live `fresh_sign_in` one
+    /// of this provider and `session` with a `redirect_uri` and that `state`, changing nothing,
+    /// or for a refused code or ID token; what the issuer client gives otherwise, and
+    /// [`AuthError::Unavailable`] when the database fails.
+    pub(crate) async fn take_fresh_loopback(
+        &self,
+        session: &SessionId,
+        code: &str,
+        state: &str,
+    ) -> Result<(Map<String, Value>, SystemTime), AuthError> {
+        let taken = self.take_loopback(code, state, Some(session)).await?;
+        let (Some(verifier), Some(nonce), Some(redirect_uri)) = (
+            taken.pkce_verifier.as_deref(),
+            taken.nonce.as_deref(),
+            taken.redirect_uri.as_deref(),
+        ) else {
+            return Err(AuthError::WrongCredentials);
+        };
+        let claims = self
+            .redeem_claims(code, verifier, redirect_uri, nonce)
+            .await?;
+        Ok((claims, taken.created_at))
+    }
+
+    /// Takes the loopback pre-session of `state`, committed as used: a `login` one without
+    /// `session`, and a `fresh_sign_in` one bound to `session` with it. It must be unused,
+    /// unexpired, this provider's, with a `redirect_uri`, and its `state` must match in
+    /// constant time; any refusal is [`AuthError::WrongCredentials`] and changes nothing.
+    async fn take_loopback(
+        &self,
+        code: &str,
+        state: &str,
+        session: Option<&SessionId>,
+    ) -> Result<PreSession, AuthError> {
         if code.is_empty() || state.is_empty() {
             return Err(AuthError::WrongCredentials);
         }
+        let purpose = if session.is_some() {
+            PreSessionPurpose::FreshSignIn
+        } else {
+            PreSessionPurpose::Login
+        };
         let hash = TokenHash::of(state.as_bytes());
         let now = self.now();
         let unavailable = |_| AuthError::Unavailable(DATABASE_FAILED.to_owned());
@@ -409,7 +589,8 @@ impl OidcProvider {
         let taken = match pre_sessions::consume(&tx, &hash, now).await {
             Ok(Consumed::Taken(taken))
                 if taken.provider == self.id
-                    && taken.purpose == PreSessionPurpose::Login
+                    && taken.purpose == purpose
+                    && taken.session.as_ref() == session
                     && taken.redirect_uri.is_some()
                     && taken
                         .state
@@ -429,14 +610,7 @@ impl OidcProvider {
         };
         // From here the pre-session is spent, whatever happens next.
         tx.commit().await.map_err(unavailable)?;
-        let (Some(verifier), Some(nonce), Some(redirect_uri)) = (
-            taken.pkce_verifier.as_deref(),
-            taken.nonce.as_deref(),
-            taken.redirect_uri.as_deref(),
-        ) else {
-            return Err(AuthError::WrongCredentials);
-        };
-        self.redeem(code, verifier, redirect_uri, nonce).await
+        Ok(taken)
     }
 
     /// Polls the device login `stored`, whose handle is `handle`, at most once against the
@@ -454,13 +628,44 @@ impl OidcProvider {
         stored: &DeviceLogin,
         handle: &str,
     ) -> Result<OidcPoll, DevicePollError> {
+        let (claims, handle_hash) = match self.poll_claims(stored, handle).await? {
+            OidcClaimsPoll::Pending => return Ok(OidcPoll::Pending),
+            OidcClaimsPoll::Granted {
+                claims,
+                handle_hash,
+            } => (claims, handle_hash),
+        };
+        match self.admit(&claims) {
+            Ok(subject) => Ok(OidcPoll::Granted {
+                subject,
+                handle_hash,
+            }),
+            Err(error) => {
+                self.devices.forget(&handle_hash).await;
+                Err(DevicePollError::Login(error))
+            }
+        }
+    }
+
+    /// Polls the device login `stored`, whose handle is `handle`, as [`OidcProvider::poll`]
+    /// does, giving the checked ID token's claims once the issuer grants, without applying the
+    /// claim rule. A refused ID token deletes the device login.
+    ///
+    /// # Errors
+    ///
+    /// As [`OidcProvider::poll`], but for the claim rule.
+    pub(crate) async fn poll_claims(
+        &self,
+        stored: &DeviceLogin,
+        handle: &str,
+    ) -> Result<OidcClaimsPoll, DevicePollError> {
         let now = self.now();
         if now >= stored.expires_at {
             self.devices.forget(&stored.handle_hash).await;
             return Err(DevicePollError::NotFound);
         }
         let Some(claimed) = self.devices.claim(&stored.handle_hash, now).await? else {
-            return Ok(OidcPoll::Pending);
+            return Ok(OidcClaimsPoll::Pending);
         };
         let Some(code) = unseal(handle, &claimed) else {
             self.devices.forget(&claimed.handle_hash).await;
@@ -469,10 +674,10 @@ impl OidcProvider {
         let answered = self.issuer.poll_device(&code, claimed.interval).await;
         drop(code);
         let id_token = match answered {
-            Ok(DeviceAnswer::Pending) => return Ok(OidcPoll::Pending),
+            Ok(DeviceAnswer::Pending) => return Ok(OidcClaimsPoll::Pending),
             Ok(DeviceAnswer::SlowDown(interval)) => {
                 self.devices.next_poll(&claimed, now, interval).await?;
-                return Ok(OidcPoll::Pending);
+                return Ok(OidcClaimsPoll::Pending);
             }
             Ok(DeviceAnswer::Granted(id_token)) => id_token,
             Ok(DeviceAnswer::Denied) => {
@@ -498,19 +703,17 @@ impl OidcProvider {
                 AFTER_GRANT.to_owned(),
             )));
         }
-        let admitted = match self.issuer.verify_id_token(&id_token, None, now).await {
-            Ok(claims) => self.admit(&claims),
-            Err(AuthError::Unavailable(_)) => Err(AuthError::Unavailable(AFTER_GRANT.to_owned())),
-            Err(error) => Err(error),
-        };
-        match admitted {
-            Ok(subject) => Ok(OidcPoll::Granted {
-                subject,
+        match self.issuer.verify_id_token(&id_token, None, now).await {
+            Ok(claims) => Ok(OidcClaimsPoll::Granted {
+                claims,
                 handle_hash: claimed.handle_hash,
             }),
             Err(error) => {
                 self.devices.forget(&claimed.handle_hash).await;
-                Err(DevicePollError::Login(error))
+                Err(DevicePollError::Login(match error {
+                    AuthError::Unavailable(_) => AuthError::Unavailable(AFTER_GRANT.to_owned()),
+                    other => other,
+                }))
             }
         }
     }
@@ -554,6 +757,23 @@ impl AuthProvider for OidcProvider {
             )),
         }
     }
+}
+
+/// The non-empty text claim `key` of `claims`.
+fn claim_text<'a>(claims: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
+    claims
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+}
+
+/// The subject a binding of checked ID token `claims` is keyed on, `<iss>#<sub>`; `None` without
+/// both.
+pub(crate) fn subject_of(claims: &Map<String, Value>) -> Option<String> {
+    let (Some(iss), Some(sub)) = (claim_text(claims, "iss"), claim_text(claims, "sub")) else {
+        return None;
+    };
+    Some(format!("{iss}#{sub}"))
 }
 
 /// The S256 PKCE challenge of `verifier`.

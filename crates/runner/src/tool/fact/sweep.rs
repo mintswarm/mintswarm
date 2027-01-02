@@ -56,6 +56,9 @@
 //! stderr, for wrong arguments, a journal that cannot be resolved, read or written, a config that
 //! cannot be read, no config at `--base`, a worktree list that cannot be read and a missing
 //! transcript root.
+//!
+//! [`super::backfill`], the fact backfill, reuses the discovery, labelling, journal index,
+//! tracker reads and span building here.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsString;
@@ -66,10 +69,13 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use mintswarm_config::RepoConfig;
+use mintswarm_domain::facts::catalogue::ProvenanceKind;
 use mintswarm_domain::facts::catalogue::Stage;
-use mintswarm_domain::facts::{Fact, Item, LogFact, kinds};
+use mintswarm_domain::facts::ids::FactId;
+use mintswarm_domain::facts::{Fact, Item, LogFact, SpanFact, kinds};
 use mintswarm_domain::time::days_from_civil;
 use mintswarm_proto::otlp::{self, Origin};
+use mintswarm_proto::runner::v1::StageResult;
 use mintswarm_rules::activity::Rules;
 use mintswarm_rules::exit::{Outcome, Unusable};
 use mintswarm_rules::output::harvest::{Harvest, harvest, parse_timestamp};
@@ -91,6 +97,9 @@ pub const USAGE: &str = "usage: mintswarm-runner tool fact --worktree DIR sweep 
 /// to be swept: 60 minutes.
 pub const QUIET_NANOS: u64 = 60 * 60 * 1_000_000_000;
 
+/// The prefix of the sweep's lines.
+const PREFIX: &str = "fact sweep";
+
 /// The tools a session dispatches a subagent with.
 const DISPATCH_TOOLS: [&str; 2] = ["Agent", "Task"];
 
@@ -107,36 +116,41 @@ pub fn sweep(
     stderr: &mut impl Write,
 ) -> Outcome {
     let result = run(argv, context, tracker, origin, &clock, stderr);
-    super::finish("fact sweep", result, stdout, stderr)
+    super::finish(PREFIX, result, stdout, stderr)
 }
 
 /// What the journal already holds.
 #[derive(Default)]
-struct Index {
+pub(super) struct Index {
     /// Per run id, the started record `tool fact end` would take.
-    started: HashMap<String, LogFact<kinds::StageRunStarted>>,
+    pub(super) started: HashMap<String, LogFact<kinds::StageRunStarted>>,
     /// The run ids with a `stage_run` span.
-    ended: BTreeSet<String>,
+    pub(super) ended: BTreeSet<String>,
+    /// Per run id, the `stage_run` span the ledger fold would keep: a live copy over a
+    /// reconstructed one, otherwise the later write.
+    pub(super) runs: HashMap<String, SpanFact<kinds::StageRun>>,
+    /// Per fact id, the `confidence_scored` the ledger fold would keep, by the same rule.
+    pub(super) scores: HashMap<FactId, LogFact<kinds::ConfidenceScored>>,
 }
 
 /// One run to write.
-struct Candidate {
-    id: String,
-    harvest: Harvest,
-    meta: Meta,
-    started: Option<LogFact<kinds::StageRunStarted>>,
+pub(super) struct Candidate {
+    pub(super) id: String,
+    pub(super) harvest: Harvest,
+    pub(super) meta: Meta,
+    pub(super) started: Option<LogFact<kinds::StageRunStarted>>,
     /// The issue and label of a run without a started record.
-    labelled: Option<(u64, Label)>,
+    pub(super) labelled: Option<(u64, Label)>,
 }
 
 /// One transcript found under the root.
-struct Transcript {
-    id: String,
-    path: PathBuf,
+pub(super) struct Transcript {
+    pub(super) id: String,
+    pub(super) path: PathBuf,
     /// The project directory's name.
-    project: String,
+    pub(super) project: String,
     /// The parent session's transcript.
-    session: PathBuf,
+    pub(super) session: PathBuf,
 }
 
 fn run(
@@ -150,7 +164,10 @@ fn run(
     let flags = Flags::parse(argv, &["--repo", "--base"], &["--since"], &[], USAGE)?;
     let (owner, repo) =
         split_repo(flags.required("--repo")).map_err(|e| Unusable::new(format!("{e}; {USAGE}")))?;
-    let since = flags.get("--since").map(parse_since).transpose()?;
+    let since = flags
+        .get("--since")
+        .map(|text| parse_since(text, USAGE))
+        .transpose()?;
     let dir = context
         .journal
         .as_ref()
@@ -166,7 +183,7 @@ fn run(
     let rules = end::activity_rules(tracker.worktree)?;
     let config =
         item::base_config(tracker.worktree, flags.required("--base")).map_err(Unusable::new)?;
-    let index = read_index(&dir, stderr)?;
+    let index = read_index(&dir, PREFIX, stderr)?;
     let worktrees = worktree_projects(tracker.worktree)?;
     let now = now_nanos(clock())?;
 
@@ -180,6 +197,7 @@ fn run(
         if !seen.insert(transcript.id.clone()) {
             skip(
                 stderr,
+                PREFIX,
                 &transcript.id,
                 "more than one transcript of this id",
             );
@@ -192,7 +210,12 @@ fn run(
             continue;
         }
         let Ok(text) = fs::read_to_string(&transcript.path) else {
-            skip(stderr, &transcript.id, "the transcript cannot be read");
+            skip(
+                stderr,
+                PREFIX,
+                &transcript.id,
+                "the transcript cannot be read",
+            );
             continue;
         };
         let harvested = harvest(&text);
@@ -221,43 +244,14 @@ fn run(
         if !worktrees.contains(&transcript.project) {
             continue;
         }
-        let parent = parents
-            .entry(transcript.session.clone())
-            .or_insert_with(|| dispatch_descriptions(&transcript.session));
-        let found = [
-            meta.description.as_deref(),
-            parent.get(&transcript.id).map(String::as_str),
-        ]
-        .into_iter()
-        .flatten()
-        .find_map(parse_label);
-        let (stage_name, issue, inferred) = match found {
-            Some((stage, issue)) => (stage.to_owned(), Some(issue), false),
-            None => {
-                let Some(stage) = meta
-                    .agent_type
-                    .as_deref()
-                    .and_then(run_facts::agent_stage_name)
-                else {
-                    continue;
-                };
-                (stage.to_owned(), worktree_issue(&text), true)
-            }
-        };
-        let Ok(stage) = serde_json::from_value::<Stage>(Value::from(stage_name.as_str())) else {
-            skip(
-                stderr,
-                &transcript.id,
-                &format!("the stage {stage_name:?} is outside the catalogue"),
-            );
-            continue;
-        };
-        let Some(issue) = issue else {
-            skip(
-                stderr,
-                &transcript.id,
-                "no issue in the label or the first prompt",
-            );
+        let Some(labelled) = label(
+            &transcript,
+            &meta,
+            worktree_issue(&text),
+            &mut parents,
+            PREFIX,
+            stderr,
+        ) else {
             continue;
         };
         candidates.push(Candidate {
@@ -265,11 +259,15 @@ fn run(
             harvest: harvested,
             meta,
             started: None,
-            labelled: Some((issue, Label { stage, inferred })),
+            labelled: Some(labelled),
         });
     }
 
-    let items = read_items(&candidates, &config, tracker, owner, repo);
+    let issues: BTreeSet<u64> = candidates
+        .iter()
+        .filter_map(|c| c.labelled.map(|(issue, _)| issue))
+        .collect();
+    let items = read_items(&issues, &config, tracker, owner, repo);
     let mut written = Vec::new();
     let mut lines = Vec::new();
     for candidate in candidates {
@@ -278,13 +276,13 @@ fn run(
             Some((issue, _)) => match items.get(issue) {
                 Some(Ok(item)) => Some(item.clone()),
                 Some(Err(reason)) => {
-                    skip(stderr, &candidate.id, reason);
+                    skip(stderr, PREFIX, &candidate.id, reason);
                     continue;
                 }
                 None => continue,
             },
         };
-        match encode(&candidate, fallback_item, &rules, origin) {
+        match encode(&candidate, fallback_item, None, &rules, origin) {
             Ok((span, encoded)) => {
                 let verb = if candidate.started.is_some() {
                     "closed"
@@ -294,7 +292,7 @@ fn run(
                 written.push(format!("{} {verb} {span}", candidate.id));
                 lines.extend(encoded);
             }
-            Err(reason) => skip(stderr, &candidate.id, &reason),
+            Err(reason) => skip(stderr, PREFIX, &candidate.id, &reason),
         }
     }
     for line in &lines {
@@ -303,26 +301,49 @@ fn run(
     Ok(written)
 }
 
-/// Builds and encodes `candidate`'s spans: its run span id and its lines.
-fn encode(
+/// Builds and encodes `candidate`'s spans with `outcome`: its run span id and its lines, the
+/// `stage_run` span's last.
+pub(super) fn encode(
     candidate: &Candidate,
     fallback_item: Option<Item>,
+    outcome: Option<StageResult>,
     rules: &Rules,
     origin: &Origin,
 ) -> Result<(String, Vec<String>), String> {
+    let facts = build(candidate, fallback_item, outcome, rules)?;
+    let lines = encode_facts(&facts, origin)?;
+    let span = facts
+        .first()
+        .map(|fact| fact.span_id().to_string())
+        .unwrap_or_default();
+    Ok((span, lines))
+}
+
+/// Builds `candidate`'s spans with `outcome`, reconstructed from its transcript, its
+/// `stage_run` span first.
+pub(super) fn build(
+    candidate: &Candidate,
+    fallback_item: Option<Item>,
+    outcome: Option<StageResult>,
+    rules: &Rules,
+) -> Result<Vec<Fact>, String> {
     let inputs = RunInputs {
         run_id: candidate.id.clone(),
         started: candidate.started.clone(),
         fallback_item,
         agent_type: candidate.meta.agent_type.clone(),
         meta_model: candidate.meta.model.clone(),
-        outcome: None,
+        outcome,
         reconstructed: true,
         label: candidate.labelled.map(|(_, label)| label),
         rules,
     };
-    let facts = run_facts::build(&candidate.harvest, &inputs)
-        .map_err(|e| format!("cannot build the spans: {e}"))?;
+    run_facts::build(&candidate.harvest, &inputs)
+        .map_err(|e| format!("cannot build the spans: {e}"))
+}
+
+/// The lines of a run's `facts`, as [`build`] gives them, with its `stage_run` span's last.
+pub(super) fn encode_facts(facts: &[Fact], origin: &Origin) -> Result<Vec<String>, String> {
     let mut lines = facts
         .iter()
         .map(|fact| otlp::encode_line(fact, origin))
@@ -332,20 +353,69 @@ fn encode(
     if !lines.is_empty() {
         lines.rotate_left(1);
     }
-    let span = facts
-        .first()
-        .map(|fact| fact.span_id().to_string())
-        .unwrap_or_default();
-    Ok((span, lines))
+    Ok(lines)
 }
 
-/// One `fact sweep: <id>: skipped <reason>` line.
-fn skip(stderr: &mut impl Write, id: &str, reason: &str) {
-    let _ = writeln!(stderr, "fact sweep: {id}: skipped {reason}");
+/// One `<prefix>: <id>: skipped <reason>` line.
+pub(super) fn skip(stderr: &mut impl Write, prefix: &str, id: &str, reason: &str) {
+    let _ = writeln!(stderr, "{prefix}: {id}: skipped {reason}");
+}
+
+/// The issue and label of a run without a started record, as the module doc's step 7 reads
+/// them, `prompt_issue` being what [`worktree_issue`] reads from its transcript; `None`, with a
+/// skip line when it has a stage signal, for a run that cannot be labelled. `parents` caches
+/// each parent session's dispatch descriptions.
+pub(super) fn label(
+    transcript: &Transcript,
+    meta: &Meta,
+    prompt_issue: Option<u64>,
+    parents: &mut HashMap<PathBuf, HashMap<String, String>>,
+    prefix: &str,
+    stderr: &mut impl Write,
+) -> Option<(u64, Label)> {
+    let parent = parents
+        .entry(transcript.session.clone())
+        .or_insert_with(|| dispatch_descriptions(&transcript.session));
+    let found = [
+        meta.description.as_deref(),
+        parent.get(&transcript.id).map(String::as_str),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(parse_label);
+    let (stage_name, issue, inferred) = match found {
+        Some((stage, issue)) => (stage.to_owned(), Some(issue), false),
+        None => {
+            let stage = meta
+                .agent_type
+                .as_deref()
+                .and_then(run_facts::agent_stage_name)?;
+            (stage.to_owned(), prompt_issue, true)
+        }
+    };
+    let Ok(stage) = serde_json::from_value::<Stage>(Value::from(stage_name.as_str())) else {
+        skip(
+            stderr,
+            prefix,
+            &transcript.id,
+            &format!("the stage {stage_name:?} is outside the catalogue"),
+        );
+        return None;
+    };
+    let Some(issue) = issue else {
+        skip(
+            stderr,
+            prefix,
+            &transcript.id,
+            "no issue in the label or the first prompt",
+        );
+        return None;
+    };
+    Some((issue, Label { stage, inferred }))
 }
 
 /// `--since` as Unix nanoseconds: `YYYY-MM-DD` at UTC midnight, or RFC 3339.
-fn parse_since(text: &str) -> Result<u64, Unusable> {
+pub(super) fn parse_since(text: &str, usage: &str) -> Result<u64, Unusable> {
     let date = || {
         let b = text.as_bytes();
         if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
@@ -363,14 +433,14 @@ fn parse_since(text: &str) -> Result<u64, Unusable> {
     };
     date().or_else(|| parse_timestamp(text)).ok_or_else(|| {
         Unusable::new(format!(
-            "--since must be YYYY-MM-DD or an RFC 3339 time: {text:?}; {USAGE}"
+            "--since must be YYYY-MM-DD or an RFC 3339 time: {text:?}; {usage}"
         ))
     })
 }
 
 /// Whether `path` was last modified before `since`, in Unix nanoseconds; a time that cannot be
 /// read is not.
-fn modified_before(path: &Path, since: u64) -> bool {
+pub(super) fn modified_before(path: &Path, since: u64) -> bool {
     fs::metadata(path)
         .and_then(|meta| meta.modified())
         .ok()
@@ -379,27 +449,34 @@ fn modified_before(path: &Path, since: u64) -> bool {
         .is_some_and(|modified| modified < since)
 }
 
-/// The journal's started records and ended runs, as [`Index`] describes them.
-fn read_index(dir: &Path, stderr: &mut impl Write) -> Result<Index, Unusable> {
+/// The journal's started records, ended runs, kept runs and kept scores, as [`Index`] describes
+/// them; each skipped part is one `<prefix>: <path>: skipped <reason>` line.
+pub(super) fn read_index(
+    dir: &Path,
+    prefix: &str,
+    stderr: &mut impl Write,
+) -> Result<Index, Unusable> {
     let mut index = Index::default();
+    let mut days = Vec::new();
     for day in otlp::journal::read(dir).map_err(|e| Unusable::new(e.to_string()))? {
         let day = day.map_err(|e| Unusable::new(e.to_string()))?;
         for skipped in &day.skipped {
             let _ = writeln!(
                 stderr,
-                "fact sweep: {}: skipped {}",
+                "{prefix}: {}: skipped {}",
                 skipped.path.display(),
                 skipped.reason
             );
         }
+        let facts = day.into_facts();
         let mut last: HashMap<String, LogFact<kinds::StageRunStarted>> = HashMap::new();
-        for fact in day.into_facts() {
+        for fact in &facts {
             match fact {
                 Fact::StageRunStarted(log) => {
-                    last.insert(log.attributes.run.id.clone(), log);
+                    last.insert(log.attributes.run.id.clone(), log.clone());
                 }
                 Fact::StageRun(span) => {
-                    index.ended.insert(span.attributes.run.id);
+                    index.ended.insert(span.attributes.run.id.clone());
                 }
                 _ => {}
             }
@@ -408,12 +485,45 @@ fn read_index(dir: &Path, stderr: &mut impl Write) -> Result<Index, Unusable> {
         for (id, log) in last {
             index.started.entry(id).or_insert(log);
         }
+        days.push(facts);
+    }
+    // The fold reads in write order: oldest day first.
+    for fact in days.into_iter().rev().flatten() {
+        match fact {
+            Fact::StageRun(span) => {
+                let id = span.attributes.run.id.clone();
+                keep(&mut index.runs, id, span, |s| s.attributes.provenance.kind);
+            }
+            Fact::ConfidenceScored(log) => {
+                let Some(id) = Fact::ConfidenceScored(log.clone()).fact_id() else {
+                    continue;
+                };
+                keep(&mut index.scores, id, log, |l| l.attributes.provenance.kind);
+            }
+            _ => {}
+        }
     }
     Ok(index)
 }
 
+/// Keeps `later` under `key` as the ledger fold would: unless it is reconstructed and the copy
+/// held is live.
+fn keep<K: std::hash::Hash + Eq, T>(
+    held: &mut HashMap<K, T>,
+    key: K,
+    later: T,
+    kind: impl Fn(&T) -> ProvenanceKind,
+) {
+    let kept_live = held
+        .get(&key)
+        .is_some_and(|earlier| kind(earlier) == ProvenanceKind::Live);
+    if !(kept_live && kind(&later) == ProvenanceKind::Reconstructed) {
+        held.insert(key, later);
+    }
+}
+
 /// The project directory names of the repository's worktrees.
-fn worktree_projects(worktree: &Path) -> Result<BTreeSet<String>, Unusable> {
+pub(super) fn worktree_projects(worktree: &Path) -> Result<BTreeSet<String>, Unusable> {
     let output = Command::new("git")
         .arg("-C")
         .arg(worktree)
@@ -442,7 +552,7 @@ pub fn project_name(path: &str) -> String {
 }
 
 /// Every `projects/*/*/subagents/agent-<id>.jsonl` under `projects`, in path order.
-fn transcripts(projects: &Path) -> Vec<Transcript> {
+pub(super) fn transcripts(projects: &Path) -> Vec<Transcript> {
     let mut out = Vec::new();
     for project in end::subdirectories(projects) {
         let Some(project_name) = project.file_name().and_then(|n| n.to_str()) else {
@@ -495,7 +605,7 @@ fn content_blocks(record: &Value) -> &[Value] {
 /// The dispatch description of each subagent a parent session launched, by agent id: the
 /// `input.description` of the `Agent` or `Task` `tool_use` whose `tool_result` record carries
 /// that `toolUseResult.agentId`. An unreadable session gives none.
-fn dispatch_descriptions(session: &Path) -> HashMap<String, String> {
+pub(super) fn dispatch_descriptions(session: &Path) -> HashMap<String, String> {
     let Ok(text) = fs::read_to_string(session) else {
         return HashMap::new();
     };
@@ -564,7 +674,7 @@ pub fn parse_label(description: &str) -> Option<(&str, u64)> {
 
 /// The issue of the first `.mintswarm/worktrees/<name>` path in the transcript's first user
 /// record whose name holds `-<N>-` or ends in `-<N>`.
-fn worktree_issue(transcript: &str) -> Option<u64> {
+pub(super) fn worktree_issue(transcript: &str) -> Option<u64> {
     let first = records(transcript)
         .find(|record| record.get("type").and_then(Value::as_str) == Some("user"))?;
     let text = match first.pointer("/message/content") {
@@ -594,19 +704,15 @@ fn name_issue(name: &str) -> Option<u64> {
         .filter(|n| *n > 0)
 }
 
-/// The item of each distinct issue of the runs without a started record, or why it cannot be
-/// read.
-fn read_items(
-    candidates: &[Candidate],
+/// The item of each of `issues`, the distinct issues of the runs without a started record, or
+/// why it cannot be read.
+pub(super) fn read_items(
+    issues: &BTreeSet<u64>,
     config: &RepoConfig,
     tracker: Tracker<'_>,
     owner: &str,
     repo: &str,
 ) -> BTreeMap<u64, Result<Item, String>> {
-    let issues: BTreeSet<u64> = candidates
-        .iter()
-        .filter_map(|c| c.labelled.map(|(issue, _)| issue))
-        .collect();
     if issues.is_empty() {
         return BTreeMap::new();
     }
@@ -630,7 +736,7 @@ fn read_items(
     };
     runtime.block_on(async {
         let mut out = BTreeMap::new();
-        for issue in &issues {
+        for issue in issues {
             let read = item::read(&reads, &token, config, owner, repo, *issue)
                 .await
                 .map(|resolved| resolved.item);
@@ -681,13 +787,16 @@ mod tests {
 
     #[test]
     fn since_forms() {
-        assert_eq!(parse_since("1970-01-02").ok(), Some(86_400 * 1_000_000_000));
         assert_eq!(
-            parse_since("1970-01-01T00:00:01Z").ok(),
+            parse_since("1970-01-02", USAGE).ok(),
+            Some(86_400 * 1_000_000_000)
+        );
+        assert_eq!(
+            parse_since("1970-01-01T00:00:01Z", USAGE).ok(),
             Some(1_000_000_000)
         );
         for bad in ["1970-13-01", "yesterday", "1970-1-1"] {
-            assert!(parse_since(bad).is_err(), "{bad}");
+            assert!(parse_since(bad, USAGE).is_err(), "{bad}");
         }
     }
 

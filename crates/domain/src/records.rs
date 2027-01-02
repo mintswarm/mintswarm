@@ -414,19 +414,23 @@ pub struct DecisionRecord {
 pub enum Ruling {
     /// The package is approved.
     Approved,
+    /// Changes are requested to the package's item: it goes back to its stage.
+    #[serde(rename = "changes_requested")]
+    ChangesRequested,
     /// The package is rejected.
     Rejected,
 }
 
 impl Ruling {
     /// Every ruling.
-    pub const ALL: [Ruling; 2] = [Ruling::Approved, Ruling::Rejected];
+    pub const ALL: [Ruling; 3] = [Ruling::Approved, Ruling::ChangesRequested, Ruling::Rejected];
 
-    /// The ruling as a word: `approved` or `rejected`, as the marker and the shadow line write it
-    /// and the record serialises it.
+    /// The ruling as a word: `approved`, `changes_requested` or `rejected`, as the marker and the
+    /// shadow line write it and the record serialises it.
     pub const fn word(self) -> &'static str {
         match self {
             Ruling::Approved => "approved",
+            Ruling::ChangesRequested => "changes_requested",
             Ruling::Rejected => "rejected",
         }
     }
@@ -443,7 +447,7 @@ pub struct MaintainerDecision {
     /// When, in RFC 3339: the command comment's `created_at`.
     pub time: String,
     /// Whether the ruling agrees with the record's `judged_decision`: an approval with `auto`, a
-    /// rejection with `human`.
+    /// rejection with `human`; a changes request agrees with neither.
     pub agrees: bool,
     /// The decision record comment's URL.
     pub record: String,

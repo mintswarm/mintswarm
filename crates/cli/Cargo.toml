@@ -50,8 +50,9 @@ tonic-types = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
-# The facts table, its migrations and test database, and the `FactsService` the test hosts;
-# only for `tests/facts_import.rs`.
+# The facts table, its migrations and test database, and the `FactsService` the test hosts,
+# for `tests/facts_import.rs`; and the plane's endpoint admin rows, which the unit test in
+# `src/admin.rs` compares the CLI's own list with.
 mintswarm-core = { path = "../core" }
 # The tool's report pipeline the output is compared with; only for `tests/facts_import.rs`.
 mintswarm-rules = { path = "../rules" }

@@ -139,8 +139,10 @@ service AuthService {
   // `FAILED_PRECONDITION` for a provider whose own settings refuse the
   // sign-in, for a linked session of another kind on a plane that serves no
   // links, and for the github provider of a link that is not active. The
-  // github arm is built; the session's own oidc provider answers
-  // `UNIMPLEMENTED` until it is built.
+  // session's own oidc provider answers `device` when its issuer offers the
+  // device grant and `redirect` otherwise, sending `prompt=login` and
+  // `max_age=0` either way; without a device grant, `INVALID_ARGUMENT` for a
+  // missing or malformed `loopback_redirect_uri`.
   rpc BeginFreshSignIn(BeginFreshSignInRequest) returns (BeginFreshSignInResponse);
 
   // Polls a device-flow fresh sign-in with its handle: pending, or the
@@ -155,8 +157,11 @@ service AuthService {
   // for a linked session of another kind whose link is gone or not active;
   // `ALREADY_EXISTS` when the GitHub account is linked to another identity;
   // `UNAVAILABLE` after a grant when GitHub or the database fails, the
-  // handle then spent. The github arm is built; the session's own oidc
-  // provider answers `UNIMPLEMENTED` until it is built.
+  // handle then spent. Through the session's own oidc provider the issuer's
+  // device grant is polled, and the ID token must be the session's own
+  // subject, admitted by the claim rule, with an `auth_time` no earlier than
+  // the flow's start: a refused subject, claim rule or `auth_time` is
+  // `PERMISSION_DENIED`, ending no session, and the window then stays closed.
   rpc PollFreshSignIn(PollFreshSignInRequest) returns (PollFreshSignInResponse);
 
   // Completes a redirect fresh sign-in with its loopback redirect, returning
@@ -166,8 +171,11 @@ service AuthService {
   // own nor the github provider of its link; `PERMISSION_DENIED` for refused
   // credentials, or when another account authorised it; `FAILED_PRECONDITION`
   // for a github provider, whose fresh sign-in completes by the device flow or
-  // through the HTTP edge (R4). The session's own oidc provider answers
-  // `UNIMPLEMENTED` until it is built.
+  // through the HTTP edge (R4). Through the session's own oidc provider the
+  // redirect `BeginFreshSignIn` answered completes: a code or state that is
+  // not that flow's is refused credentials, and a refused subject, claim rule
+  // or `auth_time` is `PERMISSION_DENIED` too, ending no session; the window
+  // then stays closed.
   rpc CompleteFreshSignIn(CompleteFreshSignInRequest) returns (CompleteFreshSignInResponse);
 
   // Starts a host confirmation for one purpose (§10.2, §13): a one-time
@@ -315,7 +323,8 @@ message Provider {
 }
 
 // A URL for the client to open in a browser: an issuer's authorise URL, which
-// returns to the `loopback_redirect_uri` the client sent with `BeginLogin`.
+// returns to the `loopback_redirect_uri` the client sent with `BeginLogin` or
+// `BeginFreshSignIn`.
 message Redirect {
   // The URL to open.
   string url = 1;
@@ -599,6 +608,12 @@ message BeginFreshSignInRequest {
   // The provider id: the session's own provider, or the github provider of
   // its GitHub link.
   string provider = 1;
+  // The listener the client opened on 127.0.0.1 for a loopback redirect, as
+  // `http://127.0.0.1:<port>/<path>`. Required only for an oidc provider whose
+  // issuer offers no device grant: the plane uses it only when it answers
+  // `redirect`, as the authorise URL's and the code exchange's
+  // `redirect_uri`; the client closes its listener on any other answer.
+  string loopback_redirect_uri = 2;
 }
 
 // The `BeginFreshSignIn` response.

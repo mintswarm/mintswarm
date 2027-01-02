@@ -732,6 +732,35 @@ pub trait CommentEdits: TrackerBase {
     ) -> impl Future<Output = Result<Artifact, Self::Error>> + Send;
 }
 
+/// Reading and rewriting an issue's body.
+///
+/// It is not part of [`Tracker`]: only the plane rewrites a tracking item's body, to neutralise
+/// the source references a person wrote in it, so a [`Tracker`] bound alone does not give it. A
+/// write-capable implementer writes the body as it is neutralised for the issue surface.
+///
+/// ```compile_fail
+/// use mintswarm_domain::ids::IssueNumber;
+/// use mintswarm_domain::tracker::{IssueBodies, Tracker};
+///
+/// fn rewrite<T: Tracker>(tracker: &T) {
+///     let _ = tracker.rewrite_issue_body(IssueNumber(1), String::new());
+/// }
+/// ```
+pub trait IssueBodies: TrackerBase {
+    /// The body of `issue` alone, without its comments.
+    fn read_issue_body(
+        &self,
+        issue: IssueNumber,
+    ) -> impl Future<Output = Result<String, Self::Error>> + Send;
+
+    /// Sets the body of `issue` to `body`; returns the body as the tracker then holds it.
+    fn rewrite_issue_body(
+        &self,
+        issue: IssueNumber,
+        body: String,
+    ) -> impl Future<Output = Result<String, Self::Error>> + Send;
+}
+
 /// Who may act on the repository, and which issue an issue belongs to.
 ///
 /// It is not part of [`Tracker`]: only the plane reads them, so a [`Tracker`] bound alone does

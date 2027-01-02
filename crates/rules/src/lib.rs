@@ -61,7 +61,7 @@
 //! - [`template`]: Jinja templates from in-memory pack and project files, rendered over data
 //!   escaped on entry, with the `raw`, `prose` and `code` filters and faults that never quote
 //!   the data.
-//! - [`command`]: the approve, reject and help commands a comment gives, the hints for near
+//! - [`command`]: the approve, changes, reject and help commands a comment gives, the hints for near
 //!   misses, and the digest an approval package binds.
 //! - [`reply`]: the text form of a person's reply to an item's question sets, read into the same
 //!   reply as the structured form, with every fault at its line.

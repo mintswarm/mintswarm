@@ -212,7 +212,16 @@ where
             state_reason: read.issue.state_reason,
         });
     }
-    check_record(tracker, request).await?;
+    check_record(
+        tracker,
+        &RecordRef {
+            repository: request.repository,
+            record_url: request.record_url,
+            record_id: request.record_id,
+            keeper: request.keeper,
+        },
+    )
+    .await?;
     let (reason, line) = match request.closing {
         Closing::Delivered { pr } => (
             CloseReason::Completed,
@@ -250,8 +259,24 @@ where
     Ok(Outcome::Closed { reason, comment })
 }
 
+/// The keeper's Q&A record a keeper action is asked on, as [`check_record`] checks it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RecordRef<'a> {
+    /// The repository, as `OWNER/NAME`.
+    pub(crate) repository: &'a str,
+    /// The record's URL, as the session gave it.
+    pub(crate) record_url: &'a str,
+    /// The record's comment id, as [`record_comment`] reads it from the URL.
+    pub(crate) record_id: u64,
+    /// The keeper's bot login, the record's author.
+    pub(crate) keeper: &'a Login,
+}
+
 /// Checks the record: the comment of its id is at its URL, by the keeper, with the steer marker.
-async fn check_record<T>(tracker: &T, request: &Request<'_>) -> Result<(), CloseError<T::Error>>
+pub(crate) async fn check_record<T>(
+    tracker: &T,
+    request: &RecordRef<'_>,
+) -> Result<(), CloseError<T::Error>>
 where
     T: CommentReads,
 {

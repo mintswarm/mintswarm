@@ -10,12 +10,14 @@
 //!   squash surfaces;
 //! - on a fork of the source, a bare `#N` reaches the tracker unchanged;
 //! - a text with no source reference reaches the tracker byte-identical.
+//! - an issue body rewrite's 404 reads as not found, and its rate limit keeps GitHub's wait.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
 
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use mintswarm_core::keeper_client::KeeperClient;
 use mintswarm_core::state_sync::report::{self, Report};
@@ -23,11 +25,12 @@ use mintswarm_core::state_sync::rule::{BlockerChange, BlockerChangeKind};
 use mintswarm_core::tracker::github::{GitHubClients, GitHubTracker, InstallationTokens};
 use mintswarm_core::tracker::handles;
 use mintswarm_core::tracker::sources::ResolvedSources;
+use mintswarm_core::tracker::{ReadFailure, ReadFailureKind, attempt_failure};
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
 use mintswarm_domain::source_ref::{RepoLocator, SourceRefs, SourceRepo, Surface, neutralise};
 use mintswarm_domain::tracker::{
-    Comment, CommentEdits, Comments, Dependency, IssueType, Issues, Login, Merges, ReviewApprovals,
-    SubItem, ThreadWrites,
+    Comment, CommentEdits, Comments, Dependency, IssueBodies, IssueType, Issues, Login, Merges,
+    ReviewApprovals, SubItem, ThreadWrites,
 };
 use mintswarm_github::test_fixtures::pulls::PR_400;
 use mintswarm_github::test_fixtures::responder::{Request, Responder};
@@ -37,6 +40,7 @@ use mintswarm_github::{
     Kinds, MergeClient, NOTE_MARKER, Permissions, PullWrites, RetryPolicy, ReviewWrites,
     SecretBytes, StatusClient, Token, TokenClient, TokenError,
 };
+use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 use serde_json::Value;
 
 const BOT: &str = "mintswarm-dev-keeper[bot]";
@@ -380,8 +384,8 @@ fn a_key_naming_no_source_is_spelt_as_before() {
 }
 
 /// Runs every text write of the tracker on `landing` with `text`, and gives what each sent,
-/// with the surface it was written on: the comment, its edit, the artefact update, the thread
-/// reply and the approving review.
+/// with the surface it was written on: the comment, its edit, the artefact update, the issue
+/// body rewrite, the thread reply and the approving review.
 async fn tracker_writes(landing: &str, text: &str) -> Vec<(&'static str, Surface, String, String)> {
     let github = Responder::start().await;
     let tracker = tracker(&github, landing);
@@ -416,6 +420,19 @@ async fn tracker_writes(landing: &str, text: &str) -> Vec<(&'static str, Surface
     written.push((
         "artefact update",
         Surface::Artefact,
+        text.to_owned(),
+        field(&request, "body"),
+    ));
+
+    github.reply(200, r#"{"title": "An issue", "body": "The body."}"#);
+    tracker
+        .rewrite_issue_body(ISSUE, text.to_owned())
+        .await
+        .unwrap();
+    let request = github.requests().pop().unwrap();
+    written.push((
+        "issue body rewrite",
+        Surface::IssueText,
         text.to_owned(),
         field(&request, "body"),
     ));
@@ -577,7 +594,7 @@ async fn keeper_writes(landing: &str, text: &str) -> Vec<(&'static str, Surface,
 async fn every_text_write_sends_the_neutralised_text() {
     let mut writes = tracker_writes(LANDING, SOURCED).await;
     writes.extend(keeper_writes(LANDING, SOURCED).await);
-    assert_eq!(writes.len(), 9);
+    assert_eq!(writes.len(), 10);
     for (what, surface, raw, sent) in writes {
         assert_ne!(sent, raw, "{what}: the source references went out");
         assert_eq!(sent, neutralised(&raw, surface, LANDING), "{what}");
@@ -646,4 +663,44 @@ async fn a_squash_merge_sends_its_title_and_message_neutralised() {
     let (sent_title, sent_message) = squash_merge(LANDING, title, PLAIN).await;
     assert_eq!(sent_title.as_bytes(), title.as_bytes());
     assert_eq!(sent_message.as_bytes(), PLAIN.as_bytes());
+}
+
+#[tokio::test]
+async fn a_body_rewrite_of_an_issue_github_does_not_have_is_not_found() {
+    let github = Responder::start().await;
+    let tracker = tracker(&github, LANDING);
+    github.reply(404, r#"{"message":"Not Found"}"#);
+    let error = tracker
+        .rewrite_issue_body(ISSUE, SOURCED.to_owned())
+        .await
+        .unwrap_err();
+    assert_eq!(error.read_failure(), ReadFailureKind::NotFound, "{error:?}");
+    assert!(!error.may_clear(), "{error:?}");
+    let request = github.requests().pop().unwrap();
+    assert_eq!(request.method, "PATCH");
+}
+
+#[tokio::test]
+async fn a_rate_limited_body_rewrite_keeps_githubs_wait() {
+    let github = Responder::start().await;
+    let tracker = tracker(&github, LANDING);
+    github.reply_with(
+        429,
+        &[("retry-after", "60")],
+        r#"{"message":"API rate limit exceeded"}"#,
+    );
+    let error = tokio::time::timeout(
+        Duration::from_secs(5),
+        tracker.rewrite_issue_body(ISSUE, SOURCED.to_owned()),
+    )
+    .await
+    .expect("the rewrite does not wait out the limit")
+    .unwrap_err();
+    let ReadFailureKind::RateLimited { retry_after } = error.read_failure() else {
+        panic!("not a rate limit: {error:?}");
+    };
+    assert!(retry_after.is_some(), "{error:?}");
+    let failure = attempt_failure(&error);
+    assert_eq!(failure.outcome, AttemptOutcomeKind::Throttled, "{error:?}");
+    assert_eq!(failure.retry_after, retry_after);
 }

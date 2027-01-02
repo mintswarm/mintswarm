@@ -38,6 +38,8 @@ pub mod reads {
     /// An issue's text with its label events, title change and body edits, the text at creation
     /// among them.
     pub const ISSUE_TEXT: &str = include_str!("../tests/fixtures/reads/issue-text.json");
+    /// A merged pull request with its merge commit.
+    pub const PULL_MERGED: &str = include_str!("../tests/fixtures/reads/pull-merged.json");
 }
 
 /// Keyed comment records, under `tests/fixtures/comments/`.

@@ -1,13 +1,33 @@
 import type { JsonObject, JsonValue } from "@bufbuild/protobuf";
 import { timestampMs } from "@bufbuild/protobuf/wkt";
-import { ProviderKind, type AdminWindow, type Session } from "@gen/mintswarm/auth/v1/auth_pb";
+import {
+  LinkState,
+  ProviderKind,
+  type AdminWindow,
+  type Session,
+} from "@gen/mintswarm/auth/v1/auth_pb";
 import { ActionKind, ActionKindSchema } from "@gen/mintswarm/auth/v1/availability_pb";
 import { errorLine } from "./errors.js";
 import { timeJson } from "./login.js";
 import type { Clients } from "./plane.js";
 
-/** The name of the tool a `github` session's confirm prompt names. */
+/** The name of the tool a fresh sign-in prompt names. */
 export const FRESH_SIGN_IN = "fresh_sign_in";
+
+/** The name of the tool that links the session's identity to a GitHub account. */
+const LINK = "link";
+
+/**
+ * The endpoint admin rows: the actions a window opens only after a GitHub fresh sign-in. Kept by
+ * hand with the plane's `ENDPOINT_ADMIN_ROWS` in `crates/core/src/admin_window.rs`.
+ */
+const ENDPOINT_ADMIN_ROWS: ReadonlySet<ActionKind> = new Set([
+  ActionKind.BRANCH_PROTECTION,
+  ActionKind.RULESETS,
+  ActionKind.REPOSITORY_SETTINGS,
+  ActionKind.ISSUE_TYPES,
+  ActionKind.ISSUE_FIELDS,
+]);
 
 /** The host command a host confirmation's code is entered with, before the code. */
 const HOST_COMMAND = "mintswarm-server confirm";
@@ -33,6 +53,11 @@ export function adminWindowJson(window: AdminWindow | undefined): JsonObject {
     : { ...open, purpose: actionName(window.purpose) };
 }
 
+/** The prompt naming the `fresh_sign_in` tool with `provider`. */
+function freshSignIn(provider: string): JsonObject {
+  return { kind: "fresh_sign_in", tool: FRESH_SIGN_IN, provider };
+}
+
 /** The values the prompter is built from. */
 export interface ConfirmOptions {
   readonly auth: Clients["auth"];
@@ -50,9 +75,9 @@ interface HeldCode {
 }
 
 /**
- * The prompt of a `confirm` state, chosen by the kind of the session's provider: a `github`
- * session's names the `fresh_sign_in` tool, and any other's carries a host confirmation's code
- * and the host command. It holds at most one session's codes, the session `id` it last read and,
+ * The prompt of a `confirm` state, chosen by the kind of the session's provider, its GitHub link
+ * and the action: a fresh sign-in names the `fresh_sign_in` tool and its provider, and a host
+ * confirmation carries its code and the host command. It holds at most one session's codes, the session `id` it last read and,
  * for that id, the unexpired code per purpose, in process memory only.
  */
 export class ConfirmPrompter {
@@ -85,9 +110,17 @@ export class ConfirmPrompter {
   }
 
   /**
-   * The prompt for `action`, after one `GetSession` and one `ListProviders`: `fresh_sign_in` on a
-   * `github` provider, else a host confirmation, its code held or from one `BeginHostConfirm`,
-   * and `unavailable` with the error line when a call fails.
+   * The prompt for `action`, after one `GetSession` and one `ListProviders`, in this order:
+   *
+   * - a `github` session: `fresh_sign_in` with its own provider;
+   * - any other session, for an endpoint admin row: after one `GetLink`, `fresh_sign_in` with the
+   *   first listed `github` provider when the link is active, else `unavailable` naming the
+   *   `link` tool, since only a GitHub fresh sign-in's window holds those rows;
+   * - an `oidc` session, for any other action, such as the plane administration value
+   *   `ACCEPT_OWNERS`: `fresh_sign_in` with its own provider;
+   * - anything else: a host confirmation, its code held or from one `BeginHostConfirm`.
+   *
+   * A failed call answers `unavailable` with the error line.
    */
   async prompt(action: ActionKind): Promise<JsonObject> {
     try {
@@ -97,9 +130,29 @@ export class ConfirmPrompter {
       }
       this.observe(session);
       const { providers } = await this.options.auth.listProviders({});
-      const provider = providers.find((listed) => listed.id === session.provider);
-      if (provider?.kind === ProviderKind.GITHUB) {
-        return { kind: "fresh_sign_in", tool: FRESH_SIGN_IN, provider: session.provider };
+      const kind = providers.find((listed) => listed.id === session.provider)?.kind;
+      if (kind === ProviderKind.GITHUB) {
+        return freshSignIn(session.provider);
+      }
+      if (ENDPOINT_ADMIN_ROWS.has(action)) {
+        const { link } = await this.options.auth.getLink({});
+        if (link?.state !== LinkState.ACTIVE) {
+          return {
+            kind: "unavailable",
+            error: `${actionName(action)} needs a fresh GitHub sign-in through a GitHub link, and this session has no active link: link one with the ${LINK} tool first`,
+          };
+        }
+        const github = providers.find((listed) => listed.kind === ProviderKind.GITHUB);
+        if (github === undefined) {
+          return {
+            kind: "unavailable",
+            error: `${actionName(action)} needs a fresh GitHub sign-in, and the plane lists no github provider`,
+          };
+        }
+        return freshSignIn(github.id);
+      }
+      if (kind === ProviderKind.OIDC) {
+        return freshSignIn(session.provider);
       }
       const held = await this.code(session.id, action);
       return {

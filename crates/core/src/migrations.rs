@@ -1,16 +1,34 @@
 //! The Postgres migration tree under `crates/core/migrations/`: its check, the list the build
-//! embeds, minting a new migration's version, the lexical reading of its SQL, the interim
-//! narrowing rule, the read-only plan of what is pending, and applying it to a database through
-//! a ledger under a session advisory lock.
+//! embeds, minting a new migration's version, the lexical reading of its SQL, the read-only plan
+//! of what is pending, applying it to a database through a
+//! ledger under a session advisory lock, reverting a database to a named version, and the
+//! static check of a branch's tree against the tree at its merge base.
 //!
 //! The directory is the only source of the tree. The build script checks it with [`validate`]
 //! and embeds each file's path and bytes, and [`embedded_tree`] runs the same check on them.
 //! [`apply`] takes a tree as a parameter, so tests apply trees of their own through the same
 //! path. [`plan`] gives the pending files from a set of applied rows, and [`plan_database`] from
 //! a database's ledger, without writing. A file with the no-transaction header runs outside a
-//! transaction.
+//! transaction. Before any file runs, [`apply`] runs the code floor rule: a narrowing change of an
+//! object that existed before the pending set, in a file without a code-floor header whose
+//! version is above the code floor cut-over [`CODE_FLOOR_CUT_OVER`], refuses the run, and so
+//! does a pending file that cannot be split. An up file's code-floor header is resolved to its change's merge commit through
+//! [`CodeFloors`] before any file runs, and recorded in the file's ledger row; strict mode
+//! refuses a run whose header does not resolve. Code floors built with
+//! [`CodeFloors::with_gate`] carry the descent gate, which [`apply`] runs under its lock before
+//! any file and [`descend`] runs on its own connection: it refuses a binary whose build commit it
+//! cannot show descends from every code floor row of the ledger. [`down`] reverts the migrations
+//! above a named version, newest first, under the same lock, after [`down_plan`] has refused a
+//! missing target, a code floor or baseline it would cross, or a drift, before anything runs. [`check_against_base`] checks a branch's tree
+//! against its merge base's without a database: append-only base files, the full validation,
+//! the pending order, the code floor rules, no grant or revoke, and the enum header.
 
 mod apply;
+mod catalog;
+mod check;
+mod descent;
+mod down;
+mod floors;
 mod ledger;
 pub mod narrowing;
 pub mod sql;
@@ -26,15 +44,22 @@ use mintswarm_domain::time::civil_from_days;
 
 pub(crate) use apply::commit_rolled_back;
 pub use apply::{
-    Applied, ApplyError, ApplyWarning, MIGRATION_LOCK_KEY, Outcome, OutsideFailure, apply,
+    Applied, ApplyError, ApplyWarning, CODE_FLOOR_CUT_OVER, MIGRATION_LOCK_KEY, NarrowingRefusal,
+    Outcome, OutsideFailure, apply,
 };
+pub use check::{
+    BaseRefused, BranchCheck, CheckError, CheckNotice, CheckWarning, check_against_base,
+};
+pub use descent::{DescentReason, DescentRefusal, descend};
+pub use down::{DownError, DownEvent, DownOutcome, DownPlan, DownWarning, down, down_plan};
+pub use floors::{CodeFloors, UnresolvedFloor, UnresolvedReason};
 pub(crate) use ledger::plan_on;
 pub use ledger::{
     Drift, LEDGER_SCHEMA, LEDGER_TABLE, LedgerRow, Plan, PlanError, plan, plan_database, recorded,
 };
 pub use tree::{
-    Down, Migration, Report, SCHEMA, TreeError, Warning, is_valid_name, is_valid_version,
-    read_tree, validate,
+    Down, IrreversibleEnum, Migration, Report, SCHEMA, TreeError, Warning, is_valid_name,
+    is_valid_version, read_tree, validate,
 };
 
 /// Every file of the tree as `(path relative to the tree root, bytes)`, sorted by path, as the

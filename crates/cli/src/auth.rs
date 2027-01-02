@@ -24,7 +24,8 @@
 //! `Unlink` and prints its empty answer.
 //!
 //! The admin window's fresh sign-in (see [`crate::admin`]) shows and polls its device challenge
-//! through the same [`device`] helper, and reads the yes of `accept-owners` with [`read_line`].
+//! through the same [`device`] helper, waits for its browser sign-in's redirect through the same
+//! [`redirected`] helper, and reads the yes of `accept-owners` with [`read_line`].
 
 use std::io::{BufRead as _, IsTerminal as _, Write as _};
 use std::time::{Duration, SystemTime};
@@ -158,29 +159,7 @@ async fn browser(
     loopback: &Loopback,
     redirect: &Redirect,
 ) -> Result<SessionGrant, Error> {
-    let state = state_of(&redirect.url)
-        .ok_or_else(|| Error::Internal("the plane's authorise URL carries no state".to_owned()))?;
-    eprintln!("Open {} in a browser to sign in", redirect.url);
-    let code = match loopback.wait(&state, REDIRECT_WAIT).await {
-        Ok(Callback::Code(code)) => code,
-        Ok(Callback::Error(error)) => {
-            return Err(Error::Rpc(Status::permission_denied(format!(
-                "the issuer did not authorise the sign-in ({}): run mintswarm login again",
-                error.escape_debug()
-            ))));
-        }
-        Err(Wait::TimedOut) => {
-            return Err(Error::Rpc(Status::deadline_exceeded(
-                "the browser sign-in did not come back within 600 seconds: run mintswarm login \
-                 again",
-            )));
-        }
-        Err(Wait::Failed(error)) => {
-            return Err(Error::Internal(format!(
-                "the listener on 127.0.0.1 failed: {error}"
-            )));
-        }
-    };
+    let (state, code) = redirected(loopback, redirect, "login").await?;
     let complete = CompleteLoginRequest {
         provider,
         client_kind: ClientKind::Cli as i32,
@@ -191,6 +170,40 @@ async fn browser(
         })),
     };
     complete_login(connection, complete).await
+}
+
+/// Shows the authorise URL of `redirect` on stderr and waits on `loopback`, for up to 600
+/// seconds, for the issuer's redirect with its `state`: the state and the code. A login and the
+/// admin window's fresh sign-in (see [`crate::admin`]) share it; `command` is the command a
+/// person runs again when the issuer refuses or the wait ends.
+///
+/// # Errors
+///
+/// [`Error::Internal`] for an authorise URL without a `state` or a failed listener; an
+/// issuer's `error` as [`Error::Rpc`] with `PERMISSION_DENIED`, and a wait that ends as
+/// [`Error::Rpc`] with `DEADLINE_EXCEEDED`, each saying to run `command` again.
+pub(crate) async fn redirected(
+    loopback: &Loopback,
+    redirect: &Redirect,
+    command: &str,
+) -> Result<(String, String), Error> {
+    let state = state_of(&redirect.url)
+        .ok_or_else(|| Error::Internal("the plane's authorise URL carries no state".to_owned()))?;
+    eprintln!("Open {} in a browser to sign in", redirect.url);
+    match loopback.wait(&state, REDIRECT_WAIT).await {
+        Ok(Callback::Code(code)) => Ok((state, code)),
+        Ok(Callback::Error(error)) => Err(Error::Rpc(Status::permission_denied(format!(
+            "the issuer did not authorise the sign-in ({}): run mintswarm {command} again",
+            error.escape_debug()
+        )))),
+        Err(Wait::TimedOut) => Err(Error::Rpc(Status::deadline_exceeded(format!(
+            "the browser sign-in did not come back within 600 seconds: run mintswarm {command} \
+             again"
+        )))),
+        Err(Wait::Failed(error)) => Err(Error::Internal(format!(
+            "the listener on 127.0.0.1 failed: {error}"
+        ))),
+    }
 }
 
 /// Sends `complete` and gives the session it grants.

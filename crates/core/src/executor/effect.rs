@@ -1,5 +1,9 @@
-//! The `effect` handler: runs the one action a project's effect jobs have, `sync_assignment`, the
-//! assignment job, which brings an issue's assignees in line with its interactions.
+//! The `effect` handler: runs the two actions a project's effect jobs have, `sync_assignment`,
+//! the assignment job, which brings an issue's assignees in line with its interactions, and
+//! `neutralise_body`, the body rewrite job, which writes a tracking item's body with its source
+//! references neutralised.
+//!
+//! ## The assignment job
 //!
 //! The queue plans the job in each transaction that opens or ends an interaction that assigns
 //! someone (`queue/assignees.rs`). The payload names the interactions the job acts for, and a
@@ -23,6 +27,25 @@
 //! people again when an approval is awaited. The records stay in the payload until a run
 //! completes, so a partial removal, a failure or a crash loses nobody.
 //!
+//! ## The body rewrite job
+//!
+//! Reconcile plans the job (`queue/body_rewrite.rs`) with the body to write and the digest of the
+//! body it read. A run:
+//!
+//! 1. takes the project's tracker with [`TrackerHandles::tracking`], before any read;
+//! 2. reads the issue's body, and completes with no write when the tracker no longer has the
+//!    issue, deleted or transferred;
+//! 3. completes with no write when the body's digest is not the payload's `seen`: a person edited
+//!    it since reconcile read it, and that edit raises its own reconcile;
+//! 4. otherwise writes the payload's body with [`IssueBodies::rewrite_issue_body`], and also
+//!    completes when the write finds no such issue.
+//!
+//! Its completion carries nothing, so a plan merged during the attempt re-opens the job with the
+//! newer payload. Any other failure fails the attempt as [`attempt_failure`] gives it, so a rate
+//! limit keeps the host's wait.
+//!
+//! ## Both jobs
+//!
 //! **The write handle is resolved on every run.** Before any read, a run takes the project's
 //! tracker from its handle registry with [`TrackerHandles::tracking`]. A project whose tracker key
 //! is a source tracker's is refused under the never-retry class ([`tracking_failure`]): one
@@ -39,17 +62,23 @@ use mintswarm_config::{AWAITING_APPROVAL, StateSettings};
 use mintswarm_domain::assignees::{Changes, ListedInteraction, changes, contains};
 use mintswarm_domain::field::{FieldError, FieldFinding, FieldRead};
 use mintswarm_domain::ids::{IssueNumber, ProjectId, TrackerKey};
-use mintswarm_domain::tracker::{AssignmentReason, Assignments, Fields, Login};
+use mintswarm_domain::tracker::{
+    AssignmentReason, Assignments, Fields, IssueBodies, Login, TrackerBase,
+};
 use mintswarm_proto::job::queue::{
     AttemptFailure, Carry, Coalesced, Job, JobScope, ServiceScope, Successors,
 };
 use serde_json::Value;
 
 use super::{Done, HandlerFuture, PlaneJobHandler, tracking_failure};
-use crate::queue::{Asked, PgJobQueue, PgJobQueueError, SYNC_ASSIGNMENT, action, idle_payload};
+use crate::queue::{
+    Asked, NEUTRALISE_BODY, PgJobQueue, PgJobQueueError, Rewrite, SYNC_ASSIGNMENT, action,
+    body_digest, idle_payload,
+};
 use crate::state_sync::Served;
 use crate::state_sync::queue::PENDING_RETRY;
 use crate::tracker::handles::TrackerHandles;
+use crate::tracker::{ReadFailure, ReadFailureKind, attempt_failure};
 
 /// What the `effect` handler acts on for one project.
 #[derive(Debug)]
@@ -228,21 +257,18 @@ where
     }
 }
 
-impl<T> PlaneJobHandler for EffectHandler<T>
+impl<T> EffectHandler<T>
 where
-    T: Fields + Assignments + Send + Sync + 'static,
+    T: Fields + Assignments + IssueBodies + Send + Sync + 'static,
+    <T as TrackerBase>::Error: ReadFailure,
 {
-    /// Runs the job's action. The attempt fails for an action the handler does not know, for a job
-    /// of a project it does not serve, and when any step of the run failed; it is refused, before
-    /// any read, when the project's tracker key is a source's. Otherwise the job completes,
-    /// carrying only what was written into it during the run.
-    fn run(&self, job: Job) -> HandlerFuture {
-        let known = action(&job.payload) == Some(SYNC_ASSIGNMENT);
+    /// Runs the assignment job, as the module says.
+    fn sync_assignment(&self, job: Job) -> HandlerFuture {
         let run = match &job.scope {
             JobScope::Service(ServiceScope {
                 project,
                 issue: Some(issue),
-            }) if known => self.projects.get(project).map(|entry| {
+            }) => self.projects.get(project).map(|entry| {
                 entry
                     .trackers
                     .tracking(&entry.tracker_key)
@@ -277,6 +303,117 @@ where
                 facts: Vec::new(),
             })
         })
+    }
+
+    /// Runs the body rewrite job, as the module says.
+    fn neutralise_body(&self, job: Job) -> HandlerFuture {
+        let run = match (&job.scope, Rewrite::of(&job.payload)) {
+            (
+                JobScope::Service(ServiceScope {
+                    project,
+                    issue: Some(issue),
+                }),
+                Some(rewrite),
+            ) => self.projects.get(project).map(|entry| {
+                entry
+                    .trackers
+                    .tracking(&entry.tracker_key)
+                    .map(|tracker| BodyRun {
+                        project: project.clone(),
+                        issue: issue.clone(),
+                        tracker,
+                        rewrite,
+                    })
+            }),
+            _ => None,
+        };
+        Box::pin(async move {
+            let run = match run {
+                Some(Ok(run)) => run,
+                Some(Err(error)) => return Err(tracking_failure(&error).into()),
+                None => return Err(AttemptFailure::failed().into()),
+            };
+            if let Err(error) = run.rewrite().await {
+                tracing::warn!(target: "effect", project = %run.project.0, issue = run.issue.0,
+                    %error, "the body rewrite job failed");
+                return Err(attempt_failure(&error).into());
+            }
+            Ok(Done {
+                usage: Value::Null,
+                successors: Successors::default(),
+                facts: Vec::new(),
+            })
+        })
+    }
+}
+
+/// One run of the body rewrite job of an issue.
+struct BodyRun<T> {
+    project: ProjectId,
+    issue: IssueNumber,
+    /// The write handle [`TrackerHandles::tracking`] gave for this run.
+    tracker: Arc<T>,
+    /// What the payload asks for.
+    rewrite: Rewrite,
+}
+
+impl<T> BodyRun<T>
+where
+    T: IssueBodies + Send + Sync + 'static,
+    T::Error: ReadFailure,
+{
+    /// Reads the body and writes the payload's while it is the one reconcile read. An issue the
+    /// tracker no longer has, and a body edited since, end the run with no write.
+    async fn rewrite(&self) -> Result<(), T::Error> {
+        let current = match self.tracker.read_issue_body(self.issue.clone()).await {
+            Ok(current) => current,
+            Err(error) if error.read_failure() == ReadFailureKind::NotFound => {
+                self.skip("the issue is gone");
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        if body_digest(&current) != self.rewrite.seen {
+            self.skip("the body changed since reconcile read it");
+            return Ok(());
+        }
+        match self
+            .tracker
+            .rewrite_issue_body(self.issue.clone(), self.rewrite.body.clone())
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(error) if error.read_failure() == ReadFailureKind::NotFound => {
+                self.skip("the issue is gone");
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Logs a run that ends with no write, and why.
+    fn skip(&self, why: &str) {
+        tracing::info!(target: "effect", project = %self.project.0, issue = self.issue.0, why,
+            "the body rewrite job wrote nothing");
+    }
+}
+
+impl<T> PlaneJobHandler for EffectHandler<T>
+where
+    T: Fields + Assignments + IssueBodies + Send + Sync + 'static,
+    <T as TrackerBase>::Error: ReadFailure,
+{
+    /// Runs the job's action. The attempt fails for an action the handler does not know or a
+    /// payload it cannot read, for a job of a project it does not serve, and when a step of the
+    /// run failed; it is refused, before any read, when the project's tracker key is a source's.
+    /// Otherwise the job completes: an assignment job carrying only what was written into it
+    /// during the run, a body rewrite job carrying nothing.
+    fn run(&self, job: Job) -> HandlerFuture {
+        match action(&job.payload) {
+            Some(SYNC_ASSIGNMENT) => self.sync_assignment(job),
+            Some(NEUTRALISE_BODY) => self.neutralise_body(job),
+            _ => Box::pin(async { Err(AttemptFailure::failed().into()) }),
+        }
     }
 
     fn reopen_exhausted(&self) -> Option<Duration> {

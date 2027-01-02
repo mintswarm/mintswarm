@@ -32,6 +32,12 @@ const PREFIX: &str = "-- migrate:";
 /// The key that runs a file outside a transaction.
 const NO_TRANSACTION: &str = "no-transaction";
 
+/// The key that declares the one enum value an up file adds, which a down cannot drop.
+const IRREVERSIBLE_ENUM: &str = "irreversible-enum";
+
+/// The key that names the merged change that is an up file's code floor.
+const CODE_FLOOR: &str = "code-floor";
+
 /// A header key and where it may be used for now.
 struct Key {
     name: &'static str,
@@ -58,8 +64,8 @@ const fn key(name: &'static str, on_up: bool, on_down: bool, value: bool) -> Key
 const KEYS: &[Key] = &[
     key(NO_TRANSACTION, true, true, false),
     key("depends-on", false, false, true),
-    key("irreversible-enum", false, false, true),
-    key("code-floor", false, false, true),
+    key(IRREVERSIBLE_ENUM, true, false, true),
+    key(CODE_FLOOR, true, false, true),
     key("replaces", false, false, true),
     key("pile-hash", false, false, true),
     key("pile-commit", false, false, true),
@@ -119,8 +125,25 @@ pub struct Migration {
     pub up: String,
     /// Whether the up file runs outside a transaction.
     pub no_transaction: bool,
+    /// The enum value the up file declares it adds, which a down reverts only in part.
+    pub irreversible_enum: Option<IrreversibleEnum>,
+    /// The change number the up file's code-floor header names, positive and at most
+    /// `i64::MAX`, as the migration ledger's `floor_change` stores it.
+    pub code_floor: Option<i64>,
     /// The down file, if there is one.
     pub down: Option<Down>,
+}
+
+/// The value of an up file's irreversible-enum header: the one schema, enum type and value the
+/// file adds. Postgres cannot drop an enum value, so a down across the file leaves it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IrreversibleEnum {
+    /// The schema of the enum type.
+    pub schema: String,
+    /// The enum type.
+    pub type_name: String,
+    /// The value the file adds.
+    pub value: String,
 }
 
 /// A migration's down file.
@@ -233,6 +256,22 @@ pub enum TreeError {
         /// The line, counted from 1.
         line: usize,
     },
+    /// An irreversible-enum header does not name exactly one schema, type and value, as
+    /// `<schema>.<type>.<value>`.
+    BadIrreversibleEnum {
+        /// The file.
+        file: String,
+        /// The line, counted from 1.
+        line: usize,
+    },
+    /// A code-floor header does not name exactly one change, as `#<N>` with `N` a positive
+    /// number without leading zeros that fits a signed 64-bit integer.
+    BadCodeFloor {
+        /// The file.
+        file: String,
+        /// The line, counted from 1.
+        line: usize,
+    },
     /// The file or folder cannot be read.
     Unreadable {
         /// The file or folder.
@@ -285,6 +324,14 @@ impl fmt::Display for TreeError {
                 f,
                 "{file}:{line}: the header is not `{PREFIX} <key>` or `{PREFIX} <key> <value>` as its key needs, or repeats a key"
             ),
+            Self::BadIrreversibleEnum { file, line } => write!(
+                f,
+                "{file}:{line}: the {IRREVERSIBLE_ENUM:?} header must name exactly one schema, type and value, as `{PREFIX} {IRREVERSIBLE_ENUM} <schema>.<type>.<value>`"
+            ),
+            Self::BadCodeFloor { file, line } => write!(
+                f,
+                "{file}:{line}: the {CODE_FLOOR:?} header must name exactly one merged change, as `{PREFIX} {CODE_FLOOR} #<N>` with N a positive number"
+            ),
             Self::Unreadable { file } => write!(f, "{file}: cannot be read"),
         }
     }
@@ -305,7 +352,17 @@ struct Entry<'a> {
     direction: Direction,
     version: &'a str,
     name: &'a str,
+    headers: Headers,
+}
+
+/// What a file's headers declare.
+struct Headers {
+    /// The file runs outside a transaction.
     no_transaction: bool,
+    /// The enum value an up file adds.
+    irreversible_enum: Option<IrreversibleEnum>,
+    /// The change an up file's code-floor header names.
+    code_floor: Option<i64>,
 }
 
 /// Checks a tree given as `(path relative to the root, bytes)` pairs, with `/` separators.
@@ -328,7 +385,7 @@ pub fn validate(files: &[(&str, &[u8])]) -> Result<Report, Vec<TreeError>> {
             });
             continue;
         };
-        let Some(no_transaction) = check_headers(file, text, direction, &mut errors) else {
+        let Some(headers) = check_headers(file, text, direction, &mut errors) else {
             continue;
         };
         entries.push(Entry {
@@ -336,7 +393,7 @@ pub fn validate(files: &[(&str, &[u8])]) -> Result<Report, Vec<TreeError>> {
             direction,
             version,
             name,
-            no_transaction,
+            headers,
         });
     }
 
@@ -356,7 +413,9 @@ pub fn validate(files: &[(&str, &[u8])]) -> Result<Report, Vec<TreeError>> {
                 version: entry.version.to_owned(),
                 name: entry.name.to_owned(),
                 up: entry.file.to_owned(),
-                no_transaction: entry.no_transaction,
+                no_transaction: entry.headers.no_transaction,
+                irreversible_enum: entry.headers.irreversible_enum.clone(),
+                code_floor: entry.headers.code_floor,
                 down: None,
             },
         );
@@ -366,7 +425,7 @@ pub fn validate(files: &[(&str, &[u8])]) -> Result<Report, Vec<TreeError>> {
             Some(migration) if migration.name == entry.name => {
                 migration.down = Some(Down {
                     file: entry.file.to_owned(),
-                    no_transaction: entry.no_transaction,
+                    no_transaction: entry.headers.no_transaction,
                 });
             }
             _ => errors.push(TreeError::DownWithoutUp {
@@ -424,17 +483,19 @@ fn parse_path<'a>(
     Some((direction, version, name))
 }
 
-/// Checks a file's headers. Gives whether the file runs outside a transaction, or `None` after
-/// recording why its headers are refused.
+/// Checks a file's headers. Gives what they declare, or `None` after recording why its headers
+/// are refused.
 fn check_headers(
     file: &str,
     text: &str,
     direction: Direction,
     errors: &mut Vec<TreeError>,
-) -> Option<bool> {
+) -> Option<Headers> {
     let before = errors.len();
     let mut in_header = true;
     let mut seen: Vec<&str> = Vec::new();
+    let mut irreversible_enum = None;
+    let mut code_floor = None;
     for (index, line) in text.lines().enumerate() {
         let trimmed = line.trim_start();
         if in_header && !(trimmed.is_empty() || trimmed.starts_with("--")) {
@@ -482,14 +543,77 @@ fn check_headers(
             errors.push(refusal);
             continue;
         }
-        let has_value = words.next().is_some();
-        if has_value != spec.value || seen.contains(&key) {
+        let values: Vec<&str> = words.collect();
+        if values.is_empty() == spec.value || seen.contains(&key) {
             errors.push(malformed);
             continue;
         }
+        if key == IRREVERSIBLE_ENUM {
+            let Some(declared) = parse_irreversible_enum(&values) else {
+                errors.push(TreeError::BadIrreversibleEnum {
+                    file: file.to_owned(),
+                    line: index + 1,
+                });
+                continue;
+            };
+            irreversible_enum = Some(declared);
+        }
+        if key == CODE_FLOOR {
+            let Some(change) = parse_code_floor(&values) else {
+                errors.push(TreeError::BadCodeFloor {
+                    file: file.to_owned(),
+                    line: index + 1,
+                });
+                continue;
+            };
+            code_floor = Some(change);
+        }
         seen.push(key);
     }
-    (errors.len() == before).then(|| seen.contains(&NO_TRANSACTION))
+    (errors.len() == before).then(|| Headers {
+        no_transaction: seen.contains(&NO_TRANSACTION),
+        irreversible_enum,
+        code_floor,
+    })
+}
+
+/// The irreversible-enum header's value: exactly one word of three non-empty parts separated by
+/// dots, `<schema>.<type>.<value>`.
+fn parse_irreversible_enum(values: &[&str]) -> Option<IrreversibleEnum> {
+    let [word] = values else {
+        return None;
+    };
+    let parts: Vec<&str> = word.split('.').collect();
+    let [schema, type_name, value] = parts.as_slice() else {
+        return None;
+    };
+    if [schema, type_name, value]
+        .iter()
+        .any(|part| part.is_empty())
+    {
+        return None;
+    }
+    Some(IrreversibleEnum {
+        schema: (*schema).to_owned(),
+        type_name: (*type_name).to_owned(),
+        value: (*value).to_owned(),
+    })
+}
+
+/// The code-floor header's value: exactly one word, `#` then ASCII digits without a leading
+/// zero, whose number is in `1..=i64::MAX`.
+fn parse_code_floor(values: &[&str]) -> Option<i64> {
+    let [word] = values else {
+        return None;
+    };
+    let digits = word.strip_prefix('#')?;
+    if digits.is_empty()
+        || digits.starts_with('0')
+        || !digits.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    digits.parse::<i64>().ok()
 }
 
 /// The text after `migrate:` when a trimmed line is a header line, including the misspelt

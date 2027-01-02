@@ -46,6 +46,11 @@
 //! [`close_issue`] is the keeper's issue close: on a keeper steer that records the decision, it
 //! closes an open work issue as completed when a merged pull request delivered it, or as not
 //! planned when another issue replaced it, with a keyed note citing both.
+//!
+//! [`release_tag`] is the keeper's release tag: on a keeper steer that records the maintainer's
+//! request, it creates the annotated release tag on a commit of the work branch whose workspace
+//! version the tag names, refusing a tag that exists, and posts a keyed note citing the record,
+//! the tag object and the commit.
 
 pub mod checks;
 pub mod close_issue;
@@ -57,6 +62,7 @@ pub mod merge;
 pub mod merge_facts;
 pub mod pipeline_pull;
 pub mod pr;
+pub mod release_tag;
 pub mod rerequest;
 pub mod review;
 pub mod shape;

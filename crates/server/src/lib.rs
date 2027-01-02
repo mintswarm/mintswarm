@@ -24,8 +24,10 @@
 //! missing issue fields and options, checks its field roles and its settings location, and
 //! prints its field roles' states, with the operator's own token, which the `project fields
 //! setup|check|status` subcommands do. [`setup`] fills in a project setup file's settings location
-//! and writes the default repository settings documents, sending no request, which the `project
-//! setup settings` subcommand does. [`setup_memories`] creates the memory store branch as the bee
+//! and writes the default repository settings documents, after reading each code repository's
+//! fork status with the operator's token, which the `project setup settings` subcommand does;
+//! [`setup_fork`] gives its finding for a fork when no tracker has the tracking role, the fork
+//! whose settings branch it proposes, and its advice on a fork's work branch. [`setup_memories`] creates the memory store branch as the bee
 //! and its two rulesets as the envoy's signed-in user, which the `project setup memories`
 //! subcommand does, and [`setup_landing`] requires `mintswarm/landing` and the always-run CI
 //! checks on a repository's work branch through a ruleset made as that user, which the `project
@@ -42,18 +44,23 @@
 //! admin window for its purpose, once the host operator types `yes`, which the `confirm`
 //! subcommand does. [`secret`] loads a file's bytes, such as an App's private key, into the
 //! SecretStore as a new version of one entry, which the `secret set` subcommand does.
+//! [`migrate_check`] checks the migration tree on disk against the tree at a merge base read
+//! through git, which the `migrate check` subcommand does.
 //! [`facts_import`] loads the fact journal's day files into the plane's facts table, which the
 //! `facts import` subcommand does. [`tool`]
 //! runs the plane's jobs and built-ins for one subject, as the keeper
 //! where they write: `tool file-tickets` files an approved decomposition's children, `tool
 //! land`, through [`land`], lands a pull request through the keeper's land operation, `tool
-//! close-issue` closes an issue a merged pull request delivered or another issue replaced, and
-//! `tool settle-threads` resolves a pull request's settled review threads before approval is asked.
+//! close-issue` closes an issue a merged pull request delivered or another issue replaced, `tool
+//! settle-threads` resolves a pull request's settled review threads before approval is asked, and
+//! `tool tag-release` tags a release on a commit of the work branch.
 //! Every subcommand writes the warnings raised while it runs to stderr, through
-//! [`mintswarm_domain::process_log`].
+//! [`mintswarm_domain::process_log`]. [`build_commit`] checks the build commit the binary was
+//! built from, which [`BUILD_COMMIT`] holds and [`VERSION`], the version output, shows.
 
 pub mod assign;
 pub mod auth_edge;
+pub mod build_commit;
 pub mod check;
 pub mod check_run;
 pub mod cla;
@@ -64,6 +71,7 @@ pub mod facts_import;
 pub mod label;
 pub mod land;
 pub mod login_tokens;
+pub mod migrate_check;
 pub mod pr;
 pub mod project_fields;
 pub mod reclassify;
@@ -75,6 +83,7 @@ pub mod serve;
 pub mod setup;
 pub mod setup_apps;
 mod setup_envoy;
+pub mod setup_fork;
 pub mod setup_landing;
 pub mod setup_memories;
 pub mod setup_ownership;
@@ -83,3 +92,24 @@ pub mod token;
 pub mod tool;
 pub mod webhooks;
 pub mod workflow_runs;
+
+/// The build commit: the full commit id this binary was built from, given to the build in
+/// `MINTSWARM_BUILD_COMMIT` and checked by `build.rs`, or `None` for a build without one. The
+/// descent gate reads it.
+pub const BUILD_COMMIT: Option<&str> = {
+    let commit = env!("MINTSWARM_BUILD_COMMIT");
+    if commit.is_empty() {
+        None
+    } else {
+        Some(commit)
+    }
+};
+
+/// [`BUILD_COMMIT`] as the commit id the descent gate checks, `None` for a build without one.
+pub fn build_commit() -> Option<mintswarm_domain::ids::RevId> {
+    BUILD_COMMIT.map(|commit| mintswarm_domain::ids::RevId(commit.to_owned()))
+}
+
+/// The version output: the package version, followed by the build commit in brackets when there
+/// is one, as [`build_commit::version_line`] makes it.
+pub const VERSION: &str = env!("MINTSWARM_SERVER_VERSION");

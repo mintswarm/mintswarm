@@ -63,8 +63,11 @@ export interface AuthClient {
    * `purpose` when it is given.
    */
   startUrl(providerId: string, returnTo: string, purpose?: StartPurpose): string;
-  /** The oidc start route's URL for `providerId`, returning to `returnTo` after the sign-in. */
-  oidcStartUrl(providerId: string, returnTo: string): string;
+  /**
+   * The oidc start route's URL for `providerId`, returning to `returnTo` after the sign-in, with
+   * `purpose` when it is given.
+   */
+  oidcStartUrl(providerId: string, returnTo: string, purpose?: StartPurpose): string;
 }
 
 /** Reads an edge device poll's answer, or throws when it is neither of its two shapes. */
@@ -144,9 +147,10 @@ export function createAuthClient(options: ClientOptions): AuthClient {
       `${options.baseUrl}${START_PATH}?provider=${encodeURIComponent(providerId)}` +
       `&return_to=${encodeURIComponent(returnTo)}` +
       (purpose === undefined ? "" : `&purpose=${purpose}`),
-    oidcStartUrl: (providerId, returnTo) =>
+    oidcStartUrl: (providerId, returnTo, purpose) =>
       `${options.baseUrl}${OIDC_START_PATH}?provider=${encodeURIComponent(providerId)}` +
-      `&return_to=${encodeURIComponent(returnTo)}`,
+      `&return_to=${encodeURIComponent(returnTo)}` +
+      (purpose === undefined ? "" : `&purpose=${purpose}`),
   };
 }
 

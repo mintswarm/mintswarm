@@ -1,0 +1,127 @@
+{
+  "url": "https://api.github.com/repos/acme/widgets/compare/1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d...4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f70",
+  "html_url": "https://github.com/acme/widgets/compare/1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d...4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f70",
+  "permalink_url": "https://github.com/acme/widgets/compare/acme:1a2b3c4...acme:4d5e6f7",
+  "diff_url": "https://github.com/acme/widgets/compare/1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d...4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f70.diff",
+  "patch_url": "https://github.com/acme/widgets/compare/1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d...4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f70.patch",
+  "base_commit": {
+    "sha": "1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d",
+    "node_id": "C_kwDOExample",
+    "commit": {
+      "author": {
+        "name": "Alice",
+        "email": "alice@example.com",
+        "date": "2026-12-20T10:00:00Z"
+      },
+      "committer": {
+        "name": "GitHub",
+        "email": "noreply@github.com",
+        "date": "2026-12-20T10:00:00Z"
+      },
+      "message": "chore: the base",
+      "tree": {
+        "sha": "0f1e2d3c4b5a69788796a5b4c3d2e1f0a9b8c7d6",
+        "url": "https://api.github.com/repos/acme/widgets/git/trees/0f1e2d3c4b5a69788796a5b4c3d2e1f0a9b8c7d6"
+      },
+      "url": "https://api.github.com/repos/acme/widgets/git/commits/1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d",
+      "comment_count": 0,
+      "verification": {
+        "verified": false,
+        "reason": "unsigned",
+        "signature": null,
+        "payload": null,
+        "verified_at": null
+      }
+    },
+    "url": "https://api.github.com/repos/acme/widgets/commits/1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d",
+    "html_url": "https://github.com/acme/widgets/commit/1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d",
+    "comments_url": "https://api.github.com/repos/acme/widgets/commits/1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d/comments",
+    "author": {
+      "login": "alice",
+      "id": 2001,
+      "node_id": "U_kgDOExample",
+      "avatar_url": "https://avatars.githubusercontent.com/u/2001?v=4",
+      "url": "https://api.github.com/users/alice",
+      "html_url": "https://github.com/alice",
+      "type": "User",
+      "site_admin": false
+    },
+    "committer": {
+      "login": "web-flow",
+      "id": 19864447,
+      "node_id": "U_kgDOExample",
+      "avatar_url": "https://avatars.githubusercontent.com/u/19864447?v=4",
+      "url": "https://api.github.com/users/web-flow",
+      "html_url": "https://github.com/web-flow",
+      "type": "User",
+      "site_admin": false
+    },
+    "parents": [
+      {
+        "sha": "4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f70",
+        "url": "https://api.github.com/repos/acme/widgets/commits/4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f70",
+        "html_url": "https://github.com/acme/widgets/commit/4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f70"
+      }
+    ]
+  },
+  "merge_base_commit": {
+    "sha": "4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f70",
+    "node_id": "C_kwDOExample",
+    "commit": {
+      "author": {
+        "name": "Alice",
+        "email": "alice@example.com",
+        "date": "2026-12-20T10:00:00Z"
+      },
+      "committer": {
+        "name": "GitHub",
+        "email": "noreply@github.com",
+        "date": "2026-12-20T10:00:00Z"
+      },
+      "message": "chore: the merge base",
+      "tree": {
+        "sha": "0f1e2d3c4b5a69788796a5b4c3d2e1f0a9b8c7d6",
+        "url": "https://api.github.com/repos/acme/widgets/git/trees/0f1e2d3c4b5a69788796a5b4c3d2e1f0a9b8c7d6"
+      },
+      "url": "https://api.github.com/repos/acme/widgets/git/commits/4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f70",
+      "comment_count": 0,
+      "verification": {
+        "verified": false,
+        "reason": "unsigned",
+        "signature": null,
+        "payload": null,
+        "verified_at": null
+      }
+    },
+    "url": "https://api.github.com/repos/acme/widgets/commits/4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f70",
+    "html_url": "https://github.com/acme/widgets/commit/4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f70",
+    "comments_url": "https://api.github.com/repos/acme/widgets/commits/4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f70/comments",
+    "author": {
+      "login": "alice",
+      "id": 2001,
+      "node_id": "U_kgDOExample",
+      "avatar_url": "https://avatars.githubusercontent.com/u/2001?v=4",
+      "url": "https://api.github.com/users/alice",
+      "html_url": "https://github.com/alice",
+      "type": "User",
+      "site_admin": false
+    },
+    "committer": {
+      "login": "web-flow",
+      "id": 19864447,
+      "node_id": "U_kgDOExample",
+      "avatar_url": "https://avatars.githubusercontent.com/u/19864447?v=4",
+      "url": "https://api.github.com/users/web-flow",
+      "html_url": "https://github.com/web-flow",
+      "type": "User",
+      "site_admin": false
+    },
+    "parents": []
+  },
+  "status": "behind",
+  "ahead_by": 0,
+  "behind_by": 2,
+  "total_commits": 0,
+  "commits": [],
+  "files": []
+}

@@ -63,8 +63,10 @@
 //! merge's facts on the linked issue ([`crate::keeper::merge_facts`]) once
 //! [`Evaluator::with_facts`] gives the writer, over the item's stored facts
 //! [`Evaluator::with_item_facts`] reads; they join the evaluation's facts, so a completion or a
-//! failure after the merge carries them. An entry's `label` carries the sender of a `plan approved` label to the approvals
-//! evaluation.
+//! failure after the merge carries them. The approvals' decisions and writes become their facts
+//! the same way (`crate::approvals::facts`), read over the issue's stored facts, so a record
+//! posted before a failure, whoever asks for the retry, keeps them. An entry's `label` carries
+//! the sender of a `plan approved` label to the approvals evaluation.
 
 use std::collections::BTreeSet;
 use std::future::Future;
@@ -85,7 +87,7 @@ use mintswarm_domain::item_graph::ItemRef;
 use mintswarm_domain::project::Tracker;
 use mintswarm_domain::tracker::{
     ArtifactReads, Assignments, CodeOwners, Collaborators, CommentEdits, Comments, Direction,
-    FieldHistory, Fields, Issues, LabelHistory, Links, Login, Reactions, Statuses,
+    FieldHistory, Fields, IssueType, Issues, LabelHistory, Links, Login, Reactions, Statuses,
 };
 use mintswarm_domain::vcs::BranchName;
 use mintswarm_proto::job::kind::Kind;
@@ -1024,8 +1026,9 @@ pub struct Evaluated {
     /// The settle repeat the evaluation needs; `None` when it needs none.
     pub settle: Option<SettleNeed>,
     /// The facts of the writes the evaluation made, whatever else it asks: the `state_changed`
-    /// of the value state-sync wrote and the facts of the keeper's merge, when it has a
-    /// [`FactWriter`].
+    /// of the value state-sync wrote, the approvals' decision, wait, decomposed root and
+    /// `state_changed` (`crate::approvals::facts`), and the facts of the keeper's merge, when
+    /// it has a [`FactWriter`].
     pub facts: Vec<Export>,
 }
 
@@ -1052,6 +1055,56 @@ enum StateFact {
     Built(Export),
     /// The fact could not be built, for the reason given.
     Unrecorded(String),
+}
+
+/// The `state_changed` of an `msw-state` write to `issue` from `from` to `to` at `at`, with
+/// `cause` and `delivery`, written by `writer` on the issue's item of `kind` with the components
+/// its `labels` name: the one builder state-sync's writes and the approvals' writes share.
+///
+/// # Errors
+///
+/// The reason, when the issue has no mapped kind, the clock reads before the epoch, or the fact
+/// cannot be made.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each is one part of the fact or the item it goes on"
+)]
+pub(crate) fn state_changed_fact(
+    writer: &FactWriter,
+    issue: &IssueNumber,
+    kind: Option<IssueType>,
+    labels: &[String],
+    from: &str,
+    to: &str,
+    at: SystemTime,
+    cause: StateCause,
+    delivery: Option<String>,
+) -> Result<Export, String> {
+    let kind = kind.ok_or_else(|| "the issue has no mapped kind".to_owned())?;
+    let time = at
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .ok()
+        .and_then(|since| u64::try_from(since.as_nanos()).ok())
+        .ok_or_else(|| "the clock reads before the epoch".to_owned())?;
+    let components = label_components(writer.components.as_ref(), &writer.component_names, labels);
+    plane_item(&writer.tracker, issue.clone(), kind, components)
+        .and_then(|item| {
+            plane_fact(&writer.origin, item, |item, provenance| {
+                Fact::StateChanged(LogFact {
+                    item,
+                    time,
+                    concerns: None,
+                    attributes: kinds::StateChanged {
+                        provenance,
+                        from: from.to_owned(),
+                        to: to.to_owned(),
+                        cause: Some(cause),
+                        delivery,
+                    },
+                })
+            })
+        })
+        .map_err(|error| error.to_string())
 }
 
 /// A fresh triggered evaluation's need of a settle repeat.
@@ -1095,9 +1148,10 @@ pub struct Evaluator<T, B> {
     head_shapes: Option<Arc<dyn HeadShapes>>,
     /// What the keeper's posted merge refusals are appended through.
     plane_events: Option<PlaneEvents>,
-    /// What state-sync's transitions and the keeper's merges are written as facts with.
+    /// What state-sync's transitions, the approvals' decisions and writes and the keeper's
+    /// merges are written as facts with.
     facts: Option<FactWriter>,
-    /// Where the keeper's merge reads the linked issue's stored facts.
+    /// Where the approvals and the keeper's merge read the issue's stored facts.
     item_facts: Option<Arc<dyn ItemFacts>>,
 }
 
@@ -1198,17 +1252,18 @@ where
     }
 
     /// The evaluators turning each `msw-state` value state-sync writes into a `state_changed`
-    /// fact written by `writer`, which [`Evaluated::facts`] carries. Without it no fact is
-    /// built, and the line's `fact` is `off`.
+    /// fact written by `writer`, and the approvals' decisions and writes into their facts
+    /// (`crate::approvals::facts`), which [`Evaluated::facts`] carries. Without it no fact is
+    /// built, and the lines' `fact` and `facts` are `off`.
     #[must_use]
     pub fn with_facts(mut self, writer: FactWriter) -> Self {
         self.facts = Some(writer);
         self
     }
 
-    /// The evaluators whose keeper merge reads the linked issue's stored facts from `item_facts`,
-    /// which the landing decision's run, wait and confidence are found in. Without it the merge's
-    /// decision is unrecorded.
+    /// The evaluators whose approvals and keeper merge read the issue's stored facts from
+    /// `item_facts`, which an approval's or the landing decision's run, wait and confidence are
+    /// found in. Without it those decisions are unrecorded.
     #[must_use]
     pub fn with_item_facts(mut self, item_facts: Arc<dyn ItemFacts>) -> Self {
         self.item_facts = Some(item_facts);
@@ -1239,7 +1294,9 @@ where
     /// `merge_facts`: the builder's summary, `off` without a [`FactWriter`], and `null` when
     /// nothing landed. Their reads never ask for a retry. The evaluation is tried again when
     /// state-sync, approvals or the keeper asks for it; a failed append is not tried again. The
-    /// facts of the writes state-sync and the merge made are in [`Evaluated::facts`] either way.
+    /// facts of the writes state-sync, the approvals and the merge made are in
+    /// [`Evaluated::facts`] either way: the approvals run, and add theirs, whatever retry
+    /// state-sync asked for before them.
     ///
     /// A tracker key the registry refuses, a source tracker's, or does not know gives its
     /// [`TrackingError`] before any read or write.
@@ -1257,7 +1314,7 @@ where
                 .await;
         }
         if let Some(cause) = entry.approvals.filter(|_| self.approvals) {
-            let line = approvals_evaluate::evaluate(
+            let (line, facts) = approvals_evaluate::evaluate_with_facts(
                 tracker,
                 &*self.blobs,
                 &self.settings,
@@ -1265,8 +1322,11 @@ where
                 issue.clone(),
                 cause,
                 entry.label.as_ref(),
+                self.facts.as_ref(),
+                self.item_facts.as_deref(),
             )
             .await;
+            evaluated.facts.extend(facts);
             (self.sink)(&line.to_string());
             if line["retry"] == true {
                 evaluated.retry = true;
@@ -1446,17 +1506,6 @@ where
         let Some(writer) = &self.facts else {
             return StateFact::Off;
         };
-        let Some(kind) = transition.kind else {
-            return StateFact::Unrecorded("the issue has no mapped kind".to_owned());
-        };
-        let Some(time) = transition
-            .at
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .ok()
-            .and_then(|since| u64::try_from(since.as_nanos()).ok())
-        else {
-            return StateFact::Unrecorded("the clock reads before the epoch".to_owned());
-        };
         let (cause, delivery) = match cause {
             Cause::Sweep => (StateCause::Sweep, None),
             Cause::Triggered { .. } => match entry.deliveries.as_slice() {
@@ -1464,30 +1513,19 @@ where
                 _ => (StateCause::Delivery, None),
             },
         };
-        let components = label_components(
-            writer.components.as_ref(),
-            &writer.component_names,
+        match state_changed_fact(
+            writer,
+            issue,
+            transition.kind,
             &transition.labels,
-        );
-        let built = plane_item(&writer.tracker, issue.clone(), kind, components).and_then(|item| {
-            plane_fact(&writer.origin, item, |item, provenance| {
-                Fact::StateChanged(LogFact {
-                    item,
-                    time,
-                    concerns: None,
-                    attributes: kinds::StateChanged {
-                        provenance,
-                        from: transition.from.clone(),
-                        to: transition.to.clone(),
-                        cause: Some(cause),
-                        delivery,
-                    },
-                })
-            })
-        });
-        match built {
+            &transition.from,
+            &transition.to,
+            transition.at,
+            cause,
+            delivery,
+        ) {
             Ok(export) => StateFact::Built(export),
-            Err(error) => StateFact::Unrecorded(error.to_string()),
+            Err(error) => StateFact::Unrecorded(error),
         }
     }
 

@@ -201,8 +201,18 @@ impl GitHubReads {
     /// merged or was, how many files it changes, its opener, body and creation time, when and
     /// by whom it was merged, and when it was last updated and closed.
     pub async fn read_pull(&self, token: &Token, pr: PrNumber) -> Result<PullDetail, ReadError> {
+        self.read_pull_as(Some(token), pr).await
+    }
+
+    /// Pull request `pr` as [`read_pull`](Self::read_pull) reads it, with `token` when one is
+    /// given and without a credential when it is `None`.
+    pub(crate) async fn read_pull_as(
+        &self,
+        token: Option<&Token>,
+        pr: PrNumber,
+    ) -> Result<PullDetail, ReadError> {
         let path = self.pull_path(&pr);
-        let pull = self.get(token, &path).await?;
+        let pull = self.get_as(token, &path).await?;
         map_pull(&pull, &format!("GET {path}"))
     }
 
@@ -459,6 +469,17 @@ impl GitHubReads {
         base: &str,
         head: &RevId,
     ) -> Result<Comparison, ReadError> {
+        self.compare_as(Some(token), base, head).await
+    }
+
+    /// How commit `head` stands to `base`, as [`compare`](Self::compare) reads it, with `token`
+    /// when one is given and without a credential when it is `None`.
+    pub(crate) async fn compare_as(
+        &self,
+        token: Option<&Token>,
+        base: &str,
+        head: &RevId,
+    ) -> Result<Comparison, ReadError> {
         let path = format!(
             "{}/compare/{}...{}?per_page=1",
             self.repo_path(),
@@ -466,7 +487,7 @@ impl GitHubReads {
             path_segment(&head.0)
         );
         let endpoint = format!("GET {path}");
-        let body = self.get(token, &path).await?;
+        let body = self.get_as(token, &path).await?;
         let status = compare_status(&str_at(&body, "status", &endpoint)?)
             .ok_or_else(|| unexpected(&endpoint))?;
         Ok(Comparison {

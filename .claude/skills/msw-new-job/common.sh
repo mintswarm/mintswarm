@@ -403,6 +403,19 @@ msw_state() {
         field --worktree "$MSW_ROOT" state set "$2" --issue "$1" --base "$base" --repo "$MSW_REPO")
 }
 
+# msw_state_value ISSUE: the issue's msw-state value as `msw-state.py get` reads it against the work
+# branch's config, as the keeper, empty for none; fails when the read fails or prints no
+# `msw-state:` line.
+msw_state_value() {
+    local base out
+    msw_setup
+    base="$(git -C "$MSW_ROOT" rev-parse "origin/$MSW_WORK_BRANCH")" || msw_fail "no origin/$MSW_WORK_BRANCH"
+    out="$(cd "$MSW_ROOT" && msw_as_keeper python3 -I "$MSW_GITHUB/msw-state.py" get "$1" --base "$base")" ||
+        msw_fail "cannot read the msw-state of #$1"
+    grep -q '^msw-state:' <<<"$out" || msw_fail "msw-state.py get printed no msw-state for #$1"
+    sed -n 's/^msw-state: *//p' <<<"$out" | sed -n 1p
+}
+
 # msw_short_title ISSUE NAME: the issue's short title, written as the keeper only when it holds none.
 msw_short_title() {
     local base
@@ -601,10 +614,10 @@ msw_plane_settings() {
 }
 
 # msw_facts_import: loads the fact journal into the plane's facts table with `mintswarm-server facts
-# import --config <settings>`, through msw_server, so the plane's keeper merge finds the landing's
-# request, its run and the landing judge's confidence_scored there. The settings are
-# msw_plane_settings's; no --journal is passed, so the
-# import resolves the journal as the runner does. A settings file that does not exist prints
+# import --config <settings>`, through msw_server, so the plane finds the request, its run and the
+# judge's confidence_scored there: its approvals those of a design, a decomposition or a plan, and
+# its keeper merge those of a landing. The settings are msw_plane_settings's; no --journal is
+# passed, so the import resolves the journal as the runner does. A settings file that does not exist prints
 # `fact not recorded: facts import: no plane settings at <path>` and sets MSW_FACT_FAILED=1 without
 # calling the import; an import that exits non-zero prints `fact not recorded: facts import ...
 # (exit N)` and sets it too. Returns 0, as msw_fact does; msw_facts_done ends the script.

@@ -11,8 +11,9 @@
 //! session token and the user tokens, the web device fallback with its credentialed
 //! CORS, a refused foreign origin, the insecure-origin refusal and the `503` before the API
 //! services resolve, and the oidc routes: their callback refusing each pre-session case as the
-//! github callback does, and a sign-in through a fake issuer. No real credential or network is
-//! used.
+//! github callback does, a sign-in through a fake issuer, and an oidc fresh sign-in returning to
+//! its stored path with the session cookie kept and the window open. No real credential or
+//! network is used.
 
 #![cfg(feature = "pg-tests")]
 
@@ -1498,5 +1499,119 @@ async fn an_oidc_callback_signs_in() {
         "an oidc login links nothing"
     );
     assert_eq!(world.unused_pre_sessions().await, 0);
+    world.stop().await;
+}
+
+/// Signs `alice` in through the oidc routes: the session cookie's value.
+async fn oidc_sign_in(world: &World) -> String {
+    world.issuer().set_token(TokenSpec::of(
+        "alice",
+        serde_json::json!({"groups": ["staff"], "name": "Alice"}),
+    ));
+    let started = world.edge_get("/auth/oidc/start?provider=sso", &[]).await;
+    assert_eq!(started.status, 302, "{started:?}");
+    let cookie = started
+        .cookie(world.names.pre_session)
+        .expect("the pre-session cookie is set");
+    let authorised = send(Method::GET, started.location().to_owned(), &[], None).await;
+    let code = query(authorised.location(), "code").expect("a code");
+    let state = query(authorised.location(), "state").expect("a state");
+    let reply = world
+        .edge_get(
+            &format!(
+                "/auth/oidc/callback?code={}&state={}",
+                encode(&code),
+                encode(&state)
+            ),
+            &[world.pre_cookie(&cookie)],
+        )
+        .await;
+    assert_eq!(reply.status, 302, "{reply:?}");
+    reply
+        .cookie(world.names.session)
+        .expect("the session cookie is set")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_oidc_fresh_sign_in_returns_to_the_stored_path_keeping_the_session_cookie() {
+    let world = oidc_world(ORIGIN).await;
+    let token = oidc_sign_in(&world).await;
+    let sessions = world.count("sessions").await;
+    let started = world
+        .edge_get(
+            &format!(
+                "/auth/oidc/start?provider=sso&purpose=fresh_sign_in&return_to={}",
+                encode("/settings/admin")
+            ),
+            &[world.session_cookie(&token)],
+        )
+        .await;
+    assert_eq!(started.status, 302, "{started:?}");
+    assert_eq!(
+        query(started.location(), "prompt").as_deref(),
+        Some("login")
+    );
+    assert_eq!(query(started.location(), "max_age").as_deref(), Some("0"));
+    let cookie = started
+        .cookie(world.names.pre_session)
+        .expect("the pre-session cookie is set");
+    let auth_time = std::time::SystemTime::now()
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .expect("after the epoch")
+        .as_secs();
+    world.issuer().set_token(TokenSpec::of(
+        "alice",
+        serde_json::json!({"groups": ["staff"], "auth_time": auth_time}),
+    ));
+    let authorised = send(Method::GET, started.location().to_owned(), &[], None).await;
+    let code = query(authorised.location(), "code").expect("a code");
+    let state = query(authorised.location(), "state").expect("a state");
+    let reply = world
+        .edge_get(
+            &format!(
+                "/auth/oidc/callback?code={}&state={}",
+                encode(&code),
+                encode(&state)
+            ),
+            &[world.pre_cookie(&cookie)],
+        )
+        .await;
+    assert_eq!(reply.status, 302, "{reply:?}");
+    assert_eq!(
+        reply.location(),
+        "https://plane.example.test:8443/settings/admin"
+    );
+    let cleared = reply
+        .set_cookie(world.names.pre_session)
+        .expect("the pre-session cookie is cleared");
+    assert!(cleared.contains("Max-Age=0"), "{cleared}");
+    assert!(
+        reply.set_cookie(world.names.session).is_none(),
+        "no session cookie is set: {reply:?}"
+    );
+    let current = world
+        .api_call(
+            Method::GET,
+            "/v1/auth/session",
+            &[world.session_cookie(&token)],
+        )
+        .await;
+    assert_eq!(current.status, 200, "{current:?}");
+    assert_eq!(
+        current.json()["session"]["adminWindow"]["open"],
+        true,
+        "{current:?}"
+    );
+    let opener: Option<String> = world
+        .admin
+        .query_one(
+            "SELECT admin_window_opener FROM mintswarm.sessions WHERE admin_window_at IS NOT NULL",
+            &[],
+        )
+        .await
+        .expect("one window is open")
+        .get(0);
+    assert_eq!(opener.as_deref(), Some("oidc_fresh_sign_in"));
+    assert_eq!(world.count("sessions").await, sessions, "no session opens");
     world.stop().await;
 }
